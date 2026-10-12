@@ -1900,7 +1900,7 @@ fn format_shell_literal_fragment(value: &str, out: &mut String) {
         !byte.is_ascii_whitespace()
             && !matches!(
                 byte,
-                b';' | b'|' | b'&' | b'<' | b'>' | b'{' | b'}' | b'"' | b'\'' | b'$'
+                b';' | b'|' | b'&' | b'<' | b'>' | b'{' | b'}' | b'"' | b'\'' | b'$' | b'\\'
             )
     });
     if safe_bare {

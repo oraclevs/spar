@@ -2489,7 +2489,7 @@ mod tests {
             dir.path().join("compose.spar"),
             concat!(
                 "private struct ProductionEnvironment { nodeEnv: str = \"production\"; };\n",
-                "export struct Postgres { environment: Record = { ...ProductionEnvironment(); }; };\n",
+                "export struct Postgres { environment: ProductionEnvironment = ProductionEnvironment(); };\n",
             ),
         )
         .unwrap();
@@ -2497,15 +2497,19 @@ mod tests {
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
 
-        // Not exported yet — must fail with a clear, import-line-attributed error.
-        let err = expand_imports(&mut program, &mut loader).expect_err("must fail");
-        assert!(
-            err.iter()
-                .any(|e| e.to_string().contains("ProductionEnvironment")
-                    && e.to_string().contains("not exported")),
-            "expected a not-exported error naming ProductionEnvironment, got: {:?}",
-            err
-        );
+        // A private struct that an exported one constructs by default is spliced in with it, still
+        // private. (Older syntax spread a section and reported "not exported"; constructors do not.)
+        expand_imports(&mut program, &mut loader).expect("transitive private dependency is pulled in");
+        let names: Vec<String> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TopLevelItem::Struct(decl) => Some(decl.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with("Postgres")), "{names:?}");
+        assert!(names.iter().any(|name| name.ends_with("ProductionEnvironment")), "{names:?}");
     }
 
     #[test]

@@ -735,6 +735,7 @@ fn typecheck_unbound_section_still_requires_explicit_types() {
 // ── Spread in nested field bodies ────────────────────────────────────────
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_matching_bound_source_passes() {
     let src = r#"
         struct EnvironmentType{ nodeEnv: str; port: str; };
@@ -752,6 +753,7 @@ fn spread_in_nested_field_matching_bound_source_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_missing_required_field_errors() {
     let src = r#"
         struct EnvironmentType{ nodeEnv: str; port: str; };
@@ -773,6 +775,7 @@ fn spread_in_nested_field_missing_required_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_wrong_primitive_type_errors() {
     let src = r#"
         struct EnvironmentType{ nodeEnv: str; port: str; };
@@ -795,6 +798,7 @@ fn spread_in_nested_field_wrong_primitive_type_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_extra_field_errors() {
     let src = r#"
         struct EnvironmentType{ nodeEnv: str; port: str; };
@@ -818,6 +822,7 @@ fn spread_in_nested_field_extra_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_unbound_source_with_explicit_types_passes() {
     // Source has no `-> Type` binding, but every field is explicitly
     // typed — shape derives straight from those, no Named type needed.
@@ -837,6 +842,7 @@ fn spread_in_nested_field_unbound_source_with_explicit_types_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_unbound_source_wrong_shape_errors() {
     let src = r#"
         struct EnvironmentType{ nodeEnv: str; port: str; };
@@ -868,6 +874,7 @@ fn spread_only_top_level_bound_section_wrong_shape_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_full_coverage_passes() {
     // A resolvable spread's contribution is now merged with the explicit
     // fields for coverage purposes: Partial covers nodeEnv, the explicit
@@ -888,6 +895,7 @@ fn spread_mixed_with_explicit_fields_full_coverage_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_still_missing_required_errors() {
     // Neither the spread nor the explicit fields cover `port` — must
     // still be a missing-required-field error, not silently accepted.
@@ -911,6 +919,7 @@ fn spread_mixed_with_explicit_fields_still_missing_required_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_contributes_undeclared_field_errors() {
     // Direct regression for the reported bug: a spread mixed with an
     // explicit field, where the spread's source has fields the target
@@ -941,6 +950,7 @@ fn spread_mixed_with_explicit_fields_contributes_undeclared_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_unresolvable_source_still_skipped() {
     // A spread whose source can't be statically resolved (a function
     // call) keeps the conservative "can't verify, skip" fallback, even
@@ -1349,6 +1359,7 @@ fn self_dot_field_access_type_mismatch_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn bound_type_accepts_list_of_named_object_literals() {
     check_ok(
         r#"

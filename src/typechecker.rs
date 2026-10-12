@@ -106,11 +106,6 @@ fn await_hint(expected: &SparType, actual: &SparType) -> Option<String> {
         .then(|| "use `await` to obtain the promise result".to_string())
 }
 
-fn is_legacy_callable_param(name: &str) -> bool {
-    name.strip_prefix("arg")
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()))
-}
-
 fn supports_value_equality(ty: &SparType) -> bool {
     match ty {
         SparType::Function { .. } | SparType::Shell | SparType::Void => false,
@@ -160,10 +155,7 @@ pub(crate) fn is_assignable(expected: &SparType, actual: &SparType) -> bool {
             expected_params
                 .iter()
                 .zip(actual_params)
-                .all(|(expected, actual)| {
-                    (expected.name == actual.name || is_legacy_callable_param(&expected.name))
-                        && expected.ty == actual.ty
-                })
+                .all(|(expected, actual)| expected.ty == actual.ty)
                 && expected_return == actual_return
         }
         _ => false,
@@ -476,17 +468,10 @@ pub(crate) fn unify_generic(
                 params: actual_params,
                 return_type: actual_return,
             } if pattern_params.len() == actual_params.len() => {
+                // Callable parameters match by position. Their names only
+                // label arguments in an explicit call through the callable's
+                // static type, so a closure or function may use any names.
                 for (pattern, actual) in pattern_params.iter().zip(actual_params) {
-                    if pattern.name != actual.name && !is_legacy_callable_param(&pattern.name) {
-                        return Err(SparError::TypeError {
-                            message: format!(
-                                "callable parameter name mismatch: expected '{}', found '{}'",
-                                pattern.name, actual.name
-                            ),
-                            hint: None,
-                            span: span.clone(),
-                        });
-                    }
                     unify_generic(&pattern.ty, &actual.ty, substitution, span)?;
                 }
                 unify_generic(pattern_return, actual_return, substitution, span)
@@ -5340,17 +5325,8 @@ impl<'a> TypeChecker<'a> {
 
         let mut locals = outer_locals.clone();
         for (param, expected_param) in params.iter().zip(expected_params) {
-            if !is_legacy_callable_param(&expected_param.name) && param.name != expected_param.name
-            {
-                return Err(SparError::TypeError {
-                    message: format!(
-                        "closure parameter is named '{}' but target callable expects '{}'",
-                        param.name, expected_param.name
-                    ),
-                    hint: Some("callable parameter names are part of the function type".into()),
-                    span: param.span.clone(),
-                });
-            }
+            // The closure binds by position and keeps its own parameter names
+            // in its body; its type is the expected callable's, names included.
             if let Some(explicit) = &param.ty {
                 if explicit != &expected_param.ty {
                     return Err(SparError::TypeError {

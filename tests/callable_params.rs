@@ -1,8 +1,7 @@
 //! Callables bind by position. A closure or function passed where a callable
 //! is expected keeps its own parameter names; the callable *type's* names only
 //! label arguments in an explicit call through that type (`f(value: 1)`).
-//! Also pins the capture rules: closures capture a snapshot of the enclosing
-//! variables when they are created.
+//! Capture rules are pinned in tests/closure_capture.rs.
 
 use spar::Engine;
 
@@ -126,26 +125,6 @@ fn closures_nest_and_inner_parameters_shadow_outer_variables() {
             "#
         ),
         114
-    );
-}
-
-#[test]
-fn captured_variables_are_snapshots_so_assignment_never_reaches_the_enclosing_scope() {
-    // The closure sees counter == 0 on every call, because it captured a copy;
-    // the outer variable is unchanged.
-    assert_eq!(
-        status(
-            r#"
-            fn main() -> int {
-                var mut counter: int = 0;
-                var bump: fn(by: int) -> int = |step: int| { counter = counter + step; return counter; };
-                var first: int = bump(by: 1);
-                var second: int = bump(by: 2);
-                return first * 100 + second * 10 + counter;
-            };
-            "#
-        ),
-        120
     );
 }
 

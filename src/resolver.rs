@@ -3330,6 +3330,9 @@ impl Resolver {
                         self.resolve_expr_with_locals(value, &closure_locals)
                     }
                     ClosureBody::Block(body) => {
+                        let mut own: HashSet<String> =
+                            params.iter().map(|param| param.name.clone()).collect();
+                        reject_captured_assignments(&body.stmts, &mut own, locals)?;
                         self.resolve_closure_stmts_with_locals(&body.stmts, &closure_locals)
                     }
                 }
@@ -4195,6 +4198,74 @@ impl Resolver {
     fn resolve_spread(&mut self, spread: &SpreadStmt) {
         self.resolve_expr(&spread.expr);
     }
+}
+
+/// Closures capture the enclosing function's variables by value, when the closure is created.
+/// Assigning to one inside the closure would only change the closure's own copy for that call and
+/// silently vanish, so it is rejected. Module-level `var mut` bindings are shared, not captured.
+fn reject_captured_assignments(
+    stmts: &[FuncStmt],
+    own: &mut HashSet<String>,
+    captured: &HashSet<String>,
+) -> Result<(), SparError> {
+    let reject = |name: &String, span: &Span, field: bool| -> Result<(), SparError> {
+        Err(SparError::ResolveError {
+            message: format!(
+                "cannot assign to '{name}' inside a closure: it is a local of the enclosing function, and closures capture a copy{}",
+                if field { " (assigning to its field changes only that copy)" } else { "" }
+            ),
+            hint: Some(
+                "return the new value from the closure, or keep shared state in a module-level `var mut`".into(),
+            ),
+            span: span.clone(),
+        })
+    };
+    for stmt in stmts {
+        match stmt {
+            FuncStmt::Assignment { name, span, .. } if !own.contains(name) && captured.contains(name) => {
+                return reject(name, span, false);
+            }
+            FuncStmt::FieldAssignment { base, span, .. } if !own.contains(base) && captured.contains(base) => {
+                return reject(base, span, true);
+            }
+            FuncStmt::LocalVar(local) => {
+                own.insert(local.name.clone());
+            }
+            FuncStmt::TupleBinding { names, .. } => {
+                own.extend(names.iter().map(|(name, _)| name.clone()));
+            }
+            FuncStmt::If(statement) => {
+                reject_captured_assignments(&statement.then_stmts, &mut own.clone(), captured)?;
+                reject_captured_assignments(&statement.else_stmts, &mut own.clone(), captured)?;
+            }
+            FuncStmt::For(statement) => {
+                let mut inner = own.clone();
+                match &statement.binding {
+                    ForBinding::Value { name, .. } => {
+                        inner.insert(name.clone());
+                    }
+                    ForBinding::Indexed { index_name, value_name, .. } => {
+                        inner.insert(index_name.clone());
+                        inner.insert(value_name.clone());
+                    }
+                }
+                reject_captured_assignments(&statement.body, &mut inner, captured)?;
+            }
+            FuncStmt::While(statement) => {
+                reject_captured_assignments(&statement.body, &mut own.clone(), captured)?;
+            }
+            FuncStmt::Try(statement) => {
+                reject_captured_assignments(&statement.body, &mut own.clone(), captured)?;
+                let mut handler = own.clone();
+                if let Some(name) = &statement.catch_name {
+                    handler.insert(name.clone());
+                }
+                reject_captured_assignments(&statement.handler, &mut handler, captured)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

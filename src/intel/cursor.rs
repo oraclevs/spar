@@ -30,7 +30,9 @@ pub fn inside_string_interpolation(source: &str, offset: usize) -> bool {
     let (CursorLexicalState::String, Some(start)) = (state, string_start) else {
         return false;
     };
-    let body = source.get(start + 1..offset.min(source.len())).unwrap_or("");
+    let body = source
+        .get(start + 1..offset.min(source.len()))
+        .unwrap_or("");
     let bytes = body.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
@@ -137,32 +139,69 @@ pub fn statement_bounds(source: &str, offset: usize) -> (usize, usize) {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
         if in_line {
-            if b == b'\n' { in_line = false; }
+            if b == b'\n' {
+                in_line = false;
+            }
             i += 1;
             continue;
         }
         if block_depth > 0 {
-            if b == b'/' && next == Some(b'*') { block_depth += 1; i += 2; continue; }
-            if b == b'*' && next == Some(b'/') { block_depth -= 1; i += 2; continue; }
+            if b == b'/' && next == Some(b'*') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && next == Some(b'/') {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
             i += 1;
             continue;
         }
         if in_string {
-            if escaped { escaped = false; }
-            else if b == b'\\' { escaped = true; }
-            else if b == b'"' { in_string = false; }
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
             i += 1;
             continue;
         }
-        if b == b'/' && next == Some(b'/') { in_line = true; i += 2; continue; }
-        if b == b'/' && next == Some(b'*') { block_depth = 1; i += 2; continue; }
-        if b == b'"' { in_string = true; i += 1; continue; }
-        if b == b';' { semicolons.push(i); }
+        if b == b'/' && next == Some(b'/') {
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            semicolons.push(i);
+        }
         i += 1;
     }
     let clamped = offset.min(source.len());
-    let start = semicolons.iter().copied().filter(|at| *at < clamped).max().map_or(0, |at| at + 1);
-    let end = semicolons.iter().copied().find(|at| *at >= clamped).map_or(source.len(), |at| at + 1);
+    let start = semicolons
+        .iter()
+        .copied()
+        .filter(|at| *at < clamped)
+        .max()
+        .map_or(0, |at| at + 1);
+    let end = semicolons
+        .iter()
+        .copied()
+        .find(|at| *at >= clamped)
+        .map_or(source.len(), |at| at + 1);
     (start, end)
 }
 
@@ -178,28 +217,73 @@ pub fn masked_code(source: &str) -> String {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
         if in_line {
-            if b == b'\n' { in_line = false; } else { out[i] = b' '; }
+            if b == b'\n' {
+                in_line = false;
+            } else {
+                out[i] = b' ';
+            }
             i += 1;
             continue;
         }
         if block_depth > 0 {
             out[i] = if b == b'\n' { b'\n' } else { b' ' };
-            if b == b'/' && next == Some(b'*') { if i + 1 < out.len() { out[i + 1] = b' '; } block_depth += 1; i += 2; continue; }
-            if b == b'*' && next == Some(b'/') { if i + 1 < out.len() { out[i + 1] = b' '; } block_depth -= 1; i += 2; continue; }
+            if b == b'/' && next == Some(b'*') {
+                if i + 1 < out.len() {
+                    out[i + 1] = b' ';
+                }
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && next == Some(b'/') {
+                if i + 1 < out.len() {
+                    out[i + 1] = b' ';
+                }
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
             i += 1;
             continue;
         }
         if in_string {
-            if b != b'\n' { out[i] = b' '; }
-            if escaped { escaped = false; }
-            else if b == b'\\' { escaped = true; }
-            else if b == b'"' { in_string = false; }
+            if b != b'\n' {
+                out[i] = b' ';
+            }
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
             i += 1;
             continue;
         }
-        if b == b'/' && next == Some(b'/') { out[i]=b' '; if i+1<out.len(){out[i+1]=b' ';} in_line=true; i+=2; continue; }
-        if b == b'/' && next == Some(b'*') { out[i]=b' '; if i+1<out.len(){out[i+1]=b' ';} block_depth=1; i+=2; continue; }
-        if b == b'"' { out[i]=b' '; in_string=true; i+=1; continue; }
+        if b == b'/' && next == Some(b'/') {
+            out[i] = b' ';
+            if i + 1 < out.len() {
+                out[i + 1] = b' ';
+            }
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            out[i] = b' ';
+            if i + 1 < out.len() {
+                out[i + 1] = b' ';
+            }
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            out[i] = b' ';
+            in_string = true;
+            i += 1;
+            continue;
+        }
         i += 1;
     }
     String::from_utf8(out).unwrap_or_default()
@@ -240,7 +324,10 @@ pub fn call_context(source: &str, offset: usize) -> Option<CallCursor> {
     for i in (0..bytes.len()).rev() {
         match bytes[i] {
             b')' => depth += 1,
-            b'(' if depth == 0 => { open = Some(i); break; }
+            b'(' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
             b'(' => depth -= 1,
             _ => {}
         }
@@ -252,8 +339,16 @@ pub fn call_context(source: &str, offset: usize) -> Option<CallCursor> {
     let mut angle_depth = 0usize;
     while start > 0 {
         let b = before.as_bytes()[start - 1];
-        if b == b'>' { angle_depth += 1; start -= 1; continue; }
-        if b == b'<' && angle_depth > 0 { angle_depth -= 1; start -= 1; continue; }
+        if b == b'>' {
+            angle_depth += 1;
+            start -= 1;
+            continue;
+        }
+        if b == b'<' && angle_depth > 0 {
+            angle_depth -= 1;
+            start -= 1;
+            continue;
+        }
         if angle_depth > 0 || b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' {
             start -= 1;
         } else {
@@ -261,7 +356,12 @@ pub fn call_context(source: &str, offset: usize) -> Option<CallCursor> {
         }
     }
     let callee = before[start..end].trim().to_string();
-    if callee.is_empty() || matches!(callee.as_str(), "if" | "for" | "fn" | "function" | "task" | "shell" | "__shell") {
+    if callee.is_empty()
+        || matches!(
+            callee.as_str(),
+            "if" | "for" | "fn" | "function" | "task" | "shell" | "__shell"
+        )
+    {
         return None;
     }
     let leading = before[..start].trim_end();
@@ -286,7 +386,12 @@ pub fn call_context(source: &str, offset: usize) -> Option<CallCursor> {
                 .then(|| candidate.to_string())
         })
         .collect();
-    Some(CallCursor { callee, supplied, active_parameter, value_of })
+    Some(CallCursor {
+        callee,
+        supplied,
+        active_parameter,
+        value_of,
+    })
 }
 
 #[cfg(test)]
@@ -323,7 +428,10 @@ mod tests {
     #[test]
     fn lexical_scan_reports_string_start() {
         let src = "var s = \"abc";
-        assert_eq!(lexical_scan(src, src.len()), (CursorLexicalState::String, Some(8)));
+        assert_eq!(
+            lexical_scan(src, src.len()),
+            (CursorLexicalState::String, Some(8))
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ fn process_run_returns_typed_status_and_bytes() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { run } from "std/process";
+            use pkg std::process::{ run };
             function main() -> int {
                 var result: ProcessResult = run(program: "/bin/sh", args: ["-c", "printf hello; printf err >&2; exit 7"]);
                 if result.exitCode != 7 { return 1; }
@@ -27,7 +27,7 @@ fn process_spawn_returns_opaque_runtime_handle_that_can_be_waited() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { spawn, pid, wait } from "std/process";
+            use pkg std::process::{ spawn, pid, wait };
             function main() -> int {
                 var child: Process = spawn(program: "/bin/sh", args: ["-c", "exit 6"]);
                 if pid(process: child) <= 0 { return 1; }
@@ -47,7 +47,7 @@ fn process_exit_requests_runtime_exit_without_terminating_embedder() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { exit } from "std/process";
+            use pkg std::process::{ exit };
             function main() -> int {
                 exit(code: 23);
                 return 99;

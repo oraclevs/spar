@@ -74,6 +74,9 @@ fn function_alias_is_accepted_but_formatter_canonicalizes_to_fn() {
     assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
 
     let formatted = format_source(&source).expect("function compatibility alias should format");
-    assert!(formatted.contains("fn identity(value: int) -> int"), "{formatted}");
+    assert!(
+        formatted.contains("fn identity(value: int) -> int"),
+        "{formatted}"
+    );
     assert!(!formatted.contains("function identity"), "{formatted}");
 }

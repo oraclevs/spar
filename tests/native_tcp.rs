@@ -61,7 +61,7 @@ fn spar_serves_one_http_response_over_native_tcp() {
 
     let source = format!(
         r#"
-        import nativeTcp;
+        use mod nativeTcp;
         fn main() -> int {{
             var listener: TcpListenerHandle = nativeTcp.listen(address: "{address}");
             var connection: TcpConnectionHandle = nativeTcp.accept(listener: listener);
@@ -103,24 +103,24 @@ fn local_tcp_package_loads_native_module_from_path_dependency() {
     let target = package.join(&artifact);
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::copy(module, &target).unwrap();
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/native_tcp_lib.spar");
+    let example =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_tcp_lib.spar");
     std::fs::copy(example, package.join("src/lib.spar")).unwrap();
     std::fs::write(
-        package.join("spar.package.spar"),
+        package.join("SparManifest.spar"),
         format!(
-            "struct Package {{ name: str = \"tcp\"; version: str = \"0.1.0\"; kind: str = \"library\"; entry: str = \"src/lib.spar\"; }};\nstruct Native {{ module: str = \"nativeTcp\"; abi: str = \"spar-native-1\"; capabilities: str = \"strings,bytes,typed-arrays,resources\"; {key}: str = \"{artifact}\"; }};\n"
+            "var sparConfig: Record = {{ name: \"tcp\"; version: \"0.1.0\"; kind: \"library\"; entry: \"src/lib.spar\"; native: {{ module: \"nativeTcp\"; abi: \"spar-native-1\"; capabilities: \"strings,bytes,typed-arrays,resources\"; {key}: \"{artifact}\"; }}; }};\n"
         ),
     )
     .unwrap();
     std::fs::write(
-        project.join("spar.package.spar"),
-        "struct Package { name: str = \"app\"; version: str = \"0.1.0\"; kind: str = \"application\"; entry: str = \"src/main.spar\"; };\n",
+        project.join("SparManifest.spar"),
+        "var sparConfig: Record = { name: \"app\"; version: \"0.1.0\"; kind: \"application\"; entry: \"src/main.spar\"; };\n",
     )
     .unwrap();
     std::fs::write(
         project.join("src/main.spar"),
-        "import pkg { listen, localAddress } from \"tcp\";\nfn main() -> int { var listener = listen(address: \"127.0.0.1:0\"); var address = localAddress(listener: listener); if address.length() > 0 { return 0; } return 1; };\n",
+        "use pkg tcp::{ listen, localAddress };\nfn main() -> int { var listener = listen(address: \"127.0.0.1:0\"); var address = localAddress(listener: listener); if address.length() > 0 { return 0; } return 1; };\n",
     )
     .unwrap();
     let data = temp.path().join("data");

@@ -200,9 +200,13 @@ impl Engine {
         &self,
         program: &std::sync::Arc<CompiledProgram>,
     ) -> Result<ExecutionOutcome, Vec<SparError>> {
+        let mut context = crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir);
+        if program.modules[program.entry.0 as usize].checked.program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         self.execute_compiled_with_context(
             program,
-            crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir),
+            context,
         )
     }
 
@@ -255,6 +259,18 @@ impl Engine {
             .map(|exit_status| ExecutionOutcome { exit_status })
     }
 
+    /// Invoke a compiled function reference or closure and return its runtime
+    /// value. Function values must come from this same compiled program.
+    pub fn call_compiled_value_with_context(
+        &self,
+        program: &std::sync::Arc<CompiledProgram>,
+        callable: Value,
+        arguments: Vec<Value>,
+        context: crate::runtime::RuntimeContext,
+    ) -> Result<Value, Vec<SparError>> {
+        crate::runtime::call_value_with_context(program, callable, arguments, context)
+    }
+
     pub fn execute_path(&self, path: &Path) -> Result<ExecutionOutcome, Vec<SparError>> {
         self.with_path(path).execute_source(&read_source(path)?)
     }
@@ -269,6 +285,9 @@ impl Engine {
         let engine = self.with_path(path);
         let program = engine.compile_source(&read_source(path)?)?;
         let mut context = crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir);
+        if program.modules[program.entry.0 as usize].checked.program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         context.set_args(program_args);
         engine.execute_compiled_with_context(&program, context)
     }
@@ -341,7 +360,7 @@ mod tests {
                 crate::ast::SparType::Void,
                 move |args| {
                     let ConfigValue::Str(message) = &args[0] else {
-                        return Err("expected str".to_string());
+                        return Err("expected string".to_string());
                     };
                     recorded_in_closure.lock().unwrap().push(message.clone());
                     Ok(ConfigValue::Int(0))
@@ -511,7 +530,7 @@ mod tests {
         let marker = temp.path().join("loop-output");
         let source = format!(
             r#"
-            function writeTwice(items: [str]) -> __shell {{
+            function writeTwice(items: [string]) -> __shell {{
                 return __shell {{
                     for item in items {{
                         printf x >> "{}";
@@ -541,7 +560,7 @@ mod tests {
         let marker = temp.path().join("nested-loop-output");
         let source = format!(
             r#"
-            function writeGrid(items: [str]) -> __shell {{
+            function writeGrid(items: [string]) -> __shell {{
                 return __shell {{
                     var mut count: int = 0;
                     for outer in items {{
@@ -581,7 +600,7 @@ mod tests {
         let source = format!(
             r#"
             function main() -> __shell {{
-                var mut name: str = "Obi Charles";
+                var mut name: string = "Obi Charles";
                 var plan: __shell = __shell {{
                     printf "%s" "${{name}}" > "{}";
                 }};
@@ -627,7 +646,7 @@ mod tests {
             r#"
             function main() -> __shell {{
                 return __shell {{
-                    var branch: str = $(printf "main\n\n");
+                    var branch: string = $(printf "main\n\n");
                     if branch == "main" {{
                         printf yes > "{}";
                     }}
@@ -801,6 +820,92 @@ mod tests {
     }
 
     #[test]
+    fn compiled_value_calls_preserve_closures_without_recompiling() {
+        let engine = Engine::default();
+        let mut session = engine.session();
+        session
+            .eval("function make() -> fn(int) -> int { return fn(x: int) -> int => x + 1; };")
+            .unwrap();
+        let program = session.compile_committed().unwrap();
+        let make = program.function_entry("make").expect("named entry");
+        let context = || crate::runtime::RuntimeContext::for_base_dir(program.base_dir());
+        let callback = engine
+            .call_compiled_value_with_context(&program, Value::Function(make), vec![], context())
+            .unwrap();
+        for input in [1, 41] {
+            let result = engine
+                .call_compiled_value_with_context(
+                    &program,
+                    callback.clone(),
+                    vec![Value::Int(input)],
+                    context(),
+                )
+                .unwrap();
+            assert_eq!(result, Value::Int(input + 1));
+        }
+    }
+
+    #[test]
+    fn compiled_struct_retains_callback_field() {
+        let engine = Engine::default();
+        let program = engine
+            .compile_source(
+                "struct Hook { callback: fn(int) -> int; }; \
+                 function make() -> Hook { \
+                   return Hook(callback: fn(x: int) -> int => x * 2); \
+                 };",
+            )
+            .unwrap();
+        let make = program.function_entry("make").unwrap();
+        let context = || crate::runtime::RuntimeContext::for_base_dir(program.base_dir());
+        let config = engine
+            .call_compiled_value_with_context(&program, Value::Function(make), vec![], context())
+            .unwrap();
+        let Value::Object(fields) = config else {
+            panic!("expected structured config");
+        };
+        let callback = fields.get("callback").unwrap().clone();
+        assert_eq!(
+            engine
+                .call_compiled_value_with_context(
+                    &program,
+                    callback,
+                    vec![Value::Int(21)],
+                    context(),
+                )
+                .unwrap(),
+            Value::Int(42)
+        );
+    }
+
+    #[test]
+    fn compiled_function_entry_resolves_import_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("callbacks.spar"),
+            "function label() -> string { return \"imported\"; };",
+        )
+        .unwrap();
+        let engine = Engine::default().with_base_dir(temp.path());
+        let program = engine
+            .compile_source("use mod callbacks as callbacks;")
+            .unwrap();
+        let entry = program
+            .function_entry("callbacks::label")
+            .expect("imported entry");
+        let value = engine
+            .call_compiled_value_with_context(
+                &program,
+                Value::Function(entry),
+                vec![],
+                crate::runtime::RuntimeContext::for_base_dir(program.base_dir()),
+            )
+            .unwrap();
+        assert_eq!(value, Value::String("imported".into()));
+        assert!(program.function_entry("missing").is_none());
+    }
+
+    #[test]
     fn native_redirections_support_generic_fds_order_and_both_streams() {
         let temp = tempfile::tempdir().unwrap();
         let stdout = temp.path().join("stdout");
@@ -838,8 +943,8 @@ mod tests {
             r#"
             function main() -> __shell {{
                 return __shell {{
-                    var exists: str = $(test -f "{}" && echo true || echo false);
-                    var lines: str = $(printf "one\ntwo\n" | wc -l);
+                    var exists: string = $(test -f "{}" && echo true || echo false);
+                    var lines: string = $(printf "one\ntwo\n" | wc -l);
                     printf "%s:%s" "${{exists}}" "${{lines}}" > "{}";
                 }};
             }};
@@ -855,7 +960,7 @@ mod tests {
     fn command_substitution_nonzero_is_user_eval_error_not_internal_runtime_error() {
         let errors = Engine::default()
             .execute_source(
-                "function main() -> __shell {\n    return __shell {\n        var value: str = $(false);\n        echo \"${value}\";\n    };\n};\n",
+                "function main() -> __shell {\n    return __shell {\n        var value: string = $(false);\n        echo \"${value}\";\n    };\n};\n",
             )
             .unwrap_err();
         let rendered = errors
@@ -897,7 +1002,7 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         let source = format!(
             r#"
-            function enter(path: str) -> __shell {{
+            function enter(path: string) -> __shell {{
                 return __shell {{
                     cd "${{path}}";
                 }};
@@ -930,7 +1035,7 @@ mod tests {
         let marker = temp.path().join("stress.txt");
         let source = format!(
             r#"
-            function writeSummary(path: str, files: List<str>) -> __shell {{
+            function writeSummary(path: string, files: List<string>) -> __shell {{
                 return __shell {{
                     var mut count: int = 0;
                     for file in files {{
@@ -945,7 +1050,7 @@ mod tests {
 
             function main() -> __shell {{
                 return __shell {{
-                    var files: List<str> = [
+                    var files: List<string> = [
                         "Cargo.toml",
                         "Cargo.lock",
                         "src/main.rs",
@@ -1017,7 +1122,7 @@ mod tests {
         let source = format!(
             r#"
             function main() -> __shell {{
-                var name: str = "expanded";
+                var name: string = "expanded";
                 return __shell {{ printf "%s" '${{name}}' > "{}"; }};
             }};
             "#,
@@ -1034,7 +1139,7 @@ mod tests {
         let source = format!(
             r#"
             function main() -> __shell {{
-                var files: List<str> = ["one two", "three"];
+                var files: List<string> = ["one two", "three"];
                 return __shell {{ printf "%s\n" ...${{files}} > "{}"; }};
             }};
             "#,

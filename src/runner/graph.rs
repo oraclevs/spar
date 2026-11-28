@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BoundValue, RunnerError, ScalarKind, Task, TaskInvocation, TaskSet};
+use super::{BoundValue, PlanningExpr, RunnerError, ScalarKind, Task, TaskInvocation, TaskSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionPlan {
@@ -17,8 +17,7 @@ pub(super) fn plan(
     task_set: &TaskSet,
     invocation: &TaskInvocation,
 ) -> Result<ExecutionPlan, RunnerError> {
-    let requested_task = task_set.get(&invocation.task)?.clone();
-    let requested = requested_task.name.clone();
+    let requested = task_set.get(&invocation.task)?.name.clone();
     let mut permanent = BTreeSet::new();
     let mut temporary = BTreeSet::new();
     let mut stack = Vec::new();
@@ -26,27 +25,16 @@ pub(super) fn plan(
 
     visit(
         task_set,
-        &requested,
+        &TaskInvocation {
+            task: requested,
+            arguments: invocation.arguments.clone(),
+        },
         &mut permanent,
         &mut temporary,
         &mut stack,
         &mut ordered,
     )?;
-    let requested_values = bind(task_set, invocation)?.parameter_values;
-
-    Ok(ExecutionPlan {
-        tasks: ordered
-            .into_iter()
-            .map(|task| BoundTask {
-                parameter_values: if task.name == requested {
-                    requested_values.clone()
-                } else {
-                    BTreeMap::new()
-                },
-                task,
-            })
-            .collect(),
-    })
+    Ok(ExecutionPlan { tasks: ordered })
 }
 
 pub(super) fn bind(
@@ -224,56 +212,99 @@ fn parse_argument(
     Ok(value)
 }
 
+type NodeKey = (String, BTreeMap<String, BoundValue>);
+const MAX_TASK_NODES: usize = 512;
+
+fn node_label(key: &NodeKey) -> String {
+    if key.1.is_empty() {
+        return key.0.clone();
+    }
+    let args = key
+        .1
+        .iter()
+        .map(|(name, value)| format!("{name}={value:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}({args})", key.0)
+}
+
 fn visit(
     task_set: &TaskSet,
-    task_name: &str,
-    permanent: &mut BTreeSet<String>,
-    temporary: &mut BTreeSet<String>,
-    stack: &mut Vec<String>,
-    ordered: &mut Vec<Task>,
+    invocation: &TaskInvocation,
+    permanent: &mut BTreeSet<NodeKey>,
+    temporary: &mut BTreeSet<NodeKey>,
+    stack: &mut Vec<NodeKey>,
+    ordered: &mut Vec<BoundTask>,
 ) -> Result<(), RunnerError> {
-    if permanent.contains(task_name) {
-        return Ok(());
-    }
-    if temporary.contains(task_name) {
-        let start = stack
-            .iter()
-            .position(|name| name == task_name)
-            .expect("temporary task must be on the dependency stack");
-        let mut path = stack[start..].to_vec();
-        path.push(task_name.to_owned());
-        return Err(RunnerError::DependencyCycle { path });
-    }
-
     let task = task_set
-        .source_task(task_name)
+        .source_task(&invocation.task)
         .ok_or_else(|| RunnerError::MissingDependency {
-            task: stack
-                .last()
-                .expect("only dependencies may be missing")
-                .clone(),
-            dependency: task_name.to_owned(),
+            task: stack.last().map_or_else(String::new, |key| key.0.clone()),
+            dependency: invocation.task.clone(),
         })?
         .clone();
-    temporary.insert(task.name.clone());
-    stack.push(task.name.clone());
+    let parameter_values = bind_arguments(&task, &invocation.arguments)?;
+    let key = (task.name.clone(), parameter_values.clone());
+    if permanent.contains(&key) {
+        return Ok(());
+    }
+    if temporary.contains(&key) {
+        let start = stack
+            .iter()
+            .position(|entry| entry == &key)
+            .expect("temporary task must be on the dependency stack");
+        let mut path = stack[start..].iter().map(node_label).collect::<Vec<_>>();
+        path.push(node_label(&key));
+        return Err(RunnerError::DependencyCycle { path });
+    }
+    if permanent.len() + temporary.len() >= MAX_TASK_NODES {
+        let mut path = stack.iter().map(node_label).collect::<Vec<_>>();
+        path.push(node_label(&key));
+        return Err(RunnerError::DependencyGraphLimit { limit: MAX_TASK_NODES, path });
+    }
+    temporary.insert(key.clone());
+    stack.push(key.clone());
 
     for dependency in &task.dependencies {
-        visit(task_set, dependency, permanent, temporary, stack, ordered)?;
+        let arguments = dependency.arguments.iter().map(|argument| {
+            planning_value(&argument.value, &parameter_values)
+                .map(|value| format!("{}={value}", argument.name))
+                .map_err(|reason| RunnerError::InvalidPlanningArgument {
+                    task: task.name.clone(),
+                    argument: argument.name.clone(),
+                    reason: reason.into(),
+                })
+        }).collect::<Result<Vec<_>, _>>()?;
+        visit(task_set, &TaskInvocation { task: dependency.task.clone(), arguments }, permanent, temporary, stack, ordered)?;
     }
 
-    temporary.remove(&task.name);
+    temporary.remove(&key);
     stack.pop();
-    permanent.insert(task.name.clone());
-    ordered.push(task);
+    permanent.insert(key);
+    ordered.push(BoundTask { task, parameter_values });
     Ok(())
+}
+
+fn planning_value(expr: &PlanningExpr, values: &BTreeMap<String, BoundValue>) -> Result<String, &'static str> {
+    match expr {
+        PlanningExpr::Literal(value) => Ok(value.clone()),
+        PlanningExpr::Parameter(name) => match values.get(name) {
+            Some(BoundValue::Scalar(value)) => Ok(value.clone()),
+            _ => Err("referenced task parameter is not bound to one scalar"),
+        },
+        PlanningExpr::Add(left, right) => {
+            let left = planning_value(left, values)?.parse::<i64>().map_err(|_| "integer addition needs integer operands")?;
+            let right = planning_value(right, values)?.parse::<i64>().map_err(|_| "integer addition needs integer operands")?;
+            left.checked_add(right).map(|value| value.to_string()).ok_or("integer addition overflow")
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::runner::{BoundValue, ScalarKind, Task, TaskInvocation, TaskParameter, TaskSet};
+    use crate::runner::{BoundValue, ScalarKind, Task, TaskDependency, TaskInvocation, TaskParameter, TaskSet};
 
     fn task(name: &str, dependencies: &[&str]) -> Task {
         Task {
@@ -285,9 +316,13 @@ mod tests {
             private: false,
             group: None,
             confirm: None,
-            dependencies: dependencies.iter().map(|name| (*name).to_owned()).collect(),
+            dependencies: dependencies.iter().map(|name| TaskDependency {
+                task: (*name).to_owned(),
+                arguments: Vec::new(),
+            }).collect(),
             parameters: Vec::new(),
             environment: BTreeMap::new(),
+            no_env: false,
             cwd: None,
             commands: Vec::new(),
         }
@@ -477,6 +512,7 @@ mod tests {
                 },
             ],
             environment: BTreeMap::new(),
+            no_env: false,
             cwd: None,
             commands: Vec::new(),
         }])
@@ -571,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_does_not_consume_arguments_for_dependencies() {
+    fn plan_binds_default_arguments_for_dependencies() {
         let tasks = TaskSet::new(vec![
             task("Deploy", &["Configure"]),
             task_with_parameter(
@@ -579,7 +615,7 @@ mod tests {
                 TaskParameter {
                     name: "environment".to_owned(),
                     kind: ScalarKind::Str,
-                    default: None,
+                    default: Some("dev".to_owned()),
                     variadic: false,
                 },
             ),
@@ -593,7 +629,7 @@ mod tests {
             })
             .unwrap();
 
-        assert!(plan.tasks[0].parameter_values.is_empty());
+        assert_eq!(plan.tasks[0].parameter_values.get("environment"), Some(&BoundValue::Scalar("dev".to_owned())));
         assert_eq!(plan.tasks[0].task.name, "Configure");
     }
 
@@ -899,5 +935,24 @@ mod tests {
                 BoundValue::Variadic(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
             )])
         );
+    }
+
+    #[test]
+    fn planner_limits_deep_dependency_expansion() {
+        let tasks = (0..=super::MAX_TASK_NODES)
+            .map(|index| {
+                let mut current = task(&format!("Task{index}"), &[]);
+                if index < super::MAX_TASK_NODES {
+                    current.dependencies.push(TaskDependency {
+                        task: format!("Task{}", index + 1),
+                        arguments: vec![],
+                    });
+                }
+                current
+            })
+            .collect();
+        let tasks = TaskSet::new(tasks).unwrap();
+        let error = tasks.plan(&TaskInvocation { task: "Task0".into(), arguments: vec![] }).unwrap_err();
+        assert!(matches!(error, crate::runner::RunnerError::DependencyGraphLimit { limit: 512, .. }));
     }
 }

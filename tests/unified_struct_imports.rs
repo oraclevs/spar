@@ -17,8 +17,8 @@ fn unified_struct_repeated_imports_share_module_helpers() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { First } from "./models.spar";
-        import { Second } from "./models.spar";
+        use mod models::{ First };
+        use mod models::{ Second };
         fn main() -> int {
             var first: First = First();
             var second: Second = Second();
@@ -42,7 +42,7 @@ fn unified_struct_aliased_recursive_type_keeps_its_identity() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Node as Link } from "./models.spar";
+        use mod models::{ Node as Link };
         fn main() -> int {
             var node: Link = Link(value: 9, next: some(value: Link(value: 2)));
             return node.next.unwrapOr(fallback: Link(value: 3)).value;
@@ -59,7 +59,7 @@ fn unified_struct_imports_generic_constructor_and_nested_dependency() {
     std::fs::write(
         dir.path().join("models.spar"),
         r#"
-        export struct Person { name: str; };
+        export struct Person { name: string; };
         export struct Box<T> { value: T; };
         export struct Team { owner: Person; };
     "#,
@@ -69,7 +69,7 @@ fn unified_struct_imports_generic_constructor_and_nested_dependency() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Box, Team, Person } from "./models.spar";
+        use mod models::{ Box, Team, Person };
         fn main() -> int {
             var box: Box<int> = Box<int>(value: 9);
             var team: Team = Team(owner: Person(name: "Ada"));
@@ -91,7 +91,7 @@ fn unified_struct_import_rejects_private_declaration() {
     .unwrap();
     assert!(Engine::default()
         .with_base_dir(dir.path())
-        .check_source("import { Hidden } from \"./models.spar\";")
+        .check_source("use mod models::{ Hidden };")
         .is_err());
 }
 
@@ -111,7 +111,7 @@ fn unified_struct_import_defaults_resolve_in_declaring_module() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Item } from "./models.spar";
+        use mod models::{ Item };
         var seed: int = 99;
         fn main() -> int { var item: Item = Item(); return item.value; };
     "#,
@@ -130,15 +130,15 @@ fn unified_struct_aliased_imports_keep_distinct_shapes() {
     .unwrap();
     std::fs::write(
         dir.path().join("b.spar"),
-        "export struct Item { text: str; };",
+        "export struct Item { text: string; };",
     )
     .unwrap();
     let result = Engine::default()
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Item as NumberItem } from "./a.spar";
-        import { Item as TextItem } from "./b.spar";
+        use mod a::{ Item as NumberItem };
+        use mod b::{ Item as TextItem };
         fn main() -> int {
             var a: NumberItem = NumberItem(number: 9);
             var b: TextItem = TextItem(text: "nine");
@@ -154,13 +154,13 @@ fn unified_struct_aliased_imports_keep_distinct_shapes() {
 fn unified_struct_nested_imports_keep_module_type_identity() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.spar"), "private struct Detail { value: int = 7; }; export struct Item { detail: Detail = Detail(); };").unwrap();
-    std::fs::write(dir.path().join("b.spar"), "private struct Detail { text: str = \"b\"; }; export struct Item { detail: Detail = Detail(); };").unwrap();
+    std::fs::write(dir.path().join("b.spar"), "private struct Detail { text: string = \"b\"; }; export struct Item { detail: Detail = Detail(); };").unwrap();
     let result = Engine::default()
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Item as NumberItem } from "./a.spar";
-        import { Item as TextItem } from "./b.spar";
+        use mod a::{ Item as NumberItem };
+        use mod b::{ Item as TextItem };
         fn main() -> int {
             var a: NumberItem = NumberItem();
             var b: TextItem = TextItem();
@@ -191,7 +191,7 @@ fn unified_struct_import_keeps_method_enum_dependencies() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Event } from "./models.spar";
+        use mod models::{ Event };
         fn main() -> int { var event: Event = Event(amount: 3); event.kind(); return 0; };
     "#,
         )
@@ -210,7 +210,7 @@ fn unified_struct_diamond_imports_share_nominal_identity() {
     std::fs::write(
         dir.path().join("producer.spar"),
         r#"
-        import { Event } from "./models.spar";
+        use mod models::{ Event };
         fn make() -> Event { return Event(amount: 7); };
     "#,
     )
@@ -218,7 +218,7 @@ fn unified_struct_diamond_imports_share_nominal_identity() {
     std::fs::write(
         dir.path().join("consumer.spar"),
         r#"
-        import { Event } from "./models.spar";
+        use mod models::{ Event };
         fn read(event: Event) -> int { return event.amount; };
     "#,
     )
@@ -227,9 +227,9 @@ fn unified_struct_diamond_imports_share_nominal_identity() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Event } from "./models.spar";
-        import { make } from "./producer.spar";
-        import { read } from "./consumer.spar";
+        use mod models::{ Event };
+        use mod producer::{ make };
+        use mod consumer::{ read };
         fn main() -> int { var event: Event = make(); return read(event: event); };
     "#,
         )
@@ -254,7 +254,7 @@ fn unified_struct_transitive_dependencies_keep_their_methods() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Outer, read } from "./models.spar";
+        use mod models::{ Outer, read };
         fn main() -> int { return read(value: Outer()); };
     "#,
         )
@@ -276,7 +276,7 @@ fn unified_struct_diamond_imports_deduplicate_source_methods() {
     std::fs::write(
         dir.path().join("producer.spar"),
         r#"
-        import { Event } from "./models.spar";
+        use mod models::{ Event };
         fn make() -> Event { return Event(amount: 7); };
     "#,
     )
@@ -285,8 +285,8 @@ fn unified_struct_diamond_imports_deduplicate_source_methods() {
         .with_base_dir(dir.path())
         .execute_source(
             r#"
-        import { Event } from "./models.spar";
-        import { make } from "./producer.spar";
+        use mod models::{ Event };
+        use mod producer::{ make };
         fn main() -> int { var event: Event = make(); return event.read(); };
     "#,
         )
@@ -309,7 +309,7 @@ fn private_dependency_cannot_be_constructed_by_implicit_short_name() {
     assert!(engine
         .check_source(
             r#"
-        import { Visible } from "./models.spar";
+        use mod models::{ Visible };
         fn main() -> int { var hidden: Hidden = Hidden(value: 19); return hidden.value; };
     "#
         )
@@ -318,7 +318,7 @@ fn private_dependency_cannot_be_constructed_by_implicit_short_name() {
         engine
             .execute_source(
                 r#"
-        import { Visible } from "./models.spar";
+        use mod models::{ Visible };
         fn main() -> int { var visible: Visible = Visible(); return visible.hidden.value; };
     "#
             )
@@ -347,7 +347,7 @@ fn imported_closure_annotations_keep_module_type_identity() {
             .with_base_dir(dir.path())
             .execute_source(
                 r#"
-        import { value } from "./models.spar";
+        use mod models::{ value };
         fn main() -> int { return value(); };
     "#
             )
@@ -355,4 +355,23 @@ fn imported_closure_annotations_keep_module_type_identity() {
             .exit_status,
         7
     );
+}
+
+#[test]
+fn callback_field_builtin_result_does_not_require_transitive_export() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("sdk.spar"),
+        r#"
+        export struct Context { cwd: string; };
+        export struct Detector {
+            callback: Option<fn(context: Context) -> ShellResult<Record, string>>;
+        };
+        "#,
+    )
+    .unwrap();
+    let engine = spar::Engine::default().with_base_dir(temp.path());
+    engine
+        .check_source("use mod sdk::{ Detector };")
+        .expect("built-in ShellResult must not be imported as a package type");
 }

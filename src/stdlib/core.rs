@@ -1,5 +1,5 @@
-use crate::runtime::value::Shared;
 use crate::ast::{CallableParamType, SparType};
+use crate::runtime::value::Shared;
 use crate::runtime::{NativeFunction, NativeMethod, NativeRegistry, Value};
 
 use super::support::{error, int_arg};
@@ -137,7 +137,11 @@ fn register_sum_type_constructors(registry: &mut NativeRegistry) {
         .register(NativeFunction::sync(
             "nativeCore",
             "ok",
-            vec![("value", t), ("quiet", SparType::Bool), ("pretty", SparType::Bool)],
+            vec![
+                ("value", t),
+                ("quiet", SparType::Bool),
+                ("pretty", SparType::Bool),
+            ],
             result_te.clone(),
             true,
             |_context, args| {
@@ -153,7 +157,9 @@ fn register_sum_type_constructors(registry: &mut NativeRegistry) {
                     Some(Value::Bool(pretty)) => *pretty,
                     _ => return Err(error("ok pretty must be a bool")),
                 };
-                Ok(Value::Result(Ok(crate::runtime::value::OkBox::with_flags(value, quiet, pretty))))
+                Ok(Value::Result(Ok(crate::runtime::value::OkBox::with_flags(
+                    value, quiet, pretty,
+                ))))
             },
         ))
         .expect("nativeCore::ok registration must be unique");
@@ -178,7 +184,9 @@ fn register_sum_type_constructors(registry: &mut NativeRegistry) {
                     }
                     _ => return Err(error("err exitCode must be an int")),
                 };
-                Ok(Value::Result(Err(crate::runtime::value::ErrBox::with_exit_code(value, code))))
+                Ok(Value::Result(Err(
+                    crate::runtime::value::ErrBox::with_exit_code(value, code),
+                )))
             },
         ))
         .expect("nativeCore::err registration must be unique");
@@ -187,7 +195,7 @@ fn register_sum_type_constructors(registry: &mut NativeRegistry) {
 fn register_collection_methods(registry: &mut NativeRegistry) {
     registry
         .register_method(NativeMethod::sync(
-            "str",
+            "string",
             "length",
             SparType::Str,
             vec![],
@@ -198,7 +206,7 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
         .expect("str.length registration must be unique");
     registry
         .register_method(NativeMethod::sync(
-            "str",
+            "string",
             "utf8ByteLength",
             SparType::Str,
             vec![],
@@ -209,7 +217,7 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
         .expect("str.utf8ByteLength registration must be unique");
     registry
         .register_method(NativeMethod::sync(
-            "str",
+            "string",
             "isEmpty",
             SparType::Str,
             vec![],
@@ -221,47 +229,127 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
 
     for method in [
         NativeMethod::sync(
-            "str", "contains", SparType::Str, vec![("needle", SparType::Str)], SparType::Bool, false,
-            |_context, args| Ok(Value::Bool(string_receiver(args)?.contains(string_arg(args, 1, "str.contains", "needle")?))),
-        ),
-        NativeMethod::sync(
-            "str", "startsWith", SparType::Str, vec![("prefix", SparType::Str)], SparType::Bool, false,
-            |_context, args| Ok(Value::Bool(string_receiver(args)?.starts_with(string_arg(args, 1, "str.startsWith", "prefix")?))),
-        ),
-        NativeMethod::sync(
-            "str", "endsWith", SparType::Str, vec![("suffix", SparType::Str)], SparType::Bool, false,
-            |_context, args| Ok(Value::Bool(string_receiver(args)?.ends_with(string_arg(args, 1, "str.endsWith", "suffix")?))),
-        ),
-        NativeMethod::sync(
-            "str", "trim", SparType::Str, vec![], SparType::Str, false,
-            |_context, args| Ok(Value::String(string_receiver(args)?.trim().to_string())),
-        ),
-        NativeMethod::sync(
-            "str", "trimStart", SparType::Str, vec![], SparType::Str, false,
-            |_context, args| Ok(Value::String(string_receiver(args)?.trim_start().to_string())),
-        ),
-        NativeMethod::sync(
-            "str", "trimEnd", SparType::Str, vec![], SparType::Str, false,
-            |_context, args| Ok(Value::String(string_receiver(args)?.trim_end().to_string())),
-        ),
-        NativeMethod::sync(
-            "str", "toLowerCase", SparType::Str, vec![], SparType::Str, false,
-            |_context, args| Ok(Value::String(string_receiver(args)?.to_lowercase())),
-        ),
-        NativeMethod::sync(
-            "str", "toUpperCase", SparType::Str, vec![], SparType::Str, false,
-            |_context, args| Ok(Value::String(string_receiver(args)?.to_uppercase())),
-        ),
-        NativeMethod::sync(
-            "str", "split", SparType::Str, vec![("separator", SparType::Str)], SparType::List(Box::new(SparType::Str)), false,
+            "string",
+            "contains",
+            SparType::Str,
+            vec![("needle", SparType::Str)],
+            SparType::Bool,
+            false,
             |_context, args| {
-                let source = string_receiver(args)?;
-                let separator = string_arg(args, 1, "str.split", "separator")?;
-                Ok(Value::List(source.split(separator).map(|part| Value::String(part.to_string())).collect()))
+                Ok(Value::Bool(string_receiver(args)?.contains(string_arg(
+                    args,
+                    1,
+                    "str.contains",
+                    "needle",
+                )?)))
             },
         ),
         NativeMethod::sync(
-            "str", "replace", SparType::Str, vec![("from", SparType::Str), ("to", SparType::Str)], SparType::Str, false,
+            "string",
+            "startsWith",
+            SparType::Str,
+            vec![("prefix", SparType::Str)],
+            SparType::Bool,
+            false,
+            |_context, args| {
+                Ok(Value::Bool(string_receiver(args)?.starts_with(string_arg(
+                    args,
+                    1,
+                    "str.startsWith",
+                    "prefix",
+                )?)))
+            },
+        ),
+        NativeMethod::sync(
+            "string",
+            "endsWith",
+            SparType::Str,
+            vec![("suffix", SparType::Str)],
+            SparType::Bool,
+            false,
+            |_context, args| {
+                Ok(Value::Bool(string_receiver(args)?.ends_with(string_arg(
+                    args,
+                    1,
+                    "str.endsWith",
+                    "suffix",
+                )?)))
+            },
+        ),
+        NativeMethod::sync(
+            "string",
+            "trim",
+            SparType::Str,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| Ok(Value::String(string_receiver(args)?.trim().to_string())),
+        ),
+        NativeMethod::sync(
+            "string",
+            "trimStart",
+            SparType::Str,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| {
+                Ok(Value::String(
+                    string_receiver(args)?.trim_start().to_string(),
+                ))
+            },
+        ),
+        NativeMethod::sync(
+            "string",
+            "trimEnd",
+            SparType::Str,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| Ok(Value::String(string_receiver(args)?.trim_end().to_string())),
+        ),
+        NativeMethod::sync(
+            "string",
+            "toLowerCase",
+            SparType::Str,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| Ok(Value::String(string_receiver(args)?.to_lowercase())),
+        ),
+        NativeMethod::sync(
+            "string",
+            "toUpperCase",
+            SparType::Str,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| Ok(Value::String(string_receiver(args)?.to_uppercase())),
+        ),
+        NativeMethod::sync(
+            "string",
+            "split",
+            SparType::Str,
+            vec![("separator", SparType::Str)],
+            SparType::List(Box::new(SparType::Str)),
+            false,
+            |_context, args| {
+                let source = string_receiver(args)?;
+                let separator = string_arg(args, 1, "str.split", "separator")?;
+                Ok(Value::List(
+                    source
+                        .split(separator)
+                        .map(|part| Value::String(part.to_string()))
+                        .collect(),
+                ))
+            },
+        ),
+        NativeMethod::sync(
+            "string",
+            "replace",
+            SparType::Str,
+            vec![("from", SparType::Str), ("to", SparType::Str)],
+            SparType::Str,
+            false,
             |_context, args| {
                 let source = string_receiver(args)?;
                 let from = string_arg(args, 1, "str.replace", "from")?;
@@ -270,18 +358,31 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             },
         ),
         NativeMethod::sync(
-            "str", "substring", SparType::Str,
-            vec![("start", SparType::Int), ("end", applied("Option", vec![SparType::Int]))],
-            SparType::Str, false,
+            "string",
+            "substring",
+            SparType::Str,
+            vec![
+                ("start", SparType::Int),
+                ("end", applied("Option", vec![SparType::Int])),
+            ],
+            SparType::Str,
+            false,
             |_context, args| substring_value(args),
         ),
         NativeMethod::sync(
-            "str", "indexOf", SparType::Str, vec![("needle", SparType::Str)], applied("Option", vec![SparType::Int]), false,
+            "string",
+            "indexOf",
+            SparType::Str,
+            vec![("needle", SparType::Str)],
+            applied("Option", vec![SparType::Int]),
+            false,
             |_context, args| string_index_of(args),
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("str.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("str.{name} registration must be unique"));
     }
 
     let t = type_parameter("T");
@@ -309,19 +410,30 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
         ))
         .expect("List.isEmpty registration must be unique");
 
-
     let option_t = applied("Option", vec![t.clone()]);
     for method in [
         NativeMethod::sync(
-            "List", "contains", list_t.clone(), vec![("value", t.clone())], SparType::Bool, false,
+            "List",
+            "contains",
+            list_t.clone(),
+            vec![("value", t.clone())],
+            SparType::Bool,
+            false,
             |_context, args| {
                 let receiver = list_receiver(args)?;
-                let value = args.get(1).ok_or_else(|| error("missing List.contains value"))?;
+                let value = args
+                    .get(1)
+                    .ok_or_else(|| error("missing List.contains value"))?;
                 Ok(Value::Bool(receiver.iter().any(|item| item == value)))
             },
         ),
         NativeMethod::sync(
-            "List", "get", list_t.clone(), vec![("index", SparType::Int)], option_t.clone(), false,
+            "List",
+            "get",
+            list_t.clone(),
+            vec![("index", SparType::Int)],
+            option_t.clone(),
+            false,
             |_context, args| {
                 let receiver = list_receiver(args)?;
                 let index = non_negative_index(args.get(1), "List.get")?;
@@ -329,24 +441,59 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             },
         ),
         NativeMethod::sync(
-            "List", "first", list_t.clone(), vec![], option_t.clone(), false,
-            |_context, args| Ok(Value::Option(list_receiver(args)?.first().cloned().map(Box::new))),
-        ),
-        NativeMethod::sync(
-            "List", "last", list_t.clone(), vec![], option_t.clone(), false,
-            |_context, args| Ok(Value::Option(list_receiver(args)?.last().cloned().map(Box::new))),
-        ),
-        NativeMethod::sync(
-            "List", "indexOf", list_t.clone(), vec![("value", t.clone())], applied("Option", vec![SparType::Int]), false,
+            "List",
+            "first",
+            list_t.clone(),
+            vec![],
+            option_t.clone(),
+            false,
             |_context, args| {
-                let receiver = list_receiver(args)?;
-                let value = args.get(1).ok_or_else(|| error("missing List.indexOf value"))?;
-                let index = receiver.iter().position(|item| item == value).and_then(|index| i64::try_from(index).ok());
-                Ok(Value::Option(index.map(|index| Box::new(Value::Int(index)))))
+                Ok(Value::Option(
+                    list_receiver(args)?.first().cloned().map(Box::new),
+                ))
             },
         ),
         NativeMethod::sync(
-            "List", "reversed", list_t.clone(), vec![], list_t.clone(), false,
+            "List",
+            "last",
+            list_t.clone(),
+            vec![],
+            option_t.clone(),
+            false,
+            |_context, args| {
+                Ok(Value::Option(
+                    list_receiver(args)?.last().cloned().map(Box::new),
+                ))
+            },
+        ),
+        NativeMethod::sync(
+            "List",
+            "indexOf",
+            list_t.clone(),
+            vec![("value", t.clone())],
+            applied("Option", vec![SparType::Int]),
+            false,
+            |_context, args| {
+                let receiver = list_receiver(args)?;
+                let value = args
+                    .get(1)
+                    .ok_or_else(|| error("missing List.indexOf value"))?;
+                let index = receiver
+                    .iter()
+                    .position(|item| item == value)
+                    .and_then(|index| i64::try_from(index).ok());
+                Ok(Value::Option(
+                    index.map(|index| Box::new(Value::Int(index))),
+                ))
+            },
+        ),
+        NativeMethod::sync(
+            "List",
+            "reversed",
+            list_t.clone(),
+            vec![],
+            list_t.clone(),
+            false,
             |_context, args| {
                 let mut values = list_receiver(args)?.to_vec();
                 values.reverse();
@@ -355,58 +502,105 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
     }
 
     let u = type_parameter("U");
     for method in [
         NativeMethod::intrinsic(
-            "List", "map", list_t.clone(),
+            "List",
+            "map",
+            list_t.clone(),
             vec![("transform", callable(vec![("value", t.clone())], u.clone()))],
-            SparType::List(Box::new(u)), false,
+            SparType::List(Box::new(u)),
+            false,
             crate::runtime::NativeIntrinsic::DataMap,
         ),
         NativeMethod::intrinsic(
-            "List", "filter", list_t.clone(),
-            vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))],
-            list_t.clone(), false,
+            "List",
+            "filter",
+            list_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            list_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::DataFilter,
         ),
         NativeMethod::intrinsic(
-            "List", "take", list_t.clone(), vec![("count", SparType::Int)], list_t.clone(), false,
+            "List",
+            "take",
+            list_t.clone(),
+            vec![("count", SparType::Int)],
+            list_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::DataTake,
         ),
         NativeMethod::intrinsic(
-            "List", "skip", list_t.clone(), vec![("count", SparType::Int)], list_t.clone(), false,
+            "List",
+            "skip",
+            list_t.clone(),
+            vec![("count", SparType::Int)],
+            list_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::DataSkip,
         ),
         NativeMethod::intrinsic(
-            "List", "find", list_t.clone(),
-            vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))],
-            option_t.clone(), false,
+            "List",
+            "find",
+            list_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            option_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::DataFind,
         ),
         NativeMethod::intrinsic(
-            "List", "findIndex", list_t.clone(),
-            vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))],
-            applied("Option", vec![SparType::Int]), false,
+            "List",
+            "findIndex",
+            list_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            applied("Option", vec![SparType::Int]),
+            false,
             crate::runtime::NativeIntrinsic::DataFindIndex,
         ),
         NativeMethod::intrinsic(
-            "List", "any", list_t.clone(),
-            vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))],
-            SparType::Bool, false,
+            "List",
+            "any",
+            list_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            SparType::Bool,
+            false,
             crate::runtime::NativeIntrinsic::DataAny,
         ),
         NativeMethod::intrinsic(
-            "List", "every", list_t.clone(),
-            vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))],
-            SparType::Bool, false,
+            "List",
+            "every",
+            list_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            SparType::Bool,
+            false,
             crate::runtime::NativeIntrinsic::DataEvery,
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
     }
 
     registry
@@ -456,76 +650,165 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
 
     for method in [
         NativeMethod::sync_mut(
-            "List", "append", list_t.clone(), vec![("value", t.clone())], SparType::Void, false,
+            "List",
+            "append",
+            list_t.clone(),
+            vec![("value", t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
-                let Value::List(values) = receiver else { return Err(error("List.append receiver is not a list")); };
-                values.push(args.first().cloned().ok_or_else(|| error("missing List.append value"))?);
+                let Value::List(values) = receiver else {
+                    return Err(error("List.append receiver is not a list"));
+                };
+                values.push(
+                    args.first()
+                        .cloned()
+                        .ok_or_else(|| error("missing List.append value"))?,
+                );
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "add", list_t.clone(), vec![("value", t.clone())], SparType::Void, false,
+            "List",
+            "add",
+            list_t.clone(),
+            vec![("value", t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
-                let Value::List(values) = receiver else { return Err(error("List.add receiver is not a list")); };
-                values.push(args.first().cloned().ok_or_else(|| error("missing List.add value"))?);
+                let Value::List(values) = receiver else {
+                    return Err(error("List.add receiver is not a list"));
+                };
+                values.push(
+                    args.first()
+                        .cloned()
+                        .ok_or_else(|| error("missing List.add value"))?,
+                );
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "appendAll", list_t.clone(), vec![("values", list_t.clone())], SparType::Void, false,
+            "List",
+            "appendAll",
+            list_t.clone(),
+            vec![("values", list_t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
-                let incoming = match args.first() { Some(Value::List(values)) => values.clone(), _ => return Err(error("List.appendAll values must be a list")) };
-                let Value::List(values) = receiver else { return Err(error("List.appendAll receiver is not a list")); };
+                let incoming = match args.first() {
+                    Some(Value::List(values)) => values.clone(),
+                    _ => return Err(error("List.appendAll values must be a list")),
+                };
+                let Value::List(values) = receiver else {
+                    return Err(error("List.appendAll receiver is not a list"));
+                };
                 values.extend(incoming);
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "insert", list_t.clone(), vec![("index", SparType::Int), ("value", t.clone())], SparType::Void, false,
+            "List",
+            "insert",
+            list_t.clone(),
+            vec![("index", SparType::Int), ("value", t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
                 let index = non_negative_index(args.first(), "List.insert")?;
-                let value = args.get(1).cloned().ok_or_else(|| error("missing List.insert value"))?;
-                let Value::List(values) = receiver else { return Err(error("List.insert receiver is not a list")); };
-                if index > values.len() { return Err(error("List.insert index is out of bounds")); }
+                let value = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| error("missing List.insert value"))?;
+                let Value::List(values) = receiver else {
+                    return Err(error("List.insert receiver is not a list"));
+                };
+                if index > values.len() {
+                    return Err(error("List.insert index is out of bounds"));
+                }
                 values.insert(index, value);
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "insertAll", list_t.clone(), vec![("index", SparType::Int), ("values", list_t.clone())], SparType::Void, false,
+            "List",
+            "insertAll",
+            list_t.clone(),
+            vec![("index", SparType::Int), ("values", list_t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
                 let index = non_negative_index(args.first(), "List.insertAll")?;
-                let incoming = match args.get(1) { Some(Value::List(values)) => values.clone(), _ => return Err(error("List.insertAll values must be a list")) };
-                let Value::List(values) = receiver else { return Err(error("List.insertAll receiver is not a list")); };
-                if index > values.len() { return Err(error("List.insertAll index is out of bounds")); }
+                let incoming = match args.get(1) {
+                    Some(Value::List(values)) => values.clone(),
+                    _ => return Err(error("List.insertAll values must be a list")),
+                };
+                let Value::List(values) = receiver else {
+                    return Err(error("List.insertAll receiver is not a list"));
+                };
+                if index > values.len() {
+                    return Err(error("List.insertAll index is out of bounds"));
+                }
                 values.splice(index..index, incoming);
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "set", list_t.clone(), vec![("index", SparType::Int), ("value", t.clone())], SparType::Void, false,
+            "List",
+            "set",
+            list_t.clone(),
+            vec![("index", SparType::Int), ("value", t.clone())],
+            SparType::Void,
+            false,
             |_context, receiver, args| {
                 let index = non_negative_index(args.first(), "List.set")?;
-                let value = args.get(1).cloned().ok_or_else(|| error("missing List.set value"))?;
-                let Value::List(values) = receiver else { return Err(error("List.set receiver is not a list")); };
-                let slot = values.get_mut(index).ok_or_else(|| error("List.set index is out of bounds"))?;
+                let value = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| error("missing List.set value"))?;
+                let Value::List(values) = receiver else {
+                    return Err(error("List.set receiver is not a list"));
+                };
+                let slot = values
+                    .get_mut(index)
+                    .ok_or_else(|| error("List.set index is out of bounds"))?;
                 *slot = value;
                 Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "remove", list_t.clone(), vec![("value", t.clone())], SparType::Bool, false,
+            "List",
+            "remove",
+            list_t.clone(),
+            vec![("value", t.clone())],
+            SparType::Bool,
+            false,
             |_context, receiver, args| {
-                let needle = args.first().ok_or_else(|| error("missing List.remove value"))?;
-                let Value::List(values) = receiver else { return Err(error("List.remove receiver is not a list")); };
-                if let Some(index) = values.iter().position(|item| item == needle) { values.remove(index); Ok(Value::Bool(true)) } else { Ok(Value::Bool(false)) }
+                let needle = args
+                    .first()
+                    .ok_or_else(|| error("missing List.remove value"))?;
+                let Value::List(values) = receiver else {
+                    return Err(error("List.remove receiver is not a list"));
+                };
+                if let Some(index) = values.iter().position(|item| item == needle) {
+                    values.remove(index);
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
             },
         ),
         NativeMethod::sync_mut(
-            "List", "removeAt", list_t.clone(), vec![("index", SparType::Int)], t.clone(), false,
+            "List",
+            "removeAt",
+            list_t.clone(),
+            vec![("index", SparType::Int)],
+            t.clone(),
+            false,
             |_context, receiver, args| {
                 let index = non_negative_index(args.first(), "List.removeAt")?;
-                let Value::List(values) = receiver else { return Err(error("List.removeAt receiver is not a list")); };
+                let Value::List(values) = receiver else {
+                    return Err(error("List.removeAt receiver is not a list"));
+                };
                 if index >= values.len() {
                     return Err(error("List.removeAt index is out of bounds"));
                 }
@@ -533,29 +816,54 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             },
         ),
         NativeMethod::sync_mut(
-            "List", "pop", list_t.clone(), vec![], option_t.clone(), false,
+            "List",
+            "pop",
+            list_t.clone(),
+            vec![],
+            option_t.clone(),
+            false,
             |_context, receiver, _args| {
-                let Value::List(values) = receiver else { return Err(error("List.pop receiver is not a list")); };
+                let Value::List(values) = receiver else {
+                    return Err(error("List.pop receiver is not a list"));
+                };
                 Ok(Value::Option(values.pop().map(Box::new)))
             },
         ),
         NativeMethod::sync_mut(
-            "List", "clear", list_t.clone(), vec![], SparType::Void, false,
+            "List",
+            "clear",
+            list_t.clone(),
+            vec![],
+            SparType::Void,
+            false,
             |_context, receiver, _args| {
-                let Value::List(values) = receiver else { return Err(error("List.clear receiver is not a list")); };
-                values.clear(); Ok(Value::Void)
+                let Value::List(values) = receiver else {
+                    return Err(error("List.clear receiver is not a list"));
+                };
+                values.clear();
+                Ok(Value::Void)
             },
         ),
         NativeMethod::sync_mut(
-            "List", "reverse", list_t.clone(), vec![], SparType::Void, false,
+            "List",
+            "reverse",
+            list_t.clone(),
+            vec![],
+            SparType::Void,
+            false,
             |_context, receiver, _args| {
-                let Value::List(values) = receiver else { return Err(error("List.reverse receiver is not a list")); };
-                values.reverse(); Ok(Value::Void)
+                let Value::List(values) = receiver else {
+                    return Err(error("List.reverse receiver is not a list"));
+                };
+                values.reverse();
+                Ok(Value::Void)
             },
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("List.{name} registration must be unique"));
     }
 
     let bytes = SparType::Named("Bytes".into());
@@ -626,7 +934,10 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             "Bytes",
             "slice",
             bytes.clone(),
-            vec![("start", SparType::Int), ("end", applied("Option", vec![SparType::Int]))],
+            vec![
+                ("start", SparType::Int),
+                ("end", applied("Option", vec![SparType::Int])),
+            ],
             bytes.clone(),
             false,
             |_context, args| {
@@ -655,13 +966,17 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
                     return Err(error("Bytes.toUtf8 receiver is not Bytes"));
                 };
                 match String::from_utf8(values.clone()) {
-                    Ok(value) => Ok(Value::Result(Ok(crate::runtime::value::OkBox::new(Value::String(value))))),
-                    Err(err) => Ok(Value::Result(Err(crate::runtime::value::ErrBox::new(Value::Error(Box::new(crate::runtime::value::ErrorValue {
-                        message: err.to_string(),
-                        kind: "Utf8Error".into(),
-                        code: 0,
-                        cause: None,
-                    })))))),
+                    Ok(value) => Ok(Value::Result(Ok(crate::runtime::value::OkBox::new(
+                        Value::String(value),
+                    )))),
+                    Err(err) => Ok(Value::Result(Err(crate::runtime::value::ErrBox::new(
+                        Value::Error(Box::new(crate::runtime::value::ErrorValue {
+                            message: err.to_string(),
+                            kind: "Utf8Error".into(),
+                            code: 0,
+                            cause: None,
+                        })),
+                    )))),
                 }
             },
         ))
@@ -726,20 +1041,33 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
         ))
         .expect("Map.containsKey registration must be unique");
 
-
     let option_v = applied("Option", vec![v.clone()]);
     for method in [
         NativeMethod::sync(
-            "Map", "get", map.clone(), vec![("key", k.clone())], option_v.clone(), false,
+            "Map",
+            "get",
+            map.clone(),
+            vec![("key", k.clone())],
+            option_v.clone(),
+            false,
             |_context, args| {
                 let key = args.get(1).ok_or_else(|| error("missing Map.get key"))?;
-                Ok(Value::Option(map_receiver(args)?.get(key).cloned().map(Box::new)))
+                Ok(Value::Option(
+                    map_receiver(args)?.get(key).cloned().map(Box::new),
+                ))
             },
         ),
         NativeMethod::sync(
-            "Map", "containsValue", map.clone(), vec![("value", v.clone())], SparType::Bool, false,
+            "Map",
+            "containsValue",
+            map.clone(),
+            vec![("value", v.clone())],
+            SparType::Bool,
+            false,
             |_context, args| {
-                let value = args.get(1).ok_or_else(|| error("missing Map.containsValue value"))?;
+                let value = args
+                    .get(1)
+                    .ok_or_else(|| error("missing Map.containsValue value"))?;
                 Ok(Value::Bool(map_receiver(args)?.contains_value(value)))
             },
         ),
@@ -765,10 +1093,18 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             },
         ),
         NativeMethod::sync(
-            "Map", "getOr", map.clone(), vec![("key", k.clone()), ("fallback", v.clone())], v.clone(), false,
+            "Map",
+            "getOr",
+            map.clone(),
+            vec![("key", k.clone()), ("fallback", v.clone())],
+            v.clone(),
+            false,
             |_context, args| {
                 let key = args.get(1).ok_or_else(|| error("missing Map.getOr key"))?;
-                let fallback = args.get(2).cloned().ok_or_else(|| error("missing Map.getOr fallback"))?;
+                let fallback = args
+                    .get(2)
+                    .cloned()
+                    .ok_or_else(|| error("missing Map.getOr fallback"))?;
                 Ok(map_receiver(args)?.get(key).cloned().unwrap_or(fallback))
             },
         ),
@@ -776,50 +1112,92 @@ fn register_collection_methods(registry: &mut NativeRegistry) {
             "Map",
             "getOrElse",
             map.clone(),
-            vec![("key", k.clone()), ("fallback", callable(vec![], v.clone()))],
+            vec![
+                ("key", k.clone()),
+                ("fallback", callable(vec![], v.clone())),
+            ],
             v.clone(),
             false,
             crate::runtime::NativeIntrinsic::CoreMapGetOrElse,
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("Map.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("Map.{name} registration must be unique"));
     }
     for method in [
         NativeMethod::sync_mut(
-            "Map", "insert", map.clone(), vec![("key", k.clone()), ("value", v.clone())], option_v.clone(), false,
+            "Map",
+            "insert",
+            map.clone(),
+            vec![("key", k.clone()), ("value", v.clone())],
+            option_v.clone(),
+            false,
             |_context, receiver, args| {
-                let key = args.first().cloned().ok_or_else(|| error("missing Map.insert key"))?;
-                let value = args.get(1).cloned().ok_or_else(|| error("missing Map.insert value"))?;
-                let Value::Map(entries) = receiver else { return Err(error("Map.insert receiver is not a map")); };
+                let key = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| error("missing Map.insert key"))?;
+                let value = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| error("missing Map.insert value"))?;
+                let Value::Map(entries) = receiver else {
+                    return Err(error("Map.insert receiver is not a map"));
+                };
                 Ok(Value::Option(entries.insert(key, value).map(Box::new)))
             },
         ),
         NativeMethod::sync_mut(
-            "Map", "remove", map.clone(), vec![("key", k.clone())], option_v.clone(), false,
+            "Map",
+            "remove",
+            map.clone(),
+            vec![("key", k.clone())],
+            option_v.clone(),
+            false,
             |_context, receiver, args| {
-                let key = args.first().ok_or_else(|| error("missing Map.remove key"))?;
-                let Value::Map(entries) = receiver else { return Err(error("Map.remove receiver is not a map")); };
+                let key = args
+                    .first()
+                    .ok_or_else(|| error("missing Map.remove key"))?;
+                let Value::Map(entries) = receiver else {
+                    return Err(error("Map.remove receiver is not a map"));
+                };
                 Ok(Value::Option(entries.remove(key).map(Box::new)))
             },
         ),
         NativeMethod::sync_mut(
-            "Map", "clear", map.clone(), vec![], SparType::Void, false,
+            "Map",
+            "clear",
+            map.clone(),
+            vec![],
+            SparType::Void,
+            false,
             |_context, receiver, _args| {
-                let Value::Map(entries) = receiver else { return Err(error("Map.clear receiver is not a map")); };
-                entries.clear(); Ok(Value::Void)
+                let Value::Map(entries) = receiver else {
+                    return Err(error("Map.clear receiver is not a map"));
+                };
+                entries.clear();
+                Ok(Value::Void)
             },
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("Map.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("Map.{name} registration must be unique"));
     }
 }
 
 fn register_primitive_methods(registry: &mut NativeRegistry) {
     for method in [
         NativeMethod::sync(
-            "int", "abs", SparType::Int, vec![], SparType::Int, false,
+            "int",
+            "abs",
+            SparType::Int,
+            vec![],
+            SparType::Int,
+            false,
             |_context, args| match args.first() {
                 Some(Value::Int(value)) => value
                     .checked_abs()
@@ -831,125 +1209,355 @@ fn register_primitive_methods(registry: &mut NativeRegistry) {
         // Explicit overflow behaviour. The `+ - * / -` operators are checked
         // (overflow is a runtime error); these opt in to the other semantics.
         NativeMethod::sync(
-            "int", "wrappingAdd", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_add(*b))), _ => Err(error("int.wrappingAdd expects int values")) },
+            "int",
+            "wrappingAdd",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_add(*b))),
+                _ => Err(error("int.wrappingAdd expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "wrappingSub", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_sub(*b))), _ => Err(error("int.wrappingSub expects int values")) },
+            "int",
+            "wrappingSub",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_sub(*b))),
+                _ => Err(error("int.wrappingSub expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "wrappingMul", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_mul(*b))), _ => Err(error("int.wrappingMul expects int values")) },
+            "int",
+            "wrappingMul",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.wrapping_mul(*b))),
+                _ => Err(error("int.wrappingMul expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "wrappingNeg", SparType::Int, vec![], SparType::Int, false,
-            |_context, args| match args.first() { Some(Value::Int(a)) => Ok(Value::Int(a.wrapping_neg())), _ => Err(error("int.wrappingNeg receiver is not int")) },
+            "int",
+            "wrappingNeg",
+            SparType::Int,
+            vec![],
+            SparType::Int,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Int(a)) => Ok(Value::Int(a.wrapping_neg())),
+                _ => Err(error("int.wrappingNeg receiver is not int")),
+            },
         ),
         NativeMethod::sync(
-            "int", "saturatingAdd", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_add(*b))), _ => Err(error("int.saturatingAdd expects int values")) },
+            "int",
+            "saturatingAdd",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_add(*b))),
+                _ => Err(error("int.saturatingAdd expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "saturatingSub", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_sub(*b))), _ => Err(error("int.saturatingSub expects int values")) },
+            "int",
+            "saturatingSub",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_sub(*b))),
+                _ => Err(error("int.saturatingSub expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "saturatingMul", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_mul(*b))), _ => Err(error("int.saturatingMul expects int values")) },
+            "int",
+            "saturatingMul",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(a.saturating_mul(*b))),
+                _ => Err(error("int.saturatingMul expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "checkedAdd", SparType::Int, vec![("other", SparType::Int)], applied("Option", vec![SparType::Int]), false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(a.checked_add(*b).map(|v| Box::new(Value::Int(v))))), _ => Err(error("int.checkedAdd expects int values")) },
+            "int",
+            "checkedAdd",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            applied("Option", vec![SparType::Int]),
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(
+                    a.checked_add(*b).map(|v| Box::new(Value::Int(v))),
+                )),
+                _ => Err(error("int.checkedAdd expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "checkedSub", SparType::Int, vec![("other", SparType::Int)], applied("Option", vec![SparType::Int]), false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(a.checked_sub(*b).map(|v| Box::new(Value::Int(v))))), _ => Err(error("int.checkedSub expects int values")) },
+            "int",
+            "checkedSub",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            applied("Option", vec![SparType::Int]),
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(
+                    a.checked_sub(*b).map(|v| Box::new(Value::Int(v))),
+                )),
+                _ => Err(error("int.checkedSub expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "checkedMul", SparType::Int, vec![("other", SparType::Int)], applied("Option", vec![SparType::Int]), false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(a.checked_mul(*b).map(|v| Box::new(Value::Int(v))))), _ => Err(error("int.checkedMul expects int values")) },
+            "int",
+            "checkedMul",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            applied("Option", vec![SparType::Int]),
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Option(
+                    a.checked_mul(*b).map(|v| Box::new(Value::Int(v))),
+                )),
+                _ => Err(error("int.checkedMul expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "min", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int((*a).min(*b))), _ => Err(error("int.min expects int values")) },
+            "int",
+            "min",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int((*a).min(*b))),
+                _ => Err(error("int.min expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "max", SparType::Int, vec![("other", SparType::Int)], SparType::Int, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int((*a).max(*b))), _ => Err(error("int.max expects int values")) },
+            "int",
+            "max",
+            SparType::Int,
+            vec![("other", SparType::Int)],
+            SparType::Int,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int((*a).max(*b))),
+                _ => Err(error("int.max expects int values")),
+            },
         ),
         NativeMethod::sync(
-            "int", "clamp", SparType::Int, vec![("min", SparType::Int), ("max", SparType::Int)], SparType::Int, false,
+            "int",
+            "clamp",
+            SparType::Int,
+            vec![("min", SparType::Int), ("max", SparType::Int)],
+            SparType::Int,
+            false,
             |_context, args| match (args.first(), args.get(1), args.get(2)) {
-                (Some(Value::Int(value)), Some(Value::Int(min)), Some(Value::Int(max))) if min <= max => Ok(Value::Int((*value).clamp(*min, *max))),
-                (Some(Value::Int(_)), Some(Value::Int(_)), Some(Value::Int(_))) => Err(error("int.clamp min cannot exceed max")),
+                (Some(Value::Int(value)), Some(Value::Int(min)), Some(Value::Int(max)))
+                    if min <= max =>
+                {
+                    Ok(Value::Int((*value).clamp(*min, *max)))
+                }
+                (Some(Value::Int(_)), Some(Value::Int(_)), Some(Value::Int(_))) => {
+                    Err(error("int.clamp min cannot exceed max"))
+                }
                 _ => Err(error("int.clamp expects int values")),
             },
         ),
         NativeMethod::sync(
-            "int", "toFloat", SparType::Int, vec![], SparType::Float, false,
-            |_context, args| match args.first() { Some(Value::Int(value)) => Ok(Value::Float(*value as f64)), _ => Err(error("int.toFloat receiver is not int")) },
+            "int",
+            "toFloat",
+            SparType::Int,
+            vec![],
+            SparType::Float,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Int(value)) => Ok(Value::Float(*value as f64)),
+                _ => Err(error("int.toFloat receiver is not int")),
+            },
         ),
         NativeMethod::sync(
-            "int", "toString", SparType::Int, vec![], SparType::Str, false,
-            |_context, args| match args.first() { Some(Value::Int(value)) => Ok(Value::String(value.to_string())), _ => Err(error("int.toString receiver is not int")) },
+            "int",
+            "toString",
+            SparType::Int,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Int(value)) => Ok(Value::String(value.to_string())),
+                _ => Err(error("int.toString receiver is not int")),
+            },
         ),
         NativeMethod::sync(
-            "int", "isEven", SparType::Int, vec![], SparType::Bool, false,
-            |_context, args| match args.first() { Some(Value::Int(value)) => Ok(Value::Bool(value % 2 == 0)), _ => Err(error("int.isEven receiver is not int")) },
+            "int",
+            "isEven",
+            SparType::Int,
+            vec![],
+            SparType::Bool,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Int(value)) => Ok(Value::Bool(value % 2 == 0)),
+                _ => Err(error("int.isEven receiver is not int")),
+            },
         ),
         NativeMethod::sync(
-            "int", "isOdd", SparType::Int, vec![], SparType::Bool, false,
-            |_context, args| match args.first() { Some(Value::Int(value)) => Ok(Value::Bool(value % 2 != 0)), _ => Err(error("int.isOdd receiver is not int")) },
+            "int",
+            "isOdd",
+            SparType::Int,
+            vec![],
+            SparType::Bool,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Int(value)) => Ok(Value::Bool(value % 2 != 0)),
+                _ => Err(error("int.isOdd receiver is not int")),
+            },
         ),
         NativeMethod::sync(
-            "float", "abs", SparType::Float, vec![], SparType::Float, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::Float(value.abs())), _ => Err(error("float.abs receiver is not float")) },
+            "float",
+            "abs",
+            SparType::Float,
+            vec![],
+            SparType::Float,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::Float(value.abs())),
+                _ => Err(error("float.abs receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "float", "min", SparType::Float, vec![("other", SparType::Float)], SparType::Float, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Float(a)), Some(Value::Float(b))) => Ok(Value::Float(a.min(*b))), _ => Err(error("float.min expects float values")) },
+            "float",
+            "min",
+            SparType::Float,
+            vec![("other", SparType::Float)],
+            SparType::Float,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Float(a)), Some(Value::Float(b))) => Ok(Value::Float(a.min(*b))),
+                _ => Err(error("float.min expects float values")),
+            },
         ),
         NativeMethod::sync(
-            "float", "max", SparType::Float, vec![("other", SparType::Float)], SparType::Float, false,
-            |_context, args| match (args.first(), args.get(1)) { (Some(Value::Float(a)), Some(Value::Float(b))) => Ok(Value::Float(a.max(*b))), _ => Err(error("float.max expects float values")) },
+            "float",
+            "max",
+            SparType::Float,
+            vec![("other", SparType::Float)],
+            SparType::Float,
+            false,
+            |_context, args| match (args.first(), args.get(1)) {
+                (Some(Value::Float(a)), Some(Value::Float(b))) => Ok(Value::Float(a.max(*b))),
+                _ => Err(error("float.max expects float values")),
+            },
         ),
         NativeMethod::sync(
-            "float", "clamp", SparType::Float, vec![("min", SparType::Float), ("max", SparType::Float)], SparType::Float, false,
+            "float",
+            "clamp",
+            SparType::Float,
+            vec![("min", SparType::Float), ("max", SparType::Float)],
+            SparType::Float,
+            false,
             |_context, args| match (args.first(), args.get(1), args.get(2)) {
-                (Some(Value::Float(value)), Some(Value::Float(min)), Some(Value::Float(max))) if min <= max => Ok(Value::Float(value.clamp(*min, *max))),
-                (Some(Value::Float(_)), Some(Value::Float(_)), Some(Value::Float(_))) => Err(error("float.clamp min cannot exceed max")),
+                (Some(Value::Float(value)), Some(Value::Float(min)), Some(Value::Float(max)))
+                    if min <= max =>
+                {
+                    Ok(Value::Float(value.clamp(*min, *max)))
+                }
+                (Some(Value::Float(_)), Some(Value::Float(_)), Some(Value::Float(_))) => {
+                    Err(error("float.clamp min cannot exceed max"))
+                }
                 _ => Err(error("float.clamp expects float values")),
             },
         ),
         NativeMethod::sync(
-            "float", "floor", SparType::Float, vec![], SparType::Int, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::Int(value.floor() as i64)), _ => Err(error("float.floor receiver is not float")) },
+            "float",
+            "floor",
+            SparType::Float,
+            vec![],
+            SparType::Int,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::Int(value.floor() as i64)),
+                _ => Err(error("float.floor receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "float", "ceil", SparType::Float, vec![], SparType::Int, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::Int(value.ceil() as i64)), _ => Err(error("float.ceil receiver is not float")) },
+            "float",
+            "ceil",
+            SparType::Float,
+            vec![],
+            SparType::Int,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::Int(value.ceil() as i64)),
+                _ => Err(error("float.ceil receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "float", "round", SparType::Float, vec![], SparType::Int, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::Int(value.round() as i64)), _ => Err(error("float.round receiver is not float")) },
+            "float",
+            "round",
+            SparType::Float,
+            vec![],
+            SparType::Int,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::Int(value.round() as i64)),
+                _ => Err(error("float.round receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "float", "truncate", SparType::Float, vec![], SparType::Int, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::Int(value.trunc() as i64)), _ => Err(error("float.truncate receiver is not float")) },
+            "float",
+            "truncate",
+            SparType::Float,
+            vec![],
+            SparType::Int,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::Int(value.trunc() as i64)),
+                _ => Err(error("float.truncate receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "float", "toString", SparType::Float, vec![], SparType::Str, false,
-            |_context, args| match args.first() { Some(Value::Float(value)) => Ok(Value::String(value.to_string())), _ => Err(error("float.toString receiver is not float")) },
+            "float",
+            "toString",
+            SparType::Float,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Float(value)) => Ok(Value::String(value.to_string())),
+                _ => Err(error("float.toString receiver is not float")),
+            },
         ),
         NativeMethod::sync(
-            "bool", "toString", SparType::Bool, vec![], SparType::Str, false,
-            |_context, args| match args.first() { Some(Value::Bool(value)) => Ok(Value::String(value.to_string())), _ => Err(error("bool.toString receiver is not bool")) },
+            "bool",
+            "toString",
+            SparType::Bool,
+            vec![],
+            SparType::Str,
+            false,
+            |_context, args| match args.first() {
+                Some(Value::Bool(value)) => Ok(Value::String(value.to_string())),
+                _ => Err(error("bool.toString receiver is not bool")),
+            },
         ),
     ] {
         let owner = method.owner.clone();
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("{owner}.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("{owner}.{name} registration must be unique"));
     }
 }
 
@@ -962,86 +1570,180 @@ fn register_option_methods(registry: &mut NativeRegistry) {
     let result_te = applied("Result", vec![t.clone(), e.clone()]);
     let methods = [
         NativeMethod::sync(
-            "Option", "isSome", option_t.clone(), vec![], SparType::Bool, false,
+            "Option",
+            "isSome",
+            option_t.clone(),
+            vec![],
+            SparType::Bool,
+            false,
             |_context, args| Ok(Value::Bool(option_receiver(args)?.is_some())),
         ),
         NativeMethod::sync(
-            "Option", "isNone", option_t.clone(), vec![], SparType::Bool, false,
+            "Option",
+            "isNone",
+            option_t.clone(),
+            vec![],
+            SparType::Bool,
+            false,
             |_context, args| Ok(Value::Bool(option_receiver(args)?.is_none())),
         ),
         NativeMethod::sync(
-            "Option", "unwrap", option_t.clone(), vec![], t.clone(), false,
-            |_context, args| option_receiver(args)?.as_deref().cloned().ok_or_else(|| error("cannot unwrap None")),
+            "Option",
+            "unwrap",
+            option_t.clone(),
+            vec![],
+            t.clone(),
+            false,
+            |_context, args| {
+                option_receiver(args)?
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| error("cannot unwrap None"))
+            },
         ),
         NativeMethod::sync(
-            "Option", "expect", option_t.clone(), vec![("message", SparType::Str)], t.clone(), false,
+            "Option",
+            "expect",
+            option_t.clone(),
+            vec![("message", SparType::Str)],
+            t.clone(),
+            false,
             |_context, args| {
                 let message = match args.get(1) {
                     Some(Value::String(value)) => value.as_str(),
                     _ => return Err(error("Option.expect message must be a str")),
                 };
-                option_receiver(args)?.as_deref().cloned().ok_or_else(|| error(message))
+                option_receiver(args)?
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| error(message))
             },
         ),
         NativeMethod::sync(
-            "Option", "unwrapOr", option_t.clone(), vec![("fallback", t.clone())], t.clone(), false,
+            "Option",
+            "unwrapOr",
+            option_t.clone(),
+            vec![("fallback", t.clone())],
+            t.clone(),
+            false,
             |_context, args| {
-                let fallback = args.get(1).cloned().ok_or_else(|| error("missing Option.unwrapOr fallback"))?;
-                Ok(option_receiver(args)?.as_deref().cloned().unwrap_or(fallback))
+                let fallback = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| error("missing Option.unwrapOr fallback"))?;
+                Ok(option_receiver(args)?
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or(fallback))
             },
         ),
         NativeMethod::intrinsic(
-            "Option", "unwrapOrElse", option_t.clone(), vec![("fallback", callable(vec![], t.clone()))], t.clone(), false,
+            "Option",
+            "unwrapOrElse",
+            option_t.clone(),
+            vec![("fallback", callable(vec![], t.clone()))],
+            t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreOptionUnwrapOrElse,
         ),
         NativeMethod::intrinsic(
-            "Option", "map", option_t.clone(), vec![("transform", callable(vec![("value", t.clone())], u.clone()))], option_u.clone(), false,
+            "Option",
+            "map",
+            option_t.clone(),
+            vec![("transform", callable(vec![("value", t.clone())], u.clone()))],
+            option_u.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreOptionMap,
         ),
         NativeMethod::intrinsic(
-            "Option", "filter", option_t.clone(), vec![("predicate", callable(vec![("value", t.clone())], SparType::Bool))], option_t.clone(), false,
+            "Option",
+            "filter",
+            option_t.clone(),
+            vec![(
+                "predicate",
+                callable(vec![("value", t.clone())], SparType::Bool),
+            )],
+            option_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreOptionFilter,
         ),
         NativeMethod::intrinsic(
-            "Option", "andThen", option_t.clone(), vec![("transform", callable(vec![("value", t.clone())], option_u.clone()))], option_u.clone(), false,
+            "Option",
+            "andThen",
+            option_t.clone(),
+            vec![(
+                "transform",
+                callable(vec![("value", t.clone())], option_u.clone()),
+            )],
+            option_u.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreOptionAndThen,
         ),
         NativeMethod::sync(
-            "Option", "or", option_t.clone(), vec![("other", option_t.clone())], option_t.clone(), false,
+            "Option",
+            "or",
+            option_t.clone(),
+            vec![("other", option_t.clone())],
+            option_t.clone(),
+            false,
             |_context, args| {
                 if option_receiver(args)?.is_some() {
                     return Ok(args[0].clone());
                 }
                 match args.get(1) {
                     Some(value @ Value::Option(_)) => Ok(value.clone()),
-                    Some(other) => Err(error(format!("Option.or expected Option, found {}", other.type_name()))),
+                    Some(other) => Err(error(format!(
+                        "Option.or expected Option, found {}",
+                        other.type_name()
+                    ))),
                     None => Err(error("missing Option.or other")),
                 }
             },
         ),
         NativeMethod::intrinsic(
-            "Option", "orElse", option_t.clone(), vec![("fallback", callable(vec![], option_t.clone()))], option_t.clone(), false,
+            "Option",
+            "orElse",
+            option_t.clone(),
+            vec![("fallback", callable(vec![], option_t.clone()))],
+            option_t.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreOptionOrElse,
         ),
         NativeMethod::sync(
-            "Option", "okOr", option_t.clone(), vec![("error", e.clone())], result_te, false,
-            |_context, args| {
-                match option_receiver(args)? {
-                    Some(value) => Ok(Value::Result(Ok(crate::runtime::value::OkBox::new(value.as_ref().clone())))),
-                    None => Ok(Value::Result(Err(crate::runtime::value::ErrBox::new(args.get(1).cloned().ok_or_else(|| error("missing Option.okOr error"))?)))),
-                }
+            "Option",
+            "okOr",
+            option_t.clone(),
+            vec![("error", e.clone())],
+            result_te,
+            false,
+            |_context, args| match option_receiver(args)? {
+                Some(value) => Ok(Value::Result(Ok(crate::runtime::value::OkBox::new(
+                    value.as_ref().clone(),
+                )))),
+                None => Ok(Value::Result(Err(crate::runtime::value::ErrBox::new(
+                    args.get(1)
+                        .cloned()
+                        .ok_or_else(|| error("missing Option.okOr error"))?,
+                )))),
             },
         ),
     ];
 
     for method in methods {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("Option.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("Option.{name} registration must be unique"));
     }
 
     for method in [
         NativeMethod::sync_mut(
-            "Option", "take", option_t.clone(), vec![], option_t.clone(), false,
+            "Option",
+            "take",
+            option_t.clone(),
+            vec![],
+            option_t.clone(),
+            false,
             |_context, receiver, _args| {
                 let Value::Option(value) = receiver else {
                     return Err(error("Option.take receiver is not Option"));
@@ -1050,9 +1752,17 @@ fn register_option_methods(registry: &mut NativeRegistry) {
             },
         ),
         NativeMethod::sync_mut(
-            "Option", "replace", option_t.clone(), vec![("value", t.clone())], option_t, false,
+            "Option",
+            "replace",
+            option_t.clone(),
+            vec![("value", t.clone())],
+            option_t,
+            false,
             |_context, receiver, args| {
-                let replacement = args.first().cloned().ok_or_else(|| error("missing Option.replace value"))?;
+                let replacement = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| error("missing Option.replace value"))?;
                 let Value::Option(value) = receiver else {
                     return Err(error("Option.replace receiver is not Option"));
                 };
@@ -1061,7 +1771,9 @@ fn register_option_methods(registry: &mut NativeRegistry) {
         ),
     ] {
         let name = method.name.clone();
-        registry.register_method(method).unwrap_or_else(|_| panic!("Option.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("Option.{name} registration must be unique"));
     }
 }
 
@@ -1075,72 +1787,159 @@ fn register_result_methods(registry: &mut NativeRegistry) {
     let result_tf = applied("Result", vec![t.clone(), f.clone()]);
     let methods = [
         NativeMethod::sync(
-            "Result", "isOk", result_te.clone(), vec![], SparType::Bool, false,
+            "Result",
+            "isOk",
+            result_te.clone(),
+            vec![],
+            SparType::Bool,
+            false,
             |_context, args| Ok(Value::Bool(result_receiver(args)?.is_ok())),
         ),
         NativeMethod::sync(
-            "Result", "isErr", result_te.clone(), vec![], SparType::Bool, false,
+            "Result",
+            "isErr",
+            result_te.clone(),
+            vec![],
+            SparType::Bool,
+            false,
             |_context, args| Ok(Value::Bool(result_receiver(args)?.is_err())),
         ),
         NativeMethod::sync(
-            "Result", "unwrap", result_te.clone(), vec![], t.clone(), false,
-            |_context, args| match result_receiver(args)? {
-                Ok(value) => Ok(value.as_ref().clone()), Err(_) => Err(error("cannot unwrap Err")),
-            },
-        ),
-        NativeMethod::sync(
-            "Result", "unwrapErr", result_te.clone(), vec![], e.clone(), false,
-            |_context, args| match result_receiver(args)? {
-                Ok(_) => Err(error("cannot unwrapErr Ok")), Err(value) => Ok(value.as_ref().clone()),
-            },
-        ),
-        NativeMethod::sync(
-            "Result", "expect", result_te.clone(), vec![("message", SparType::Str)], t.clone(), false,
+            "Result",
+            "unwrap",
+            result_te.clone(),
+            vec![],
+            t.clone(),
+            false,
             |_context, args| match result_receiver(args)? {
                 Ok(value) => Ok(value.as_ref().clone()),
-                Err(_) => match args.get(1) { Some(Value::String(message)) => Err(error(message)), _ => Err(error("Result.expect message must be a str")) },
+                Err(_) => Err(error("cannot unwrap Err")),
             },
         ),
         NativeMethod::sync(
-            "Result", "expectErr", result_te.clone(), vec![("message", SparType::Str)], e.clone(), false,
+            "Result",
+            "unwrapErr",
+            result_te.clone(),
+            vec![],
+            e.clone(),
+            false,
+            |_context, args| match result_receiver(args)? {
+                Ok(_) => Err(error("cannot unwrapErr Ok")),
+                Err(value) => Ok(value.as_ref().clone()),
+            },
+        ),
+        NativeMethod::sync(
+            "Result",
+            "expect",
+            result_te.clone(),
+            vec![("message", SparType::Str)],
+            t.clone(),
+            false,
+            |_context, args| match result_receiver(args)? {
+                Ok(value) => Ok(value.as_ref().clone()),
+                Err(_) => match args.get(1) {
+                    Some(Value::String(message)) => Err(error(message)),
+                    _ => Err(error("Result.expect message must be a str")),
+                },
+            },
+        ),
+        NativeMethod::sync(
+            "Result",
+            "expectErr",
+            result_te.clone(),
+            vec![("message", SparType::Str)],
+            e.clone(),
+            false,
             |_context, args| match result_receiver(args)? {
                 Err(value) => Ok(value.as_ref().clone()),
-                Ok(_) => match args.get(1) { Some(Value::String(message)) => Err(error(message)), _ => Err(error("Result.expectErr message must be a str")) },
+                Ok(_) => match args.get(1) {
+                    Some(Value::String(message)) => Err(error(message)),
+                    _ => Err(error("Result.expectErr message must be a str")),
+                },
             },
         ),
         NativeMethod::sync(
-            "Result", "unwrapOr", result_te.clone(), vec![("fallback", t.clone())], t.clone(), false,
+            "Result",
+            "unwrapOr",
+            result_te.clone(),
+            vec![("fallback", t.clone())],
+            t.clone(),
+            false,
             |_context, args| {
-                let fallback = args.get(1).cloned().ok_or_else(|| error("missing Result.unwrapOr fallback"))?;
-                match result_receiver(args)? { Ok(value) => Ok(value.as_ref().clone()), Err(_) => Ok(fallback) }
+                let fallback = args
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| error("missing Result.unwrapOr fallback"))?;
+                match result_receiver(args)? {
+                    Ok(value) => Ok(value.as_ref().clone()),
+                    Err(_) => Ok(fallback),
+                }
             },
         ),
         NativeMethod::intrinsic(
-            "Result", "map", result_te.clone(), vec![("transform", callable(vec![("value", t.clone())], u.clone()))], result_ue.clone(), false,
+            "Result",
+            "map",
+            result_te.clone(),
+            vec![("transform", callable(vec![("value", t.clone())], u.clone()))],
+            result_ue.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreResultMap,
         ),
         NativeMethod::intrinsic(
-            "Result", "mapErr", result_te.clone(), vec![("transform", callable(vec![("error", e.clone())], f.clone()))], result_tf.clone(), false,
+            "Result",
+            "mapErr",
+            result_te.clone(),
+            vec![("transform", callable(vec![("error", e.clone())], f.clone()))],
+            result_tf.clone(),
+            false,
             crate::runtime::NativeIntrinsic::CoreResultMapErr,
         ),
         NativeMethod::intrinsic(
-            "Result", "andThen", result_te.clone(), vec![("transform", callable(vec![("value", t.clone())], result_ue.clone()))], result_ue, false,
+            "Result",
+            "andThen",
+            result_te.clone(),
+            vec![(
+                "transform",
+                callable(vec![("value", t.clone())], result_ue.clone()),
+            )],
+            result_ue,
+            false,
             crate::runtime::NativeIntrinsic::CoreResultAndThen,
         ),
         NativeMethod::intrinsic(
-            "Result", "orElse", result_te.clone(), vec![("fallback", callable(vec![("error", e.clone())], result_tf.clone()))], result_tf, false,
+            "Result",
+            "orElse",
+            result_te.clone(),
+            vec![(
+                "fallback",
+                callable(vec![("error", e.clone())], result_tf.clone()),
+            )],
+            result_tf,
+            false,
             crate::runtime::NativeIntrinsic::CoreResultOrElse,
         ),
         NativeMethod::sync(
-            "Result", "ok", result_te.clone(), vec![], applied("Option", vec![t.clone()]), false,
+            "Result",
+            "ok",
+            result_te.clone(),
+            vec![],
+            applied("Option", vec![t.clone()]),
+            false,
             |_context, args| match result_receiver(args)? {
-                Ok(value) => Ok(Value::Option(Some(Box::new(value.as_ref().clone())))), Err(_) => Ok(Value::Option(None)),
+                Ok(value) => Ok(Value::Option(Some(Box::new(value.as_ref().clone())))),
+                Err(_) => Ok(Value::Option(None)),
             },
         ),
         NativeMethod::sync(
-            "Result", "err", result_te, vec![], applied("Option", vec![e]), false,
+            "Result",
+            "err",
+            result_te,
+            vec![],
+            applied("Option", vec![e]),
+            false,
             |_context, args| match result_receiver(args)? {
-                Err(value) => Ok(Value::Option(Some(Box::new(value.as_ref().clone())))), Ok(_) => Ok(Value::Option(None)),
+                Err(value) => Ok(Value::Option(Some(Box::new(value.as_ref().clone())))),
+                Ok(_) => Ok(Value::Option(None)),
             },
         ),
     ];
@@ -1152,8 +1951,12 @@ fn register_result_methods(registry: &mut NativeRegistry) {
         if let SparType::Applied { name, .. } = &mut shell_method.receiver {
             *name = "ShellResult".into();
         }
-        registry.register_method(method).unwrap_or_else(|_| panic!("Result.{name} registration must be unique"));
-        registry.register_method(shell_method).unwrap_or_else(|_| panic!("ShellResult.{name} registration must be unique"));
+        registry
+            .register_method(method)
+            .unwrap_or_else(|_| panic!("Result.{name} registration must be unique"));
+        registry
+            .register_method(shell_method)
+            .unwrap_or_else(|_| panic!("ShellResult.{name} registration must be unique"));
     }
 }
 
@@ -1256,7 +2059,10 @@ fn empty_value(args: &[Value]) -> Result<Value, crate::SparError> {
 fn string_receiver(args: &[Value]) -> Result<&str, crate::SparError> {
     match args.first() {
         Some(Value::String(value)) => Ok(value),
-        Some(other) => Err(error(format!("str method received runtime value {}", other.type_name()))),
+        Some(other) => Err(error(format!(
+            "str method received runtime value {}",
+            other.type_name()
+        ))),
         None => Err(error("missing str method receiver")),
     }
 }
@@ -1269,7 +2075,10 @@ fn string_arg<'a>(
 ) -> Result<&'a str, crate::SparError> {
     match args.get(index) {
         Some(Value::String(value)) => Ok(value),
-        Some(other) => Err(error(format!("{operation} argument '{name}' must be str, found {}", other.type_name()))),
+        Some(other) => Err(error(format!(
+            "{operation} argument '{name}' must be str, found {}",
+            other.type_name()
+        ))),
         None => Err(error(format!("missing {operation} argument '{name}'"))),
     }
 }
@@ -1292,14 +2101,18 @@ fn string_index_of(args: &[Value]) -> Result<Value, crate::SparError> {
         return Ok(Value::Option(None));
     };
     let char_index = source[..byte_index].chars().count();
-    let index = i64::try_from(char_index).map_err(|_| error("str.indexOf result exceeds Spar int range"))?;
+    let index = i64::try_from(char_index)
+        .map_err(|_| error("str.indexOf result exceeds Spar int range"))?;
     Ok(Value::Option(Some(Box::new(Value::Int(index)))))
 }
 
 fn list_receiver(args: &[Value]) -> Result<&[Value], crate::SparError> {
     match args.first() {
         Some(Value::List(values)) => Ok(values),
-        Some(other) => Err(error(format!("List method received runtime value {}", other.type_name()))),
+        Some(other) => Err(error(format!(
+            "List method received runtime value {}",
+            other.type_name()
+        ))),
         None => Err(error("missing List method receiver")),
     }
 }
@@ -1366,7 +2179,10 @@ fn option_receiver(args: &[Value]) -> Result<&std::option::Option<Box<Value>>, c
 
 fn result_receiver(
     args: &[Value],
-) -> Result<&std::result::Result<crate::runtime::value::OkBox, crate::runtime::value::ErrBox>, crate::SparError> {
+) -> Result<
+    &std::result::Result<crate::runtime::value::OkBox, crate::runtime::value::ErrBox>,
+    crate::SparError,
+> {
     match args.first() {
         Some(Value::Result(value)) => Ok(value),
         Some(other) => Err(error(format!(
@@ -1399,7 +2215,9 @@ fn table_is_empty(args: &[Value]) -> Result<Value, crate::SparError> {
 }
 
 fn table_rows(args: &[Value]) -> Result<Value, crate::SparError> {
-    Ok(Value::List(Shared::from(table_receiver(args)?.rows().to_vec())))
+    Ok(Value::List(Shared::from(
+        table_receiver(args)?.rows().to_vec(),
+    )))
 }
 
 fn table_columns(args: &[Value]) -> Result<Value, crate::SparError> {
@@ -1473,7 +2291,7 @@ fn register_record_methods(registry: &mut NativeRegistry) {
             false,
             |_context, args| match args.first() {
                 Some(value @ Value::String(_)) => Ok(value.clone()),
-                other => Err(dynamic_mismatch("asStr", "str", other)),
+                other => Err(dynamic_mismatch("asStr", "string", other)),
             },
         ))
         .expect("Record.asStr registration must be unique");

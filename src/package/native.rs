@@ -207,7 +207,7 @@ fn register_interface(
         registry.declare_type(name.clone());
     }
     for function in &interface.functions {
-        if !crate::naming::is_camel_case(&function.name)
+        if !crate::naming::is_value_name(&function.name)
             || !function.name.chars().all(|ch| ch.is_ascii_alphanumeric())
         {
             return Err(err(format!(
@@ -219,7 +219,7 @@ fn register_interface(
             .params
             .iter()
             .map(|param| {
-                if !crate::naming::is_camel_case(&param.name)
+                if !crate::naming::is_value_name(&param.name)
                     || !param.name.chars().all(|ch| ch.is_ascii_alphanumeric())
                 {
                     return Err(err(format!(
@@ -278,11 +278,11 @@ pub fn load_package_native_interface(
         .tokenize()
         .map(|tokens| {
             tokens.windows(2).any(|pair| {
-                matches!(&pair[0].token, crate::token::Token::KwStruct)
-                    && matches!(&pair[1].token, crate::token::Token::Ident(name) if name == "Native")
+                matches!(&pair[0].token, crate::token::Token::Ident(name) if name == "native")
+                    && matches!(&pair[1].token, crate::token::Token::Colon)
             })
         })
-        .unwrap_or_else(|_| source.contains("Native"));
+        .unwrap_or_else(|_| source.contains("native:"));
     if !has_native {
         return Ok(());
     }
@@ -317,7 +317,7 @@ pub fn load_project_native_interfaces(
 }
 
 /// Loads the native module declared by the package rooted at `root` (a directory containing
-/// `spar.package.spar`). Returns `Ok(None)` when the package declares none.
+/// `SparManifest.spar`). Returns `Ok(None)` when the package declares none.
 pub fn load_package_native(
     root: &Path,
     registry: &mut NativeRegistry,

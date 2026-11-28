@@ -29,7 +29,7 @@ fn run(source: &str) -> i32 {
 fn unified_struct_requires_only_fields_without_defaults() {
     assert_eq!(
         run(r#"
-        struct User { name: str; age: int = 0; };
+        struct User { name: string; age: int = 0; };
         fn main() -> int {
             var user: User = User(name: "Ada");
             return user.age;
@@ -42,7 +42,7 @@ fn unified_struct_requires_only_fields_without_defaults() {
 #[test]
 fn unified_struct_rejects_removed_type_declaration() {
     let errors = Engine::default()
-        .check_source("type User { name: str; };")
+        .check_source("type User { name: string; };")
         .unwrap_err();
     assert!(format!("{errors:?}").contains("struct"));
 }
@@ -53,7 +53,7 @@ fn unified_struct_supports_generic_constructors() {
         run(r#"
         struct Page<T> { items: List<T>; total: int = 7; };
         fn main() -> int {
-            var page: Page<str> = Page<str>(items: ["Ada"]);
+            var page: Page<string> = Page<string>(items: ["Ada"]);
             return page.total;
         };
     "#),
@@ -212,7 +212,7 @@ fn typed_closure_in_loop_iterable_infers_its_expression_return() {
     let result = Engine::default()
         .execute_source(
             r#"
-        import pkg { sortBy } from "std/data";
+        use pkg std::data::{ sortBy };
         fn main() -> int {
             var mut total: int = 0;
             for value in sortBy(source: [3, 1, 2], key: |value: int| value) {
@@ -231,7 +231,7 @@ fn enum_values_compare_and_generic_sequence_pipes_execute() {
     let result = Engine::default()
         .execute_source(
             r#"
-        import pkg { collectTable, count } from "std/data";
+        use pkg std::data::{ collectTable, count };
         enum Kind { Credit, Adjustment };
         struct Event { amount: int; };
         fn main() -> int {
@@ -253,7 +253,7 @@ fn generic_struct_defaults_substitute_constructor_type_arguments() {
     let result = Engine::default()
         .execute_source(
             r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
         struct Box<T> { items: List<T> = []; };
         struct Row<T> { box: Box<T> = Box<T>(); };
         fn main() -> int {

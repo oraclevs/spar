@@ -1,1 +1,1 @@
-var nickname?: str = "spar";
+var nickname?: string = "spar";

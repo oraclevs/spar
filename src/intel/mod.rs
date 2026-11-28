@@ -3,8 +3,9 @@
 //! This module must stay free of LSP and async-runtime dependencies: it works
 //! on plain source text, byte offsets and paths.
 
-#[doc(hidden)] // unstable: the spar-ls completion adapters still use Chain, ScopeName, local_names_at,
-               // parse_chain_tokens, parse_type_tokens and type_of_chain
+#[doc(hidden)]
+// unstable: the spar-ls completion adapters still use Chain, ScopeName, local_names_at,
+// parse_chain_tokens, parse_type_tokens and type_of_chain
 pub mod chain;
 pub mod cursor;
 pub mod exports;
@@ -14,9 +15,9 @@ pub mod scope;
 pub mod signature;
 
 pub use exports::{exports_of, exports_of_with_budget, import_context, resolve_import_path};
+pub use member::{analyze_session, complete_members, complete_members_with, MemberAnalysis};
 pub use scope::{complete_scope, complete_scope_with};
 pub use signature::{signature_at, signature_at_with, SignatureInfo, SignatureParam};
-pub use member::{analyze_session, complete_members, complete_members_with, MemberAnalysis};
 
 /// What kind of declaration an import candidate is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

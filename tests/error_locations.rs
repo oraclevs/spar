@@ -29,11 +29,15 @@ fn division_by_zero_in_an_imported_function_names_the_imported_file() {
     .unwrap();
     fs::write(
         dir.join("script.spar"),
-        "import { boom } from \"./lib.spar\";\n\nfn main() -> int {\n    var r: int = boom(x: 0);\n    return r;\n};\n",
+        "use mod lib::{ boom };\n\nfn main() -> int {\n    var r: int = boom(x: 0);\n    return r;\n};\n",
     )
     .unwrap();
 
-    let output = spar().current_dir(&dir).args(["exec", "script.spar"]).output().unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "script.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("lib.spar:2:"), "{stderr}");
     assert!(stderr.contains("var y: int = 10 / x;"), "{stderr}");
@@ -43,15 +47,31 @@ fn division_by_zero_in_an_imported_function_names_the_imported_file() {
 #[test]
 fn diamond_import_reports_the_shared_file_once() {
     let dir = project("diamond");
-    fs::write(dir.join("d.spar"), "fn dz(x: int) -> int {\n    return 1 / x;\n};\n").unwrap();
-    fs::write(dir.join("b.spar"), "import { dz } from \"./d.spar\";\nfn viaB() -> int {\n    return dz(x: 0);\n};\n").unwrap();
-    fs::write(dir.join("c.spar"), "import { dz } from \"./d.spar\";\nfn viaC() -> int {\n    return dz(x: 1);\n};\n").unwrap();
     fs::write(
-        dir.join("a.spar"),
-        "import { viaB } from \"./b.spar\";\nimport { viaC } from \"./c.spar\";\nfn main() -> int {\n    var c: int = viaC();\n    return viaB();\n};\n",
+        dir.join("d.spar"),
+        "fn dz(x: int) -> int {\n    return 1 / x;\n};\n",
     )
     .unwrap();
-    let output = spar().current_dir(&dir).args(["exec", "a.spar"]).output().unwrap();
+    fs::write(
+        dir.join("b.spar"),
+        "use mod d::{ dz };\nfn viaB() -> int {\n    return dz(x: 0);\n};\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("c.spar"),
+        "use mod d::{ dz };\nfn viaC() -> int {\n    return dz(x: 1);\n};\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a.spar"),
+        "use mod b::{ viaB };\nuse mod c::{ viaC };\nfn main() -> int {\n    var c: int = viaC();\n    return viaB();\n};\n",
+    )
+    .unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "a.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("d.spar:2:"), "{stderr}");
     assert!(stderr.contains("return 1 / x;"), "{stderr}");
@@ -97,8 +117,12 @@ fn three_nested_calls_produce_three_ordered_frames() {
     for stderr in run_tiers(NESTED, &[]) {
         let trace = trace_section(&stderr);
         let inner = trace.find("in inner").unwrap_or_else(|| panic!("{stderr}"));
-        let middle = trace.find("called from middle").unwrap_or_else(|| panic!("{stderr}"));
-        let main = trace.find("called from main").unwrap_or_else(|| panic!("{stderr}"));
+        let middle = trace
+            .find("called from middle")
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let main = trace
+            .find("called from main")
+            .unwrap_or_else(|| panic!("{stderr}"));
         assert!(inner < middle && middle < main, "{stderr}");
         assert!(trace.contains("main.spar:2:"), "{stderr}");
         assert!(trace.contains("main.spar:5:"), "{stderr}");
@@ -127,8 +151,16 @@ fn deep_recursion_is_capped_with_a_marker() {
 #[test]
 fn top_level_entry_errors_have_no_trace_section() {
     let dir = project("toplevel");
-    fs::write(dir.join("main.spar"), "fn main() -> int {\n    return 1 / 0;\n};\n").unwrap();
-    let output = spar().current_dir(&dir).args(["exec", "main.spar"]).output().unwrap();
+    fs::write(
+        dir.join("main.spar"),
+        "fn main() -> int {\n    return 1 / 0;\n};\n",
+    )
+    .unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "main.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("division by zero"), "{stderr}");
 }
@@ -138,14 +170,23 @@ fn all_tiers_print_identical_traces() {
     let outputs = run_tiers(NESTED, &[]);
     let traces: Vec<String> = outputs.iter().map(|o| trace_section(o)).collect();
     assert!(!traces[0].is_empty(), "{}", outputs[0]);
-    assert_eq!(traces[0], traces[1], "tree walker vs bytecode\n{}\n{}", outputs[0], outputs[1]);
-    assert_eq!(traces[1], traces[2], "bytecode vs jit\n{}\n{}", outputs[1], outputs[2]);
+    assert_eq!(
+        traces[0], traces[1],
+        "tree walker vs bytecode\n{}\n{}",
+        outputs[0], outputs[1]
+    );
+    assert_eq!(
+        traces[1], traces[2],
+        "bytecode vs jit\n{}\n{}",
+        outputs[1], outputs[2]
+    );
 }
 
 #[test]
 fn imported_function_frames_name_the_imported_file() {
     let lib = "fn inner(x: int) -> int {\n    return 10 / x;\n};\n";
-    let main = "import { inner } from \"./lib.spar\";\nfn main() -> int {\n    return inner(x: 0);\n};\n";
+    let main =
+        "use mod lib::{ inner };\nfn main() -> int {\n    return inner(x: 0);\n};\n";
     for stderr in run_tiers(main, &[("lib.spar", lib)]) {
         let trace = trace_section(&stderr);
         assert!(trace.contains("in inner"), "{stderr}");
@@ -160,7 +201,11 @@ fn awaited_task_errors_keep_their_innermost_frame() {
     let source = "async fn worker(x: int) -> int {\n    return 10 / x;\n};\nasync fn main() -> int {\n    var p: Promise<int> = worker(x: 0);\n    return await p;\n};\n";
     let dir = project("async");
     fs::write(dir.join("main.spar"), source).unwrap();
-    let output = spar().current_dir(&dir).args(["exec", "main.spar"]).output().unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "main.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("division by zero"), "{stderr}");
     assert!(stderr.contains("in worker"), "{stderr}");
@@ -171,12 +216,19 @@ fn missing_shell_program_names_the_program_and_line() {
     let dir = project("shellmissing");
     fs::write(
         dir.join("main.spar"),
-        "fn run() -> ShellResult<str, str> {\n    nonexistent_cmd_zzz --flag;\n    return ok(value: \"x\");\n};\nfn main() -> int {\n    var r = run();\n    return 0;\n};\n",
+        "fn run() -> ShellResult<string, string> {\n    nonexistent_cmd_zzz --flag;\n    return ok(value: \"x\");\n};\nfn main() -> int {\n    var r = run();\n    return 0;\n};\n",
     )
     .unwrap();
-    let output = spar().current_dir(&dir).args(["exec", "main.spar"]).output().unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "main.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("could not run 'nonexistent_cmd_zzz': not found"), "{stderr}");
+    assert!(
+        stderr.contains("could not run 'nonexistent_cmd_zzz': not found"),
+        "{stderr}"
+    );
     assert!(stderr.contains("main.spar:2:"), "{stderr}");
     assert!(!stderr.contains("os error 2"), "{stderr}");
 }
@@ -184,7 +236,7 @@ fn missing_shell_program_names_the_program_and_line() {
 #[test]
 fn aliased_import_errors_name_the_imported_file() {
     let lib = "fn boom(x: int) -> int {\n    return 10 / x;\n};\nfn wrap(x: int) -> int {\n    return boom(x: x);\n};\n";
-    let main = "import \"./lib.spar\" as m;\nfn main() -> int {\n    return m::wrap(x: 0);\n};\n";
+    let main = "use mod lib as m;\nfn main() -> int {\n    return m::wrap(x: 0);\n};\n";
     for stderr in run_tiers(main, &[("lib.spar", lib)]) {
         assert!(stderr.contains("lib.spar:2:"), "{stderr}");
         assert!(stderr.contains("return 10 / x;"), "{stderr}");
@@ -204,8 +256,16 @@ fn a_failing_argument_does_not_add_a_frame_for_the_callee() {
         assert!(trace.contains("in main"), "{stderr}");
     }
     let traces: Vec<String> = outputs.iter().map(|o| trace_section(o)).collect();
-    assert_eq!(traces[0], traces[1], "tree vs bytecode\n{}\n{}", outputs[0], outputs[1]);
-    assert_eq!(traces[1], traces[2], "bytecode vs jit\n{}\n{}", outputs[1], outputs[2]);
+    assert_eq!(
+        traces[0], traces[1],
+        "tree vs bytecode\n{}\n{}",
+        outputs[0], outputs[1]
+    );
+    assert_eq!(
+        traces[1], traces[2],
+        "bytecode vs jit\n{}\n{}",
+        outputs[1], outputs[2]
+    );
 }
 
 #[test]
@@ -227,9 +287,16 @@ fn a_returned_shell_plan_is_reported_at_its_own_line() {
         "fn main() -> __shell {\n    var p: __shell = __shell { definitely_missing_zz; };\n    var q: __shell = __shell {\n\n\n        true;\n    };\n    return p;\n};\n",
     )
     .unwrap();
-    let output = spar().current_dir(&dir).args(["exec", "main.spar"]).output().unwrap();
+    let output = spar()
+        .current_dir(&dir)
+        .args(["exec", "main.spar"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("could not run 'definitely_missing_zz'"), "{stderr}");
+    assert!(
+        stderr.contains("could not run 'definitely_missing_zz'"),
+        "{stderr}"
+    );
     assert!(stderr.contains("main.spar:2:"), "{stderr}");
     assert!(!stderr.contains("main.spar:6:"), "{stderr}");
 }

@@ -16,7 +16,8 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
             Ok(0) => break,
             Ok(count) => {
                 bytes.extend_from_slice(&buffer[..count]);
-                if let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                if let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                {
                     let headers = String::from_utf8_lossy(&bytes[..header_end + 4]);
                     let content_length = headers
                         .lines()
@@ -28,7 +29,14 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
                     }
                 }
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break
+            }
             Err(error) => panic!("request read failed: {error}"),
         }
     }
@@ -63,7 +71,7 @@ fn http_client_applies_base_url_default_headers_query_request_headers_and_text_b
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ HttpClient, Duration, HttpResponse }} from "std/http";
+        use pkg std::http::{{ HttpClient, Duration, HttpResponse }};
 
         async fn main() -> int {{
             var client: HttpClient = HttpClient(
@@ -84,15 +92,22 @@ fn http_client_applies_base_url_default_headers_query_request_headers_and_text_b
     );
 
     let engine = Engine::new(CompileOptions::default());
-    let program = engine.compile_source(&source).expect("HttpClient request should compile");
+    let program = engine
+        .compile_source(&source)
+        .expect("HttpClient request should compile");
     let server = serve_and_capture(listener, "201 Created", "ok", &[]);
-    let outcome = engine.execute_compiled(&program).expect("HttpClient request should execute");
+    let outcome = engine
+        .execute_compiled(&program)
+        .expect("HttpClient request should execute");
     let request = server.join().unwrap();
 
     assert_eq!(outcome.exit_status, 0);
     assert!(request.starts_with("POST /echo?"), "{request}");
     assert!(request.contains("page=2"), "{request}");
-    assert!(request.contains("q=spar%20core") || request.contains("q=spar+core"), "{request}");
+    assert!(
+        request.contains("q=spar%20core") || request.contains("q=spar+core"),
+        "{request}"
+    );
     assert!(request.contains("Accept: application/json"), "{request}");
     assert!(request.contains("Authorization: Bearer test"), "{request}");
     assert!(request.ends_with("hello"), "{request}");
@@ -104,7 +119,7 @@ fn http_client_serializes_native_json_body_and_sets_content_type() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ post, HttpResponse }} from "std/http";
+        use pkg std::http::{{ post, HttpResponse }};
 
         async fn main() -> int {{
             var response: HttpResponse = await post(
@@ -129,7 +144,9 @@ fn http_client_serializes_native_json_body_and_sets_content_type() {
 
     assert_eq!(outcome.exit_status, 0);
     assert!(
-        request.to_ascii_lowercase().contains("content-type: application/json"),
+        request
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
         "{request}"
     );
     let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -144,7 +161,7 @@ fn http_response_exposes_headers_optional_content_type_and_non_success_bodies() 
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, HttpResponse }};
 
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/missing");
@@ -164,14 +181,21 @@ fn http_response_exposes_headers_optional_content_type_and_non_success_bodies() 
     );
 
     let engine = Engine::new(CompileOptions::default());
-    let program = engine.compile_source(&source).expect("inspectable error response should compile");
+    let program = engine
+        .compile_source(&source)
+        .expect("inspectable error response should compile");
     let server = serve_and_capture(
         listener,
         "404 Not Found",
         "missing",
-        &[("Content-Type", "application/json"), ("X-Request-Id", "abc123")],
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Request-Id", "abc123"),
+        ],
     );
-    let outcome = engine.execute_compiled(&program).expect("404 must remain an HttpResponse value");
+    let outcome = engine
+        .execute_compiled(&program)
+        .expect("404 must remain an HttpResponse value");
     server.join().unwrap();
     assert_eq!(outcome.exit_status, 0);
 }
@@ -182,10 +206,10 @@ fn http_response_json_decodes_array_roots_and_nested_structs() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, HttpResponse }};
 
-        struct Author {{ id: int = 0; login: str = ""; }};
-        struct Release {{ tagName: str = ""; author: Author = Author(); }};
+        struct Author {{ id: int = 0; login: string = ""; }};
+        struct Release {{ tagName: string = ""; author: Author = Author(); }};
 
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/releases");
@@ -198,14 +222,18 @@ fn http_response_json_decodes_array_roots_and_nested_structs() {
     );
 
     let engine = Engine::new(CompileOptions::default());
-    let program = engine.compile_source(&source).expect("generic HttpResponse.json<T>() should compile");
+    let program = engine
+        .compile_source(&source)
+        .expect("generic HttpResponse.json<T>() should compile");
     let server = serve_and_capture(
         listener,
         "200 OK",
         r#"[{"tagName":"v1","author":{"id":1,"login":"obi"}},{"tagName":"v2","author":{"id":2,"login":"ada"}}]"#,
         &[("Content-Type", "application/json")],
     );
-    let outcome = engine.execute_compiled(&program).expect("typed response JSON should execute");
+    let outcome = engine
+        .execute_compiled(&program)
+        .expect("typed response JSON should execute");
     server.join().unwrap();
     assert_eq!(outcome.exit_status, 0);
 }
@@ -216,7 +244,7 @@ fn http_client_timeout_is_a_transport_error() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ HttpClient, Duration, HttpResponse }} from "std/http";
+        use pkg std::http::{{ HttpClient, Duration, HttpResponse }};
 
         async fn main() -> int {{
             var client: HttpClient = HttpClient(
@@ -230,15 +258,20 @@ fn http_client_timeout_is_a_transport_error() {
     );
 
     let engine = Engine::new(CompileOptions::default());
-    let program = engine.compile_source(&source).expect("timeout client should compile");
+    let program = engine
+        .compile_source(&source)
+        .expect("timeout client should compile");
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = read_request(&mut stream);
         thread::sleep(StdDuration::from_millis(100));
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
     });
 
-    let errors = engine.execute_compiled(&program).expect_err("timeout should surface as transport failure");
+    let errors = engine
+        .execute_compiled(&program)
+        .expect_err("timeout should surface as transport failure");
     server.join().unwrap();
     let rendered = format!("{errors:?}");
     assert!(
@@ -252,7 +285,7 @@ fn http_client_timeout_is_a_transport_error() {
 #[test]
 fn http_response_is_a_concrete_struct_value() {
     let source = r#"
-        import pkg { HttpResponse } from "std/http";
+        use pkg std::http::{ HttpResponse };
 
         fn main() -> int {
             var response: HttpResponse = HttpResponse();

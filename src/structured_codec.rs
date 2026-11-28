@@ -746,7 +746,7 @@ fn encode_text(value: &Value) -> Result<Vec<u8>, SparError> {
     match value {
         Value::String(text) => Ok(text.as_bytes().to_vec()),
         other => Err(codec_error(format!(
-            "text serializer expects str, found {}",
+            "text serializer expects string, found {}",
             other.type_name()
         ))),
     }
@@ -761,7 +761,7 @@ fn encode_lines(value: &Value) -> Result<Vec<u8>, SparError> {
     for value in values {
         let Value::String(text) = value else {
             return Err(codec_error(format!(
-                "lines serializer expects str, found {}",
+                "lines serializer expects string, found {}",
                 value.type_name()
             )));
         };
@@ -807,7 +807,10 @@ fn encode_delimited_row(
 ) -> Result<Vec<u8>, SparError> {
     let mut output = Vec::new();
     let ordered = if let Some(existing) = headers.as_ref() {
-        let actual = fields.keys().map(|key| key.to_string()).collect::<HashSet<_>>();
+        let actual = fields
+            .keys()
+            .map(|key| key.to_string())
+            .collect::<HashSet<_>>();
         let expected = existing.iter().cloned().collect::<HashSet<_>>();
         if actual != expected {
             return Err(codec_error("delimited rows must use the same field set"));
@@ -920,6 +923,17 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
     match value {
         Value::Void => Ok(serde_json::Value::Null),
         Value::Int(value) => Ok(serde_json::json!(value)),
+        Value::UInt(value) => Ok(serde_json::json!(value)),
+        Value::Fixed(crate::numeric::FixedValue::F32(value)) if !value.is_finite() => {
+            Err(codec_error("non-finite f32 cannot be serialized to JSON"))
+        }
+        Value::Fixed(value) => Ok(match value {
+            crate::numeric::FixedValue::F32(value) => serde_json::json!(value),
+            other => serde_json::json!(other.integer().expect("integer kind") as i64),
+        }),
+        Value::Float(value) if !value.is_finite() => {
+            Err(codec_error("non-finite float cannot be serialized to JSON"))
+        }
         Value::Float(value) => Ok(serde_json::json!(value)),
         Value::Bool(value) => Ok(serde_json::json!(value)),
         Value::String(value) => Ok(serde_json::json!(value)),
@@ -940,7 +954,7 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
             .iter()
             .map(|(key, value)| {
                 let Value::String(key) = key else {
-                    return Err(codec_error("JSON object map keys must be str"));
+                    return Err(codec_error("JSON object map keys must be string"));
                 };
                 runtime_value_to_json(value).map(|value| (key.clone(), value))
             })
@@ -968,7 +982,12 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
         Value::Option(None) => Ok(serde_json::Value::Null),
         Value::Option(Some(value)) => runtime_value_to_json(value),
         Value::Error(error) => {
-            let crate::runtime::value::ErrorValue { message, kind, code, cause } = &**error;
+            let crate::runtime::value::ErrorValue {
+                message,
+                kind,
+                code,
+                cause,
+            } = &**error;
             let mut object = serde_json::Map::new();
             object.insert("message".into(), serde_json::Value::String(message.clone()));
             object.insert("kind".into(), serde_json::Value::String(kind.clone()));

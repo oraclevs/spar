@@ -243,7 +243,6 @@ pub(crate) fn register(registry: &mut NativeRegistry) {
     );
     register_sequence_methods(registry, "Table", table(t.clone()), t.clone());
     register_sequence_methods(registry, "Stream", stream(t.clone()), t.clone());
-
 }
 
 fn register_function(
@@ -451,7 +450,6 @@ fn register_sequence_methods(
             NativeIntrinsic::DataInspect,
         ),
     ];
-
 
     if matches!(owner, "List" | "Stream") {
         let flattened_element = ty("F");

@@ -2,14 +2,14 @@
 //! playground.
 //!
 //! `build_emit_json` is the single source of truth for the shape of emitted
-//! config (top-level vars and structs marked `#[emit]`, keys sorted) — as a
+//! config (the explicit `sparOutput: Record` root, keys sorted) — as a
 //! `serde_json::Value`, which every supported output format serializes from.
 //! Both the CLI (`spar emit`, with imports) and `emit_to_json`/`emit_to_yaml`/
 //! `emit_to_toml` (single-file, no imports) funnel through it so their output
 //! is identical modulo format.
 
 use crate::evaluator::{ConfigValue, EvalResult};
-use crate::resolver::{GlobalEntry, SymbolTable};
+use crate::resolver::SymbolTable;
 use crate::{CompileOptions, Compiler};
 
 /// Output format for `spar emit`.
@@ -50,7 +50,7 @@ fn compile_for_emit(src: &str) -> Result<serde_json::Value, Vec<String>> {
 /// returns one human-readable message per pipeline error.
 pub fn emit_to_json(src: &str) -> Result<String, Vec<String>> {
     let value = compile_for_emit(src)?;
-    Ok(serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()))
+    serde_json::to_string_pretty(&value).map_err(|error| vec![error.to_string()])
 }
 
 /// Compile a single Spar source string to YAML. Same scope/error contract as
@@ -67,51 +67,26 @@ pub fn emit_to_toml(src: &str) -> Result<String, Vec<String>> {
     toml::to_string_pretty(&value).map_err(|e| vec![e.to_string()])
 }
 
-/// Build the emitted JSON value: top-level vars and structs marked
-/// `#[emit]`, all keys sorted.
+/// Build the emitted JSON value from the explicit `sparOutput: Record` root.
+/// Other globals, including exported values, are never selected implicitly.
 pub fn build_emit_json(
     result: &EvalResult,
     symbols: &SymbolTable,
 ) -> Result<serde_json::Value, String> {
-    let mut root = serde_json::Map::new();
-
-    const NOTHING_TO_EMIT: &str = "nothing to emit: mark top-level structs or vars with #[emit]";
-    let mut marked = 0usize;
-
-    // Top-level vars marked #[emit]
-    for (name, value) in &result.globals {
-        let emitted = matches!(
-            symbols.globals.get(name),
-            Some(GlobalEntry::Var { emit: true, .. })
-        );
-        if emitted {
-            marked += 1;
-            root.insert(name.clone(), config_value_to_json(value)?);
-        }
+    let Some(crate::resolver::GlobalEntry::Var {
+        ty: crate::ast::SparType::Named(ty),
+        ..
+    }) = symbols.globals.get("sparOutput")
+    else {
+        return Err("nothing to emit: declare `var sparOutput: Record = { ... };`".into());
+    };
+    if ty != "Record" {
+        return Err("`sparOutput` must be declared as `Record`".into());
     }
-
-    // Top-level structs marked #[emit] (path length == 1)
-    let mut section_keys: Vec<&Vec<String>> =
-        result.structs.keys().filter(|p| p.len() == 1).collect();
-    section_keys.sort();
-
-    for path in section_keys {
-        let emitted = symbols
-            .structs
-            .get(path)
-            .map(|entry| entry.emit)
-            .unwrap_or(false);
-        if emitted {
-            marked += 1;
-            root.insert(path[0].clone(), build_section_value(path, result)?);
-        }
-    }
-
-    if marked == 0 {
-        return Err(NOTHING_TO_EMIT.to_string());
-    }
-
-    Ok(sort_keys(serde_json::Value::Object(root)))
+    let Some(value @ ConfigValue::Object(_)) = result.globals.get("sparOutput") else {
+        return Err("`sparOutput` must evaluate to a Record".into());
+    };
+    Ok(sort_keys(config_value_to_json(value)?))
 }
 
 /// Recursively sort object keys. `serde_json` preserves insertion order when
@@ -136,35 +111,21 @@ fn sort_keys(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn build_section_value(path: &[String], result: &EvalResult) -> Result<serde_json::Value, String> {
-    let mut map = serde_json::Map::new();
-
-    if let Some(fields) = result.structs.get(path) {
-        let mut pairs: Vec<_> = fields.iter().collect();
-        pairs.sort_by_key(|(k, _)| k.as_str());
-        for (field_name, value) in pairs {
-            map.insert(field_name.clone(), config_value_to_json(value)?);
-        }
-    }
-
-    let mut nested: Vec<&Vec<String>> = result
-        .structs
-        .keys()
-        .filter(|p| p.len() == path.len() + 1 && p.starts_with(path))
-        .collect();
-    nested.sort();
-    for nested_path in nested {
-        let nested_name = nested_path.last().unwrap().clone();
-        map.insert(nested_name, build_section_value(nested_path, result)?);
-    }
-
-    Ok(serde_json::Value::Object(map))
-}
-
 fn config_value_to_json(val: &ConfigValue) -> Result<serde_json::Value, String> {
     Ok(match val {
         ConfigValue::Str(s) => serde_json::Value::String(s.clone()),
         ConfigValue::Int(i) => serde_json::json!(i),
+        ConfigValue::UInt(i) => serde_json::json!(i),
+        ConfigValue::Fixed(value) => match value {
+            crate::numeric::FixedValue::F32(value) if !value.is_finite() => {
+                return Err("non-finite f32 cannot be serialized as configuration".into());
+            }
+            crate::numeric::FixedValue::F32(value) => serde_json::json!(value),
+            other => serde_json::json!(other.integer().expect("integer kind") as i64),
+        },
+        ConfigValue::Float(f) if !f.is_finite() => {
+            return Err("non-finite float cannot be serialized as configuration".into());
+        }
         ConfigValue::Float(f) => serde_json::json!(f),
         ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
         ConfigValue::List(vs) => serde_json::Value::Array(
@@ -186,7 +147,7 @@ fn config_value_to_json(val: &ConfigValue) -> Result<serde_json::Value, String> 
             for (key, value) in entries {
                 let ConfigValue::Str(key) = key else {
                     return Err(
-                        "JSON/TOML emission requires Map keys to be str; convert non-string keys explicitly"
+                        "JSON/TOML emission requires Map keys to be string; convert non-string keys explicitly"
                             .into(),
                     );
                 };
@@ -197,7 +158,9 @@ fn config_value_to_json(val: &ConfigValue) -> Result<serde_json::Value, String> 
         ConfigValue::Option(None) => serde_json::Value::Null,
         ConfigValue::Option(Some(value)) => config_value_to_json(value)?,
         ConfigValue::Result(Ok(value)) => serde_json::json!({ "ok": config_value_to_json(value)? }),
-        ConfigValue::Result(Err(value)) => serde_json::json!({ "err": config_value_to_json(value)? }),
+        ConfigValue::Result(Err(value)) => {
+            serde_json::json!({ "err": config_value_to_json(value)? })
+        }
         ConfigValue::Shell(plan) => shell_plan_to_json(plan),
         ConfigValue::ShellProgram(_) => {
             return Err("deferred shell programs cannot be emitted as configuration data".into())
@@ -281,7 +244,7 @@ mod tests {
     #[test]
     fn promise_values_cannot_be_emitted() {
         let errors = emit_to_json(
-            "async function value() -> int { return 1; };\n#[emit]\nvar pending: Promise<int> = value();",
+            "async function value() -> int { return 1; };\nvar sparOutput: Record = { pending: value(); };",
         )
         .unwrap_err();
         assert!(errors
@@ -290,13 +253,12 @@ mod tests {
     }
 
     const SRC: &str = r#"
-#[emit]
-var name: str = "spar";
+var name: string = "spar";
 
-#[emit]
 struct Server {
     port: int = 8080;
 };
+var sparOutput: Record = { name: name; Server: Server(); };
 "#;
 
     #[test]
@@ -324,9 +286,9 @@ struct Server {
     }
 
     #[test]
-    fn only_emit_marked_items_are_emitted() {
+    fn only_explicit_root_fields_are_emitted() {
         let json = emit_to_json(
-            "#[emit]\nstruct A { x: int = 1; };\nstruct B { y: int = 2; };\n#[emit]\nvar c: int = 3;\nvar d: int = 4;\nexport var e: int = 5;\n",
+            "struct A { x: int = 1; };\nstruct B { y: int = 2; };\nvar c: int = 3;\nvar d: int = 4;\nexport var e: int = 5;\nvar sparOutput: Record = { A: A(); c: c; };\n",
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -334,27 +296,38 @@ struct Server {
     }
 
     #[test]
-    fn export_var_without_emit_does_not_leak_env_values() {
+    fn exported_var_outside_root_does_not_leak_env_values() {
         let json = emit_to_json(
-            "#[emit]\nstruct Ok { a: int = 1; };\nexport var secret: str = env(name: \"HOME\") ?? \"x\";\n",
+            "struct Ok { a: int = 1; };\nexport var secret: string = env(name: \"HOME\") ?? \"x\";\nvar sparOutput: Record = { Ok: Ok(); };\n",
         )
         .unwrap();
         assert!(!json.contains("secret"), "{json}");
     }
 
     #[test]
-    fn private_does_not_block_emit_when_marked() {
-        let json = emit_to_json("#[emit]\nprivate struct P { x: int = 1; };\n").unwrap();
+    fn private_struct_can_be_selected_explicitly() {
+        let json = emit_to_json(
+            "private struct P { x: int = 1; };\nvar sparOutput: Record = { P: P(); };\n",
+        )
+        .unwrap();
         assert!(json.contains("\"P\""), "{json}");
     }
 
     #[test]
-    fn nothing_marked_is_an_error() {
+    fn missing_output_root_is_an_error() {
         let errors =
             emit_to_json("struct A { x: int = 1; };\nexport var b: int = 2;\n").unwrap_err();
         assert_eq!(
             errors,
-            vec!["nothing to emit: mark top-level structs or vars with #[emit]".to_string()]
+            vec!["nothing to emit: declare `var sparOutput: Record = { ... };`".to_string()]
         );
+    }
+
+    #[test]
+    fn old_emit_attribute_has_migration_error() {
+        let errors = emit_to_json("#[emit] var secret: string = \"no\";").unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("`#[emit]` was removed")));
     }
 }

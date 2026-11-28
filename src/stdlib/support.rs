@@ -1,5 +1,5 @@
-use crate::runtime::value::Shared;
 use crate::error::{Span, SparError};
+use crate::runtime::value::Shared;
 use crate::runtime::Value;
 
 pub(crate) fn error(message: impl Into<String>) -> SparError {
@@ -120,12 +120,12 @@ where
     K: Into<String>,
     I: IntoIterator<Item = (K, Value)>,
 {
-    Value::Object(
-        Shared::from(fields
+    Value::Object(Shared::from(
+        fields
             .into_iter()
             .map(|(key, value)| (key.into(), value))
-            .collect::<indexmap::IndexMap<_, _>>()),
-    )
+            .collect::<indexmap::IndexMap<_, _>>(),
+    ))
 }
 
 pub(crate) fn serde_to_value(value: serde_json::Value) -> Result<Value, SparError> {
@@ -140,7 +140,8 @@ pub(crate) fn value_to_serde(value: &Value) -> Result<serde_json::Value, SparErr
 /// by `std/json` and HTTP; it never guesses a struct shape from the payload.
 pub(crate) struct JsonDecodeEnvironment<'a> {
     pub(crate) symbols: &'a crate::resolver::SymbolTable,
-    pub(crate) evaluate_default: &'a mut dyn FnMut(&crate::ast::Expr, &crate::ast::SparType) -> Result<Value, SparError>,
+    pub(crate) evaluate_default:
+        &'a mut dyn FnMut(&crate::ast::Expr, &crate::ast::SparType) -> Result<Value, SparError>,
 }
 
 pub(crate) fn decode_json_typed(
@@ -191,17 +192,25 @@ fn decode_json_at(
             other => Err(json_type_mismatch(path, expected, &other)),
         },
         SparType::Int => match value {
-            serde_json::Value::Number(value) => value
-                .as_i64()
-                .map(Value::Int)
-                .ok_or_else(|| json_decode_error(path, expected, "number", "expected an integer in Spar int range")),
+            serde_json::Value::Number(value) => value.as_i64().map(Value::Int).ok_or_else(|| {
+                json_decode_error(
+                    path,
+                    expected,
+                    "number",
+                    "expected an integer in Spar int range",
+                )
+            }),
             other => Err(json_type_mismatch(path, expected, &other)),
         },
         SparType::Float => match value {
-            serde_json::Value::Number(value) => value
-                .as_f64()
-                .map(Value::Float)
-                .ok_or_else(|| json_decode_error(path, expected, "number", "number is outside Spar float range")),
+            serde_json::Value::Number(value) => value.as_f64().map(Value::Float).ok_or_else(|| {
+                json_decode_error(
+                    path,
+                    expected,
+                    "number",
+                    "number is outside Spar float range",
+                )
+            }),
             other => Err(json_type_mismatch(path, expected, &other)),
         },
         SparType::List(element) => decode_json_list(value, element, environment, path),
@@ -341,7 +350,10 @@ fn decode_named_json(
             continue;
         }
         if let Some(default) = field.default {
-            output.insert(field.name, (environment.evaluate_default)(&default, &field.ty)?);
+            output.insert(
+                field.name,
+                (environment.evaluate_default)(&default, &field.ty)?,
+            );
             continue;
         }
         return Err(error(format!("{field_path}: missing required field")));
@@ -375,7 +387,10 @@ fn named_json_fields(
             .map(|field| JsonFieldSpec {
                 name: field.name.clone(),
                 ty: substitute_json_type(&field_shape_type(&field.shape), &substitution),
-                default: field.default.as_ref().map(|value| crate::loader::scope::substitute_default(value, &substitution)),
+                default: field
+                    .default
+                    .as_ref()
+                    .map(|value| crate::loader::scope::substitute_default(value, &substitution)),
             })
             .collect(),
     )
@@ -414,8 +429,13 @@ fn substitute_json_type(
 ) -> crate::ast::SparType {
     use crate::ast::{CallableParamType, SparType};
     match ty {
-        SparType::TypeParameter(name) => substitution.get(name).cloned().unwrap_or_else(|| ty.clone()),
-        SparType::List(inner) => SparType::List(Box::new(substitute_json_type(inner, substitution))),
+        SparType::TypeParameter(name) => substitution
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        SparType::List(inner) => {
+            SparType::List(Box::new(substitute_json_type(inner, substitution)))
+        }
         SparType::Applied { name, arguments } => SparType::Applied {
             name: name.clone(),
             arguments: arguments
@@ -423,7 +443,10 @@ fn substitute_json_type(
                 .map(|argument| substitute_json_type(argument, substitution))
                 .collect(),
         },
-        SparType::Function { params, return_type } => SparType::Function {
+        SparType::Function {
+            params,
+            return_type,
+        } => SparType::Function {
             params: params
                 .iter()
                 .map(|parameter| CallableParamType {
@@ -449,8 +472,13 @@ fn named_type(name: &str, arguments: &[crate::ast::SparType]) -> crate::ast::Spa
 }
 
 fn json_field_path(path: &str, field: &str) -> String {
-    if field.chars().next().is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
-        && field.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    if field
+        .chars()
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && field
+            .chars()
+            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
     {
         format!("{path}.{field}")
     } else {
@@ -484,7 +512,7 @@ fn json_value_kind(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Bool(_) => "bool",
         serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => "int",
         serde_json::Value::Number(_) => "float",
-        serde_json::Value::String(_) => "str",
+        serde_json::Value::String(_) => "string",
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }

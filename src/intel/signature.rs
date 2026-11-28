@@ -7,7 +7,9 @@
 //! index), so a language server can keep its own state.
 
 use super::chain::{local_names_at, type_of_chain, Chain, ChainStep};
-use super::cursor::{call_context, inside_string_interpolation, lexical_state_at, CursorLexicalState};
+use super::cursor::{
+    call_context, inside_string_interpolation, lexical_state_at, CursorLexicalState,
+};
 use super::member::{analyze_session, MemberAnalysis};
 use super::IntelRequest;
 use crate::ast::SparType;
@@ -53,7 +55,12 @@ impl SignatureParam {
 impl SignatureInfo {
     /// `[async ]name(a: int, b: str = "x") -> ret`.
     pub fn label(&self) -> String {
-        let params = self.params.iter().map(SignatureParam::label).collect::<Vec<_>>().join(", ");
+        let params = self
+            .params
+            .iter()
+            .map(SignatureParam::label)
+            .collect::<Vec<_>>()
+            .join(", ");
         let prefix = if self.is_async { "async " } else { "" };
         match &self.ret {
             Some(ret) => format!("{prefix}{}({params}) -> {ret}", self.name),
@@ -153,8 +160,8 @@ struct AnalysisHooks<'a> {
 
 impl SignatureHooks for AnalysisHooks<'_> {
     fn constructor(&self, owner: &str) -> Option<SignatureInfo> {
-        let callable =
-            SemanticSnapshot::new(self.symbols.clone()).constructor(&SparType::Named(owner.to_string()))?;
+        let callable = SemanticSnapshot::new(self.symbols.clone())
+            .constructor(&SparType::Named(owner.to_string()))?;
         Some(from_semantic(callable, None))
     }
     fn callable(&self, name: &str) -> Option<SignatureInfo> {
@@ -170,7 +177,7 @@ impl SignatureHooks for AnalysisHooks<'_> {
 /// The symbols a callee is resolved against.
 pub struct SignatureEnv<'a> {
     pub symbols: Option<&'a SymbolTable>,
-    /// Symbols of `import "x" as alias;` files, by alias.
+    /// Symbols of `use mod x as alias;` files, by alias.
     pub imports: &'a HashMap<String, SymbolTable>,
     pub hooks: &'a dyn SignatureHooks,
 }
@@ -179,25 +186,43 @@ pub struct SignatureEnv<'a> {
 pub fn simple_receiver_chain(text: &str) -> Option<Chain> {
     let mut parts = text.split('.');
     let root = parts.next()?.trim();
-    if root.is_empty() || !root.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+    if root.is_empty()
+        || !root
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
         return None;
     }
     let mut steps = Vec::new();
     for part in parts {
         let part = part.trim();
-        if part.is_empty() || !part.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
             return None;
         }
         steps.push(ChainStep::Field(part.to_string()));
     }
-    Some(Chain { root: root.to_string(), steps })
+    Some(Chain {
+        root: root.to_string(),
+        steps,
+    })
 }
 
-fn resolve_method(env: &SignatureEnv, source: &str, offset: usize, callee: &str) -> Option<SignatureInfo> {
+fn resolve_method(
+    env: &SignatureEnv,
+    source: &str,
+    offset: usize,
+    callee: &str,
+) -> Option<SignatureInfo> {
     let (receiver_text, method_name) = callee.rsplit_once('.')?;
     let symbols = env.symbols?;
-    let static_receiver =
-        !receiver_text.contains('.') && symbols.structs.contains_key(&vec![receiver_text.to_string()]);
+    let static_receiver = !receiver_text.contains('.')
+        && symbols
+            .structs
+            .contains_key(&vec![receiver_text.to_string()]);
     let receiver_ty = if static_receiver {
         SparType::Named(receiver_text.to_string())
     } else {
@@ -220,12 +245,19 @@ fn resolve_method(env: &SignatureEnv, source: &str, offset: usize, callee: &str)
 /// The signature of the callable named `callee` (`f`, `a.m`, `Group::f`,
 /// `alias::f`, `alias::Group::f`, `Type<T>`) as seen from `offset`.
 /// `active_param` is 0; see [`active_index`].
-pub fn resolve_callee(env: &SignatureEnv, source: &str, offset: usize, callee: &str) -> Option<SignatureInfo> {
+pub fn resolve_callee(
+    env: &SignatureEnv,
+    source: &str,
+    offset: usize,
+    callee: &str,
+) -> Option<SignatureInfo> {
     if callee.contains('<') && !callee.contains("::") {
         let probe = format!("var sparSignature: {callee};");
         let tokens = crate::Lexer::new(&probe).tokenize().ok()?;
         let program = crate::Parser::new(tokens).parse().ok()?;
-        let crate::ast::TopLevelItem::Var(decl) = program.items.first()? else { return None };
+        let crate::ast::TopLevelItem::Var(decl) = program.items.first()? else {
+            return None;
+        };
         let callable = SemanticSnapshot::new(env.symbols?.clone()).constructor(&decl.ty)?;
         return Some(from_semantic(callable, None));
     }
@@ -254,7 +286,11 @@ pub fn resolve_callee(env: &SignatureEnv, source: &str, offset: usize, callee: &
     let segments = callee.split("::").collect::<Vec<_>>();
     if segments.len() == 2 {
         let (qualifier, member) = (segments[0], segments[1]);
-        if let Some(entry) = env.imports.get(qualifier).and_then(|i| i.functions.get(member)) {
+        if let Some(entry) = env
+            .imports
+            .get(qualifier)
+            .and_then(|i| i.functions.get(member))
+        {
             return Some(from_entry(member, entry, None, defined_in(qualifier)));
         }
         if let Some(entry) = env
@@ -273,12 +309,21 @@ pub fn resolve_callee(env: &SignatureEnv, source: &str, offset: usize, callee: &
             .and_then(|i| i.function_groups.get(group))
             .and_then(|g| g.functions.get(member))
         {
-            return Some(from_entry(member, entry, None, defined_in(&format!("{alias}::{group}"))));
+            return Some(from_entry(
+                member,
+                entry,
+                None,
+                defined_in(&format!("{alias}::{group}")),
+            ));
         }
     }
 
     if let Some(symbols) = env.symbols {
-        if let Some(entry) = symbols.functions.get(callee).or_else(|| symbols.imported_functions.get(callee)) {
+        if let Some(entry) = symbols
+            .functions
+            .get(callee)
+            .or_else(|| symbols.imported_functions.get(callee))
+        {
             if let Some(found) = env.hooks.declared(callee) {
                 return Some(found);
             }
@@ -290,7 +335,11 @@ pub fn resolve_callee(env: &SignatureEnv, source: &str, offset: usize, callee: &
                 params: task
                     .params
                     .iter()
-                    .map(|(name, ty)| SignatureParam { name: name.clone(), ty: display(ty), default: None })
+                    .map(|(name, ty)| SignatureParam {
+                        name: name.clone(),
+                        ty: display(ty),
+                        default: None,
+                    })
                     .collect(),
                 ret: Some("task".to_string()),
                 ..SignatureInfo::default()
@@ -364,16 +413,32 @@ pub fn signature_at(req: &IntelRequest) -> Option<SignatureInfo> {
 /// [`signature_at`] against symbols computed earlier from a prefix of
 /// `source` (the committed session); `source` is that prefix plus the line
 /// being typed.
-pub fn signature_at_with(analysis: &MemberAnalysis, source: &str, offset: usize) -> Option<SignatureInfo> {
+pub fn signature_at_with(
+    analysis: &MemberAnalysis,
+    source: &str,
+    offset: usize,
+) -> Option<SignatureInfo> {
     let offset = clamp(source, offset);
     if !in_call_position(source, offset) {
         return None;
     }
     let call = call_context(source, offset)?;
-    let hooks = AnalysisHooks { symbols: analysis.symbols(), program: analysis.program() };
-    let env = SignatureEnv { symbols: Some(analysis.symbols()), imports: analysis.imports(), hooks: &hooks };
+    let hooks = AnalysisHooks {
+        symbols: analysis.symbols(),
+        program: analysis.program(),
+    };
+    let env = SignatureEnv {
+        symbols: Some(analysis.symbols()),
+        imports: analysis.imports(),
+        hooks: &hooks,
+    };
     let mut info = resolve_callee(&env, source, offset, &call.callee)?;
-    info.active_param = active_index(&info.params, &call.supplied, call.active_parameter, call.value_of.as_deref());
+    info.active_param = active_index(
+        &info.params,
+        &call.supplied,
+        call.active_parameter,
+        call.value_of.as_deref(),
+    );
     Some(info)
 }
 
@@ -383,16 +448,24 @@ mod tests {
     use std::path::Path;
 
     fn at_end(source: &str) -> Option<SignatureInfo> {
-        signature_at(&IntelRequest { source, offset: source.len(), base_dir: Path::new(".") })
+        signature_at(&IntelRequest {
+            source,
+            offset: source.len(),
+            base_dir: Path::new("."),
+        })
     }
 
-    const DECL: &str = "function vidShrink(input: str, output: str, targetMb: float = 9.3) -> int { return 0; };\n";
+    const DECL: &str = "function vidShrink(input: string, output: string, targetMb: float = 9.3) -> int { return 0; };\n";
 
     #[test]
     fn tracks_required_and_default_parameters() {
         let source = format!("{DECL}vidShrink(input: \"in\", ");
         let info = at_end(&source).expect("signature");
-        assert!(info.label().contains("targetMb: float = 9.3"), "{}", info.label());
+        assert!(
+            info.label().contains("targetMb: float = 9.3"),
+            "{}",
+            info.label()
+        );
         assert_eq!(info.active_param, 1);
         assert_eq!(info.params[2].default.as_deref(), Some("9.3"));
         assert_eq!(info.params[0].default, None);
@@ -403,13 +476,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             temp.path().join("shared.spar"),
-            "functionGroup Tools { function run(input: str, mode: str = \"fast\") -> int { return 0; } };\n",
+            "functionGroup Tools { function run(input: string, mode: string = \"fast\") -> int { return 0; } };\n",
         )
         .unwrap();
-        let source = "import \"shared.spar\" as shared;\nvar result: int = shared::Tools::run(input: \"x\", ";
-        let info = signature_at(&IntelRequest { source, offset: source.len(), base_dir: temp.path() })
-            .expect("signature");
-        assert!(info.label().contains("run(input: str, mode: str ="), "{}", info.label());
+        let source = "use mod shared as shared;\nvar result: int = shared::Tools::run(input: \"x\", ";
+        let info = signature_at(&IntelRequest {
+            source,
+            offset: source.len(),
+            base_dir: temp.path(),
+        })
+        .expect("signature");
+        assert!(
+            info.label().contains("run(input: string, mode: string ="),
+            "{}",
+            info.label()
+        );
         assert_eq!(info.active_param, 1);
     }
 
@@ -437,9 +518,14 @@ mod tests {
 
     #[test]
     fn method_call() {
-        let source = "struct Shelf { id: int; };\nimpl Shelf { fn add(self, count: int, label: str = \"x\") -> int { return count; }; };\nfn main() -> int {\n    var s: Shelf = Shelf(id: 1);\n    var r: int = s.add(count: 1, );\n    return r;\n};\n";
+        let source = "struct Shelf { id: int; };\nimpl Shelf { fn add(self, count: int, label: string = \"x\") -> int { return count; }; };\nfn main() -> int {\n    var s: Shelf = Shelf(id: 1);\n    var r: int = s.add(count: 1, );\n    return r;\n};\n";
         let offset = source.find(", )").unwrap() + 2;
-        let info = signature_at(&IntelRequest { source, offset, base_dir: Path::new(".") }).expect("signature");
+        let info = signature_at(&IntelRequest {
+            source,
+            offset,
+            base_dir: Path::new("."),
+        })
+        .expect("signature");
         assert_eq!(info.name, "add");
         assert!(info.label().contains("count: int"), "{}", info.label());
         assert_eq!(info.active_param, 1);
@@ -447,7 +533,9 @@ mod tests {
 
     #[test]
     fn nested_calls_pick_the_innermost() {
-        let source = format!("{DECL}fn two(a: int, b: int) -> int {{ return a; }};\ntwo(a: vidShrink(input: \"x\", ");
+        let source = format!(
+            "{DECL}fn two(a: int, b: int) -> int {{ return a; }};\ntwo(a: vidShrink(input: \"x\", "
+        );
         let info = at_end(&source).expect("signature");
         assert_eq!(info.name, "vidShrink");
         assert_eq!(info.active_param, 1);
@@ -476,14 +564,22 @@ mod tests {
         let info = at_end(source).expect("signature");
         assert_eq!(info.name, "Point");
         assert_eq!(info.active_param, 1);
-        assert!(info.label().starts_with("Point(x: int, y: int"), "{}", info.label());
+        assert!(
+            info.label().starts_with("Point(x: int, y: int"),
+            "{}",
+            info.label()
+        );
     }
 
     #[test]
     fn async_prefix_and_no_return() {
         let info = SignatureInfo {
             name: "f".into(),
-            params: vec![SignatureParam { name: "a".into(), ty: "int".into(), default: Some("1".into()) }],
+            params: vec![SignatureParam {
+                name: "a".into(),
+                ty: "int".into(),
+                default: Some("1".into()),
+            }],
             ret: None,
             is_async: true,
             ..SignatureInfo::default()
@@ -494,18 +590,29 @@ mod tests {
     #[test]
     fn offsets_past_the_end_and_inside_characters_do_not_panic() {
         let source = format!("{DECL}vidShrink(input: \"é");
-        let _ = signature_at(&IntelRequest { source: &source, offset: source.len() + 10, base_dir: Path::new(".") });
-        let _ = signature_at(&IntelRequest { source: &source, offset: source.len() - 1, base_dir: Path::new(".") });
+        let _ = signature_at(&IntelRequest {
+            source: &source,
+            offset: source.len() + 10,
+            base_dir: Path::new("."),
+        });
+        let _ = signature_at(&IntelRequest {
+            source: &source,
+            offset: source.len() - 1,
+            base_dir: Path::new("."),
+        });
     }
 
     #[test]
     fn session_analysis_serves_many_lines() {
-        let session = "fn build(profile: str, release: bool = false) -> int { return 0; };\n";
+        let session = "fn build(profile: string, release: bool = false) -> int { return 0; };\n";
         let analysis = analyze_session(session, Path::new(".")).unwrap();
         for line in ["build(", "build(profile: ", "build(profile: \"a\", "] {
             let source = format!("{session}\n{line}");
             let info = signature_at_with(&analysis, &source, source.len()).expect(line);
-            assert_eq!(info.label(), "build(profile: str, release: bool = false) -> int");
+            assert_eq!(
+                info.label(),
+                "build(profile: string, release: bool = false) -> int"
+            );
         }
     }
 }

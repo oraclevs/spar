@@ -24,15 +24,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    Expr, FunctionBody, FunctionDecl, FunctionGroupDecl, Param, Program, ReturnValue, RunBlock,
-    RunBody, ShellTemplatePart, SparType, Statement, StringPart, TaskDecl, TopLevelItem,
+    BinOp, Expr, FunctionBody, FunctionDecl, FunctionGroupDecl, Literal, Param, Program, ReturnValue,
+    RunBlock, RunBody, ShellTemplatePart, SparType, Statement, StringPart, TaskDecl, TopLevelItem,
+    UnOp,
 };
 use crate::error::{Span, SparError};
 use crate::evaluator::{ConfigValue, EvalResult, Evaluator};
 use crate::resolver::SymbolTable;
 use crate::runner::{
-    CommandTemplate, NativeCommand, ScalarKind, Task, TaskCommand, TaskParameter, TaskSet,
-    TemplatePart,
+    CommandTemplate, NativeCommand, PlanningExpr, ScalarKind, Task, TaskCommand, TaskDependency,
+    TaskDependencyArg, TaskParameter, TaskSet, TemplatePart,
 };
 
 /// Reserved function-group name for the synthetic `-> shell` functions
@@ -184,6 +185,7 @@ pub fn inject_task_functions(program: &mut Program) {
         functions.push(FunctionDecl {
             name: decl.name.clone(),
             name_span: decl.name_span.clone(),
+            attributes: Vec::new(),
             type_parameters: Vec::new(),
             params,
             ret: SparType::Shell,
@@ -259,11 +261,11 @@ fn lower_one_task(
         .and_then(|e| eval_str(program, symbols, eval_result, e, &mut errors))
         .map(PathBuf::from);
 
-    // `@LoadEnv` values take precedence over the host environment a task
+    // `#![LoadEnv]` values take precedence over the host environment a task
     // command inherits — a key the file declares wins; the host environment
     // only fills in keys the file doesn't mention.
     let mut environment = if let Some(path) = &program.load_env {
-        match crate::dotenv::load(&base_dir.join(path)) {
+        match crate::dotenv::load_relative(base_dir, path) {
             Ok(values) => values.into_iter().collect(),
             Err(error) => {
                 errors.push(error);
@@ -291,11 +293,45 @@ fn lower_one_task(
         .map(|p| TaskParameter {
             name: p.name.clone(),
             kind: scalar_kind(&p.ty),
-            default: p
-                .default
-                .as_ref()
-                .and_then(|e| eval_str(program, symbols, eval_result, e, &mut errors)),
+            default: p.default.as_ref().and_then(|expr| match planning_literal(expr) {
+                Some(value) => Some(value),
+                None => {
+                    errors.push(SparError::EvalError {
+                        message: "task parameter defaults must be side-effect-free literals".into(),
+                        span: p.span.clone(),
+                    });
+                    None
+                }
+            }),
             variadic: p.variadic,
+        })
+        .collect();
+    let dependencies = decl
+        .depends_on
+        .iter()
+        .map(|dependency| {
+            let arguments = dependency
+                .args
+                .iter()
+                .filter_map(|argument| match planning_expr(
+                    &argument.value,
+                    &param_names,
+                    symbols.tasks.get(&dependency.name)
+                        .and_then(|task| task.params.iter().find(|(name, _)| name == &argument.param_name))
+                        .is_some_and(|(_, ty)| *ty == SparType::Int),
+                ) {
+                    Some(value) => Some(TaskDependencyArg { name: argument.param_name.clone(), value }),
+                    None => {
+                        errors.push(SparError::EvalError {
+                            message: "task dependency arguments must be side-effect-free literals, task parameters, or checked integer addition"
+                                .into(),
+                            span: argument.span.clone(),
+                        });
+                        None
+                    }
+                })
+                .collect();
+            TaskDependency { task: dependency.name.clone(), arguments }
         })
         .collect();
 
@@ -379,12 +415,54 @@ fn lower_one_task(
         private,
         group,
         confirm,
-        dependencies: decl.depends_on.iter().map(|d| d.name.clone()).collect(),
+        dependencies,
         parameters,
         environment,
+        no_env: program.no_env,
         cwd,
         commands,
     })
+}
+
+fn planning_literal(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(Literal::Int(value)) => Some(value.to_string()),
+        Expr::Literal(Literal::Float(value)) => Some(value.to_string()),
+        Expr::Literal(Literal::Bool(value)) => Some(value.to_string()),
+        Expr::String(value) => value
+            .parts
+            .iter()
+            .map(|part| match part {
+                StringPart::Literal(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.concat()),
+        Expr::Grouped(inner, _) => planning_literal(inner),
+        Expr::Unary { op: UnOp::Neg, operand, .. } => match operand.as_ref() {
+            Expr::Literal(Literal::Int(value)) => value.checked_neg().map(|value| value.to_string()),
+            Expr::Literal(Literal::Float(value)) => Some((-value).to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn planning_expr(expr: &Expr, params: &HashSet<String>, allow_add: bool) -> Option<PlanningExpr> {
+    if let Some(value) = planning_literal(expr) {
+        return Some(PlanningExpr::Literal(value));
+    }
+    match expr {
+        Expr::NamespaceRef(reference) if reference.segments.len() == 1 && params.contains(&reference.segments[0]) => {
+            Some(PlanningExpr::Parameter(reference.segments[0].clone()))
+        }
+        Expr::Grouped(inner, _) => planning_expr(inner, params, allow_add),
+        Expr::BinaryOp(binary) if allow_add && binary.op == BinOp::Add => Some(PlanningExpr::Add(
+            Box::new(planning_expr(&binary.lhs, params, allow_add)?),
+            Box::new(planning_expr(&binary.rhs, params, allow_add)?),
+        )),
+        _ => None,
+    }
 }
 
 fn scalar_kind(ty: &SparType) -> ScalarKind {
@@ -398,6 +476,8 @@ fn scalar_kind(ty: &SparType) -> ScalarKind {
         // safe fallback beats a panic if that invariant ever slips.
         SparType::Any
         | SparType::List(_)
+        | SparType::UInt
+        | SparType::Fixed(_)
         | SparType::Tuple(_)
         | SparType::InlineRecord
         | SparType::Named(_)
@@ -501,6 +581,10 @@ fn stmts_mention_any(stmts: &[crate::ast::FuncStmt], param_names: &HashSet<Strin
 
 fn expr_mentions_any(expr: &Expr, param_names: &HashSet<String>) -> bool {
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            expr_mentions_any(scrutinee, param_names)
+                || arms.iter().any(|arm| expr_mentions_any(&arm.body, param_names))
+        }
         Expr::NamespaceRef(nr) => nr.segments.len() == 1 && param_names.contains(&nr.segments[0]),
         Expr::Literal(_) | Expr::Shell(_) | Expr::ExecShell(_) | Expr::CommandSubstitution(_) => {
             false

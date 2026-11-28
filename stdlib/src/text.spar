@@ -1,42 +1,42 @@
-fn trim(value: str) -> str {
+fn trim(value: string) -> string {
     return nativeText::trim(value: value);
 };
 
-fn lower(value: str) -> str {
+fn lower(value: string) -> string {
     return nativeText::lower(value: value);
 };
 
-fn upper(value: str) -> str {
+fn upper(value: string) -> string {
     return nativeText::upper(value: value);
 };
 
-fn contains(value: str, needle: str) -> bool {
+fn contains(value: string, needle: string) -> bool {
     return nativeText::contains(value: value, needle: needle);
 };
 
-fn startsWith(value: str, needle: str) -> bool {
+fn startsWith(value: string, needle: string) -> bool {
     return nativeText::startsWith(value: value, needle: needle);
 };
 
-fn endsWith(value: str, needle: str) -> bool {
+fn endsWith(value: string, needle: string) -> bool {
     return nativeText::endsWith(value: value, needle: needle);
 };
 
 // Parses a human-readable byte size ("10GB", "1.5 GiB", "512K", a bare
 // number of bytes) into an int, for comparing against a table's numeric
 // `size` column: `f.size > parseSize(value: "10GB")`.
-fn parseSize(value: str) -> int {
+fn parseSize(value: string) -> int {
     return nativeText::parseSize(value: value);
 };
 
-fn replace(value: str, from: str, to: str) -> str {
+fn replace(value: string, from: string, to: string) -> string {
     return nativeText::replace(value: value, from: from, to: to);
 };
 
-fn split(value: str, separator: str) -> [str] {
+fn split(value: string, separator: string) -> [string] {
     return nativeText::split(value: value, separator: separator);
 };
 
-fn join(values: [str], separator: str) -> str {
+fn join(values: [string], separator: string) -> string {
     return nativeText::join(values: values, separator: separator);
 };

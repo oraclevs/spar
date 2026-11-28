@@ -35,15 +35,15 @@ fn tag(dir: &Path, name: &str) {
 fn write_colors_manifest(dir: &Path, version: &str, red_value: &str) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
-        dir.join("spar.package.spar"),
+        dir.join("SparManifest.spar"),
         format!(
-            "struct Package {{\n    name: str = \"colors\";\n    version: str = \"{version}\";\n    kind: str = \"library\";\n}};\n",
+            "var sparConfig: Record = {{\n    name: \"colors\";\n    version: \"{version}\";\n    kind: \"library\";\n}};\n",
         ),
     )
     .unwrap();
     fs::write(
         dir.join("src/lib.spar"),
-        format!("export var red: str = \"{red_value}\";\n"),
+        format!("export var red: string = \"{red_value}\";\n"),
     )
     .unwrap();
 }
@@ -101,11 +101,40 @@ fn init_creates_manifest_and_entry_stub_and_refuses_to_overwrite() {
     let fx = fixture();
     let manifest = commands::init(&fx.project_dir, "myapp", PackageKind::Application).unwrap();
     assert_eq!(manifest.name, "myapp");
-    assert!(fx.project_dir.join("spar.package.spar").is_file());
+    assert!(fx.project_dir.join("SparManifest.spar").is_file());
     assert!(fx.project_dir.join("src/main.spar").is_file());
 
     let error = commands::init(&fx.project_dir, "myapp", PackageKind::Application).unwrap_err();
     assert!(matches!(error, PackageError::Conflict { .. }));
+}
+
+#[test]
+fn obsolete_manifest_and_lock_names_are_explicit_conflicts() {
+    let fx = fixture();
+    let old_manifest = fx.project_dir.join("spar.package.spar");
+    fs::write(&old_manifest, "original manifest").unwrap();
+    let error = commands::init(&fx.project_dir, "myapp", PackageKind::Application).unwrap_err();
+    assert!(error.to_string().contains("SparManifest.spar"), "{error}");
+    assert_eq!(fs::read_to_string(&old_manifest).unwrap(), "original manifest");
+
+    fs::remove_file(&old_manifest).unwrap();
+    commands::init(&fx.project_dir, "myapp", PackageKind::Application).unwrap();
+    let old_lock = fx.project_dir.join("spar.package.lock.spar");
+    fs::write(&old_lock, "original lock").unwrap();
+    let error = commands::install(&fx.project_dir, &fx.provider, NetworkPolicy::Offline, &fx.store).unwrap_err();
+    assert!(error.to_string().contains("SparLock.spar"), "{error}");
+    assert_eq!(fs::read_to_string(&old_lock).unwrap(), "original lock");
+}
+
+#[test]
+fn install_rejects_tampered_cached_snapshot() {
+    let fx = fixture();
+    commands::init(&fx.project_dir, "myapp", PackageKind::Application).unwrap();
+    let lockfile = commands::add(&fx.project_dir, "colors", "github:owner/colors@1.0.0", &fx.provider, NetworkPolicy::Allow, &fx.store).unwrap();
+    let id = lockfile.root.get("colors").unwrap();
+    fs::write(fx.store.snapshot_path(id).join("src/lib.spar"), "tampered").unwrap();
+    let error = commands::install(&fx.project_dir, &fx.provider, NetworkPolicy::Offline, &fx.store).unwrap_err();
+    assert!(matches!(error, PackageError::IntegrityMismatch { .. }), "{error}");
 }
 
 #[test]
@@ -128,9 +157,9 @@ fn add_resolves_materializes_and_writes_manifest_and_lock() {
     assert_eq!(package.name, "colors");
     assert!(package.integrity.is_some());
 
-    let manifest_text = fs::read_to_string(fx.project_dir.join("spar.package.spar")).unwrap();
+    let manifest_text = fs::read_to_string(fx.project_dir.join("SparManifest.spar")).unwrap();
     assert!(manifest_text.contains("github:owner/colors@1.0.0"));
-    assert!(fx.project_dir.join("spar.package.lock.spar").is_file());
+    assert!(fx.project_dir.join("SparLock.spar").is_file());
     assert!(!fx.project_dir.join("spar.lock").exists());
 }
 
@@ -164,7 +193,7 @@ fn remove_drops_the_dependency_but_leaves_the_store_snapshot_alone() {
     // still be using this exact snapshot.
     assert!(fx.store.is_materialized(&id));
 
-    let manifest_text = fs::read_to_string(fx.project_dir.join("spar.package.spar")).unwrap();
+    let manifest_text = fs::read_to_string(fx.project_dir.join("SparManifest.spar")).unwrap();
     assert!(!manifest_text.contains("colors"));
 }
 
@@ -364,8 +393,8 @@ fn language_cli_commands_use_the_project_lockfile_for_bare_imports() {
     fs::write(
         fx.project_dir.join("src/main.spar"),
         concat!(
-            "import pkg { red } from \"colors\";\n",
-            "#[emit]\nvar selected: str = red;\n",
+            "use pkg colors::{ red };\n",
+            "var selected: string = red;\nvar sparOutput: Record = { selected: selected; };\n",
             "function main() -> int { return 0; };\n",
         ),
     )

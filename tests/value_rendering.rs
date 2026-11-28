@@ -32,11 +32,10 @@ fn top_level_string_rendering_is_raw() {
     assert_eq!(Value::String("hello".into()).render_display(), "hello");
 }
 
-
 #[test]
 fn println_accepts_primitive_and_structural_values() {
-    use std::sync::{Arc, Mutex};
     use spar::{CompileOptions, Engine, RuntimeContext, RuntimeOutput};
+    use std::sync::{Arc, Mutex};
 
     let engine = Engine::new(CompileOptions::default());
     let program = engine
@@ -64,19 +63,18 @@ fn println_accepts_primitive_and_structural_values() {
     );
 }
 
-
 #[test]
 fn omitted_option_struct_field_materializes_as_none() {
-    use std::sync::{Arc, Mutex};
     use spar::{CompileOptions, Engine, RuntimeContext, RuntimeOutput};
+    use std::sync::{Arc, Mutex};
 
     let engine = Engine::new(CompileOptions::default());
     let program = engine
         .compile_source(
             r#"
             struct User {
-                name: str = "Mike";
-                sex: Option<str> = none();
+                name: string = "Mike";
+                sex: Option<string> = none();
             };
 
             fn main() -> int {
@@ -110,7 +108,7 @@ fn option_struct_field_with_explicit_none_default_materializes_as_none() {
             r#"
             struct Response {
                 status: int = 0;
-                contentType: Option<str> = none();
+                contentType: Option<string> = none();
             };
 
             fn main() -> int {
@@ -124,7 +122,6 @@ fn option_struct_field_with_explicit_none_default_materializes_as_none() {
 
     assert_eq!(outcome.exit_status, 0);
 }
-
 
 #[test]
 fn universal_to_string_and_type_name_methods_use_runtime_value_semantics() {
@@ -142,7 +139,7 @@ fn universal_to_string_and_type_name_methods_use_runtime_value_semantics() {
                 if maybe.toString() != "Some(7)" { return 3; }
                 if maybe.typeName() != "Option" { return 4; }
 
-                var mut valuesByName: Map<str, int> = { answer: 42; };
+                var mut valuesByName: Map<string, int> = { answer: 42; };
                 if valuesByName.typeName() != "Map" { return 5; }
                 if valuesByName.toString() != "{\"answer\": 42}" { return 6; }
                 return 0;

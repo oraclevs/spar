@@ -84,4 +84,3 @@ pub fn blank_line_around(text: &str, at: usize) -> String {
     let end = text[at..].find('\n').map_or(text.len(), |index| at + index);
     blank_range(text, start, end)
 }
-

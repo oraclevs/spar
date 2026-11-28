@@ -1,10 +1,10 @@
-import pkg { writeText, readText, removeFile } from "std/fs";
-import pkg { join } from "std/path";
+use pkg std::fs::{ writeText, readText, removeFile };
+use pkg std::path::{ join };
 
 fn main() -> int {
-    var file: str = join(left: ".", right: "spar-stdlib-smoke.txt");
+    var file: string = join(left: ".", right: "spar-stdlib-smoke.txt");
     writeText(path: file, content: "Hello from Spar");
-    var contents: str = readText(path: file);
+    var contents: string = readText(path: file);
     println(value: contents);
     removeFile(path: file);
 

@@ -77,6 +77,23 @@ fn scalar_calls() {
 }
 
 #[test]
+fn fixed_width_scalars_round_trip_through_c_native_functions() {
+    assert_eq!(run_int(r#"
+        fn main() -> int {
+            if fastMath::echoU64(value: 18446744073709551615u64) != 18446744073709551615u64 { return 1; }
+            if fastMath::echoI8(value: -128i8) != -128i8 { return 2; }
+            if fastMath::echoF32(value: 0.25f32) != 0.25f32 { return 3; }
+            if fastMath::echoI16(value: -32768i16) != -32768i16 { return 4; }
+            if fastMath::echoI32(value: -2147483648i32) != -2147483648i32 { return 5; }
+            if fastMath::echoU8(value: 255u8) != 255u8 { return 6; }
+            if fastMath::echoU16(value: 65535u16) != 65535u16 { return 7; }
+            if fastMath::echoU32(value: 4294967295u32) != 4294967295u32 { return 8; }
+            return 0;
+        };
+    "#), 0);
+}
+
+#[test]
 fn direct_signatures_skip_marshalling_and_are_typechecked() {
     assert_eq!(
         run_int("function main() -> int { return fastMath::mulD(a: 6, b: 7); };"),
@@ -187,6 +204,32 @@ fn rejects_non_module_and_missing_files() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_module_does_not_remain_mapped() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("not_a_spar_module.c");
+    let library = fixture.path().join("not_a_spar_module.so");
+    std::fs::write(&source, "int not_a_spar_module(void) { return 1; }\n").unwrap();
+    let output = Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .expect("C compiler required by native ABI tests");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    for _ in 0..3 {
+        assert!(native_module::load_module(&library).is_err());
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            !maps.contains(library.to_str().unwrap()),
+            "rejected library is still mapped"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Rust SDK module (spar-native + macros), built with cargo.
 // ---------------------------------------------------------------------------------------------
@@ -205,7 +248,11 @@ fn rust_fastarray() -> &'static Path {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        dir.join("target/release").join(format!("{}rust_fastarray{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX))
+        dir.join("target/release").join(format!(
+            "{}rust_fastarray{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ))
     })
 }
 
@@ -338,7 +385,7 @@ fn cpp_module_zero_copy_bytes_from_a_file() {
     let file = std::env::temp_dir().join(format!("spar-bytes-{}.bin", std::process::id()));
     std::fs::write(&file, [1u8, 2, 3, 250]).unwrap();
     let src = format!(
-        r#"import pkg {{ readBytes }} from "std/fs";
+        r#"use pkg std::fs::{{ readBytes }};
         function main() -> int {{ var b: Bytes = readBytes(path: "{}"); return textKit::checksum(data: b); }};"#,
         file.display()
     );
@@ -561,5 +608,8 @@ fn rust_sdk_resources_are_typed_and_finalized() {
 
 #[test]
 fn named_native_import_supports_dot_calls() {
-    assert_eq!(run_int("import fastMath; fn main() -> int { return fastMath.add(a: 40, b: 2); };"), 42);
+    assert_eq!(
+        run_int("use mod fastMath; fn main() -> int { return fastMath.add(a: 40, b: 2); };"),
+        42
+    );
 }

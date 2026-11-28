@@ -5,65 +5,65 @@ export struct FileMetadata {
     modifiedMillis: int;
 };
 
-fn readText(path: str) -> str {
+fn readText(path: string) -> string {
     return nativeFs::readText(path: path);
 };
 
-fn writeText(path: str, content: str) -> void {
+fn writeText(path: string, content: string) -> void {
     nativeFs::writeText(path: path, content: content);
     return;
 };
 
-fn appendText(path: str, content: str) -> void {
+fn appendText(path: string, content: string) -> void {
     nativeFs::appendText(path: path, content: content);
     return;
 };
 
-fn readBytes(path: str) -> Bytes {
+fn readBytes(path: string) -> Bytes {
     return nativeFs::readBytes(path: path);
 };
 
-fn writeBytes(path: str, content: Bytes) -> void {
+fn writeBytes(path: string, content: Bytes) -> void {
     nativeFs::writeBytes(path: path, content: content);
     return;
 };
 
-fn exists(path: str) -> bool {
+fn exists(path: string) -> bool {
     return nativeFs::exists(path: path);
 };
 
-fn isFile(path: str) -> bool {
+fn isFile(path: string) -> bool {
     return nativeFs::isFile(path: path);
 };
 
-fn isDir(path: str) -> bool {
+fn isDir(path: string) -> bool {
     return nativeFs::isDir(path: path);
 };
 
-fn metadata(path: str) -> FileMetadata {
+fn metadata(path: string) -> FileMetadata {
     return nativeFs::metadata(path: path);
 };
 
-fn createDir(path: str, recursive: bool) -> void {
+fn createDir(path: string, recursive: bool) -> void {
     nativeFs::createDir(path: path, recursive: recursive);
     return;
 };
 
-fn removeFile(path: str) -> void {
+fn removeFile(path: string) -> void {
     nativeFs::removeFile(path: path);
     return;
 };
 
-fn removeDir(path: str, recursive: bool) -> void {
+fn removeDir(path: string, recursive: bool) -> void {
     nativeFs::removeDir(path: path, recursive: recursive);
     return;
 };
 
-fn copy(from: str, to: str) -> int {
+fn copy(from: string, to: string) -> int {
     return nativeFs::copy(from: from, to: to);
 };
 
-fn move(from: str, to: str) -> void {
+fn move(from: string, to: string) -> void {
     nativeFs::move(from: from, to: to);
     return;
 };

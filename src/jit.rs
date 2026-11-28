@@ -439,6 +439,8 @@ fn lower_function(
                 let v = b.ins().iconst(types::I64, value);
                 set(&mut b, dst, v);
             }
+            Op::ConstU { .. } | Op::BinaryU { .. }
+            | Op::ConstFixed { .. } | Op::BinaryFixed { .. } | Op::NegFixed { .. } => return None,
             Op::ConstF { dst, bits } => {
                 let v = b.ins().iconst(types::I64, bits as i64);
                 set(&mut b, dst, v);

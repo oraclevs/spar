@@ -104,6 +104,7 @@ impl From<SparError> for RuntimeFault {
 pub(crate) struct TaskInvocation {
     pub(crate) function: FunctionId,
     pub(crate) arguments: Vec<Value>,
+    pub(crate) type_bindings: Vec<(String, crate::runtime::RuntimeTypeBinding)>,
     pub(crate) context: crate::runtime::context::RuntimeContext,
     /// The spawning `Runtime`'s `call_depth`. Entering the task function
     /// increments it once, just as a synchronous function call does.
@@ -139,6 +140,17 @@ impl TaskTable {
         context: crate::runtime::context::RuntimeContext,
         call_depth: usize,
     ) -> PromiseHandle {
+        self.spawn_typed(function, arguments, Vec::new(), context, call_depth)
+    }
+
+    pub(crate) fn spawn_typed(
+        &mut self,
+        function: FunctionId,
+        arguments: Vec<Value>,
+        type_bindings: Vec<(String, crate::runtime::RuntimeTypeBinding)>,
+        context: crate::runtime::context::RuntimeContext,
+        call_depth: usize,
+    ) -> PromiseHandle {
         let handle = PromiseHandle::new(self.next_id);
         self.next_id += 1;
         self.states.insert(
@@ -146,6 +158,7 @@ impl TaskTable {
             TaskState::Pending(TaskInvocation {
                 function,
                 arguments,
+                type_bindings,
                 context,
                 call_depth,
             }),
@@ -166,7 +179,11 @@ impl TaskTable {
     }
 
     /// Completes `handle` only if it is still `Running`; false when it was cancelled/settled.
-    pub(crate) fn complete_if_running(&mut self, handle: PromiseHandle, result: Result<Value, RuntimeFault>) -> bool {
+    pub(crate) fn complete_if_running(
+        &mut self,
+        handle: PromiseHandle,
+        result: Result<Value, RuntimeFault>,
+    ) -> bool {
         match self.states.get(&handle) {
             Some(TaskState::Running) => {
                 self.states.insert(handle, TaskState::Ready(result));

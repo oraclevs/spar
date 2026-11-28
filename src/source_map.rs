@@ -25,7 +25,9 @@ fn tidy(path: &str) -> String {
 pub fn register(path: &str, text: &str) -> u32 {
     let path = tidy(path);
     let path = path.as_str();
-    let mut files = FILES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut files = FILES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(index) = files
         .iter()
         .position(|file| file.path == path && &*file.text == text)
@@ -43,7 +45,9 @@ pub fn lookup(id: u32) -> Option<SourceFile> {
     if id == 0 {
         return None;
     }
-    let files = FILES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let files = FILES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     files.get(id as usize - 1).cloned()
 }
 

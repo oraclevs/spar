@@ -1,10 +1,10 @@
 struct Address {
-    country: str = "";
-    city: str = "";
+    country: string = "";
+    city: string = "";
 };
 
 struct User {
-    name: str = "";
+    name: string = "";
     address: Address = Address(country: "", city: "");
 };
 

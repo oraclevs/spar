@@ -5,7 +5,13 @@ fn run(source: &str) -> Result<i32, String> {
     Engine::new(CompileOptions::default())
         .execute_source(source)
         .map(|outcome| outcome.exit_status)
-        .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
 }
 
 #[test]
@@ -20,12 +26,15 @@ fn modulo_binds_like_multiplication() {
 #[test]
 fn modulo_needs_matching_numeric_operands() {
     for body in [
-        "fn main() -> int { var s: str = \"a\" % \"b\"; return 0; };",
+        "fn main() -> int { var s: string = \"a\" % \"b\"; return 0; };",
         "fn main() -> int { var x: float = 1.5 % 2; return 0; };",
         "fn main() -> int { var b: bool = true % false; return 0; };",
     ] {
         let err = run(body).unwrap_err();
-        assert!(err.contains("%") || err.contains("incompatible"), "{body}: {err}");
+        assert!(
+            err.contains("%") || err.contains("incompatible"),
+            "{body}: {err}"
+        );
     }
 }
 
@@ -33,7 +42,7 @@ fn modulo_needs_matching_numeric_operands() {
 fn modulo_works_in_the_config_evaluator_and_reports_zero() {
     let engine = Engine::new(CompileOptions::default());
     let compilation = engine.emit_source(
-        "#[emit]\nstruct Cfg { a: int = 17 % 5; b: int = -17 % 5; c: float = 7.5 % 2.0; };",
+        "struct Cfg { a: int = 17 % 5; b: int = -17 % 5; c: float = 7.5 % 2.0; };\nvar sparOutput: Record = { Cfg: Cfg(); };",
     );
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let json = spar::emit::build_emit_json(
@@ -42,10 +51,15 @@ fn modulo_works_in_the_config_evaluator_and_reports_zero() {
     )
     .unwrap()
     .to_string();
-    assert!(json.contains("\"a\":2") && json.contains("\"b\":-2") && json.contains("\"c\":1.5"), "{json}");
-    let bad = engine.emit_source("#[emit]\nstruct Cfg { a: int = 1 % 0; };");
     assert!(
-        bad.errors.iter().any(|e| e.to_string().contains("division by zero")),
+        json.contains("\"a\":2") && json.contains("\"b\":-2") && json.contains("\"c\":1.5"),
+        "{json}"
+    );
+    let bad = engine.emit_source("struct Cfg { a: int = 1 % 0; };\nvar sparOutput: Record = { Cfg: Cfg(); };");
+    assert!(
+        bad.errors
+            .iter()
+            .any(|e| e.to_string().contains("division by zero")),
         "{:?}",
         bad.errors
     );
@@ -53,7 +67,15 @@ fn modulo_works_in_the_config_evaluator_and_reports_zero() {
 
 #[test]
 fn formatter_spaces_and_parenthesises_modulo() {
-    let formatted = spar::formatter::format_source("fn f(a: int) -> int {\n    return a%3+(a+1)%2;\n};\n").unwrap();
-    assert!(formatted.contains("return a % 3 + (a + 1) % 2;"), "{formatted}");
-    assert_eq!(spar::formatter::format_source(&formatted).unwrap(), formatted);
+    let formatted =
+        spar::formatter::format_source("fn f(a: int) -> int {\n    return a%3+(a+1)%2;\n};\n")
+            .unwrap();
+    assert!(
+        formatted.contains("return a % 3 + (a + 1) % 2;"),
+        "{formatted}"
+    );
+    assert_eq!(
+        spar::formatter::format_source(&formatted).unwrap(),
+        formatted
+    );
 }

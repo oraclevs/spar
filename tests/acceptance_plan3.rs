@@ -51,7 +51,7 @@ fn compile_error(source: &str) -> String {
 }
 
 const DATA: &str =
-    r#"import pkg { where, select, take, map, collectTable, sortBy, count } from "std/data";"#;
+    r#"use pkg std::data::{ where, select, take, map, collectTable, sortBy, count };"#;
 
 // ── the canonical example from the design ───────────────────────────────────
 
@@ -118,7 +118,7 @@ fn lines_codec_maps_text_lines() {
             return __shell {{
                 printf 'a\nb\nc\n'
                     | from lines
-                    |> map(transform: |value: str| value + "!")
+                    |> map(transform: |value: string| value + "!")
                     |> to lines
                     | cat;
             }};
@@ -261,7 +261,7 @@ fn transforms_are_lazy_so_map_over_infinite_input_is_fine_with_take() {
             return __shell {{
                 yes abc
                     | from lines
-                    |> map(transform: |value: str| value + value)
+                    |> map(transform: |value: string| value + value)
                     |> take(count: 2)
                     |> to lines
                     | cat;
@@ -373,7 +373,7 @@ fn run_reports_exit_code_stdout_and_success() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { run } from "std/process";
+            use pkg std::process::{ run };
             function main() -> int {
                 var ok: ProcessResult = run(program: "sh", args: ["-c", "printf hi"]);
                 var bad: ProcessResult = run(program: "sh", args: ["-c", "printf oops >&2; exit 3"]);
@@ -467,9 +467,9 @@ fn exec_shell_interpolates_arguments_and_redirect_targets() {
         .execute_source(&format!(
             r#"
             function main() -> int {{
-                var dir: str = "{base}";
-                var name: str = "made";
-                var word: str = "interpolated";
+                var dir: string = "{base}";
+                var name: string = "made";
+                var word: string = "interpolated";
                 exec __shell {{ echo "value ${{word}}" > "${{dir}}/${{name}}.txt"; }};
                 exec __shell {{ echo again >> ${{dir}}/${{name}}.txt; }};
                 return 0;

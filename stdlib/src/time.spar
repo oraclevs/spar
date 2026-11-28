@@ -19,11 +19,11 @@ fn elapsedMillis(startMillis: int) -> int {
     return nativeTime::nowMillis() - startMillis;
 };
 
-fn formatIso8601(millis: int) -> str {
+fn formatIso8601(millis: int) -> string {
     return nativeTime::formatIso8601(millis: millis);
 };
 
-fn parseIso8601(value: str) -> int {
+fn parseIso8601(value: string) -> int {
     return nativeTime::parseIso8601(value: value);
 };
 

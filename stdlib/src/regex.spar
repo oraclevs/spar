@@ -1,19 +1,19 @@
-fn isMatch(pattern: str, text: str) -> bool {
+fn isMatch(pattern: string, text: string) -> bool {
     return nativeRegex::isMatch(pattern: pattern, text: text);
 };
 
-fn find(pattern: str, text: str) -> str {
+fn find(pattern: string, text: string) -> string {
     return nativeRegex::find(pattern: pattern, text: text);
 };
 
-fn findAll(pattern: str, text: str) -> [str] {
+fn findAll(pattern: string, text: string) -> [string] {
     return nativeRegex::findAll(pattern: pattern, text: text);
 };
 
-fn replace(pattern: str, text: str, replacement: str) -> str {
+fn replace(pattern: string, text: string, replacement: string) -> string {
     return nativeRegex::replace(pattern: pattern, text: text, replacement: replacement);
 };
 
-fn split(pattern: str, text: str) -> [str] {
+fn split(pattern: string, text: string) -> [string] {
     return nativeRegex::split(pattern: pattern, text: text);
 };

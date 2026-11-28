@@ -83,10 +83,16 @@ impl SemanticSnapshot {
         let (_, fields) = TypeChecker::fields_for_type(ty, &self.symbols)?;
         Some(SemanticCallable {
             name: owner.to_string(),
-            parameters: fields.into_iter().map(|field| SemanticParameter {
-                name: field.name, ty: type_from_shape(&field.shape), has_default: field.default.is_some(),
-            }).collect(),
-            return_type: ty.clone(), is_async: false,
+            parameters: fields
+                .into_iter()
+                .map(|field| SemanticParameter {
+                    name: field.name,
+                    ty: type_from_shape(&field.shape),
+                    has_default: field.default.is_some(),
+                })
+                .collect(),
+            return_type: ty.clone(),
+            is_async: false,
         })
     }
 
@@ -191,11 +197,7 @@ impl SemanticSnapshot {
     }
 }
 
-fn callable_from_entry(
-    name: &str,
-    entry: &FunctionEntry,
-    skip_receiver: bool,
-) -> SemanticCallable {
+fn callable_from_entry(name: &str, entry: &FunctionEntry, skip_receiver: bool) -> SemanticCallable {
     SemanticCallable {
         name: name.to_string(),
         parameters: entry
@@ -216,8 +218,9 @@ fn callable_from_entry(
 pub fn owner_name_for_type(ty: &SparType) -> Option<&str> {
     match ty {
         SparType::Named(name) | SparType::Applied { name, .. } => Some(name.as_str()),
-        SparType::Str => Some("str"),
+        SparType::Str => Some("string"),
         SparType::Int => Some("int"),
+        SparType::UInt => Some("u64"),
         SparType::Float => Some("float"),
         SparType::Bool => Some("bool"),
         SparType::List(_) => Some("List"),

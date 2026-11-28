@@ -7,19 +7,19 @@ use crate::error::{Span, SparError};
 use super::context::RuntimeContext;
 use super::value::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NativeFunctionId(pub(crate) u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NativeMethodId(pub(crate) u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NativeExecutionKind {
     Sync,
     Async,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReceiverMode {
     Shared,
     Mutable,
@@ -139,7 +139,10 @@ impl NativeMethod {
             owner: owner.into(),
             name: name.into(),
             receiver,
-            params: params.into_iter().map(|(name, ty)| (name.to_string(), ty)).collect(),
+            params: params
+                .into_iter()
+                .map(|(name, ty)| (name.to_string(), ty))
+                .collect(),
             ret,
             execution: NativeExecutionKind::Sync,
             private,
@@ -263,7 +266,7 @@ impl NativeFunction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NativeSignature {
     pub id: NativeFunctionId,
     pub params: Vec<(String, SparType)>,
@@ -514,7 +517,10 @@ impl NativeRegistry {
                 callback(context, args).map_err(|error| with_call_span(error, span))
             }
             NativeHandler::MutableCallback(_) => Err(SparError::EvalError {
-                message: format!("mutable native method '{}.{}' requires mutable receiver dispatch", method.owner, method.name),
+                message: format!(
+                    "mutable native method '{}.{}' requires mutable receiver dispatch",
+                    method.owner, method.name
+                ),
                 span: span.clone(),
             }),
             NativeHandler::Intrinsic(_) => Err(SparError::EvalError {
@@ -527,7 +533,6 @@ impl NativeRegistry {
         }
     }
 
-
     pub fn call_method_mut(
         &self,
         id: NativeMethodId,
@@ -536,19 +541,29 @@ impl NativeRegistry {
         args: &[Value],
         span: &Span,
     ) -> Result<Value, SparError> {
-        let method = self.methods.get(id.0 as usize).ok_or_else(|| SparError::EvalError {
-            message: format!("unknown native method ID {}", id.0),
-            span: span.clone(),
-        })?;
+        let method = self
+            .methods
+            .get(id.0 as usize)
+            .ok_or_else(|| SparError::EvalError {
+                message: format!("unknown native method ID {}", id.0),
+                span: span.clone(),
+            })?;
         match &method.handler {
-            NativeHandler::MutableCallback(callback) => callback(context, receiver, args)
-                .map_err(|error| with_call_span(error, span)),
+            NativeHandler::MutableCallback(callback) => {
+                callback(context, receiver, args).map_err(|error| with_call_span(error, span))
+            }
             NativeHandler::Callback(_) => Err(SparError::EvalError {
-                message: format!("native method '{}.{}' is not mutable", method.owner, method.name),
+                message: format!(
+                    "native method '{}.{}' is not mutable",
+                    method.owner, method.name
+                ),
                 span: span.clone(),
             }),
             NativeHandler::Intrinsic(_) => Err(SparError::EvalError {
-                message: format!("native runtime intrinsic '{}.{}' cannot execute as a mutable method", method.owner, method.name),
+                message: format!(
+                    "native runtime intrinsic '{}.{}' cannot execute as a mutable method",
+                    method.owner, method.name
+                ),
                 span: span.clone(),
             }),
         }
@@ -610,6 +625,4 @@ impl std::fmt::Debug for NativeRegistry {
             .field("functions", &names)
             .finish()
     }
-
-
 }

@@ -20,11 +20,19 @@ pub struct OkBox {
 
 impl OkBox {
     pub fn new(value: Value) -> Self {
-        Self { value: Box::new(value), quiet: false, pretty: false }
+        Self {
+            value: Box::new(value),
+            quiet: false,
+            pretty: false,
+        }
     }
 
     pub fn with_flags(value: Value, quiet: bool, pretty: bool) -> Self {
-        Self { value: Box::new(value), quiet, pretty }
+        Self {
+            value: Box::new(value),
+            quiet,
+            pretty,
+        }
     }
 }
 
@@ -58,11 +66,17 @@ pub struct ErrBox {
 
 impl ErrBox {
     pub fn new(value: Value) -> Self {
-        Self { value: Box::new(value), exit_code: 1 }
+        Self {
+            value: Box::new(value),
+            exit_code: 1,
+        }
     }
 
     pub fn with_exit_code(value: Value, exit_code: i32) -> Self {
-        Self { value: Box::new(value), exit_code }
+        Self {
+            value: Box::new(value),
+            exit_code,
+        }
     }
 }
 
@@ -215,6 +229,8 @@ pub type ListVec = Shared<Vec<Value>>;
 pub enum Value {
     Void,
     Int(i64),
+    UInt(u64),
+    Fixed(crate::numeric::FixedValue),
     Float(f64),
     Bool(bool),
     String(String),
@@ -256,16 +272,16 @@ pub struct MapValue {
     entries: Shared<IndexMap<MapKey, Value>>,
 }
 
-/// A hashable, `Eq` projection of a map key. Spar's `Map<K,V>` keys are
-/// almost always `str`/`int`/`bool`/`float` in practice; any other value
-/// type still works correctly as a key (`Other`), just without the O(1)
-/// fast path — every `Other` key shares one hash bucket and is then
-/// compared with real `Value` equality within it, which stays correct, just
-/// not fast for that rare case.
+/// A hashable projection of a map key. Primitive keys have dedicated hashes.
+/// `Other` supports checked enum keys through a shared collision bucket and
+/// `Value` equality. It is not a public promise that arbitrary `Value` types
+/// are safe map keys; the resolver restricts source key types.
 #[derive(Clone, Debug)]
 enum MapKey {
     Str(String),
     Int(i64),
+    UInt(u64),
+    Fixed(crate::numeric::FixedKind, u64),
     Bool(bool),
     FloatBits(u64),
     Other(Box<Value>),
@@ -276,8 +292,23 @@ impl MapKey {
         match value {
             Value::String(value) => MapKey::Str(value.clone()),
             Value::Int(value) => MapKey::Int(*value),
+            Value::UInt(value) => MapKey::UInt(*value),
+            Value::Fixed(value) => {
+                let bits = match value {
+                    crate::numeric::FixedValue::F32(number) if *number == 0.0 => 0,
+                    crate::numeric::FixedValue::F32(number) if number.is_nan() => u64::from(f32::NAN.to_bits()),
+                    _ => value.bits(),
+                };
+                MapKey::Fixed(value.kind(), bits)
+            }
             Value::Bool(value) => MapKey::Bool(*value),
-            Value::Float(value) => MapKey::FloatBits(value.to_bits()),
+            Value::Float(value) => MapKey::FloatBits(if *value == 0.0 {
+                0.0f64.to_bits()
+            } else if value.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                value.to_bits()
+            }),
             other => MapKey::Other(Box::new(other.clone())),
         }
     }
@@ -286,6 +317,8 @@ impl MapKey {
         match self {
             MapKey::Str(value) => Value::String(value.clone()),
             MapKey::Int(value) => Value::Int(*value),
+            MapKey::UInt(value) => Value::UInt(*value),
+            MapKey::Fixed(kind, bits) => Value::Fixed(crate::numeric::FixedValue::from_bits(*kind, *bits)),
             MapKey::Bool(value) => Value::Bool(*value),
             MapKey::FloatBits(bits) => Value::Float(f64::from_bits(*bits)),
             MapKey::Other(value) => (**value).clone(),
@@ -298,6 +331,8 @@ impl PartialEq for MapKey {
         match (self, other) {
             (MapKey::Str(a), MapKey::Str(b)) => a == b,
             (MapKey::Int(a), MapKey::Int(b)) => a == b,
+            (MapKey::UInt(a), MapKey::UInt(b)) => a == b,
+            (MapKey::Fixed(ak, av), MapKey::Fixed(bk, bv)) => ak == bk && av == bv,
             (MapKey::Bool(a), MapKey::Bool(b)) => a == b,
             (MapKey::FloatBits(a), MapKey::FloatBits(b)) => a == b,
             (MapKey::Other(a), MapKey::Other(b)) => a == b,
@@ -318,6 +353,15 @@ impl std::hash::Hash for MapKey {
             MapKey::Int(value) => {
                 1u8.hash(state);
                 value.hash(state);
+            }
+            MapKey::UInt(value) => {
+                5u8.hash(state);
+                value.hash(state);
+            }
+            MapKey::Fixed(kind, bits) => {
+                6u8.hash(state);
+                kind.hash(state);
+                bits.hash(state);
             }
             MapKey::Bool(value) => {
                 2u8.hash(state);
@@ -385,7 +429,9 @@ impl MapValue {
     /// Reconstructs each key value; O(n), same as any other "list every
     /// entry" operation.
     pub fn iter(&self) -> impl Iterator<Item = (Value, &Value)> + '_ {
-        self.entries.iter().map(|(key, value)| (key.to_value(), value))
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.to_value(), value))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = Value> + '_ {
@@ -435,8 +481,7 @@ impl IntoIterator for MapValue {
 
 impl PartialEq for MapValue {
     fn eq(&self, other: &Self) -> bool {
-        self.entries.len() == other.entries.len()
-            && self.entries.iter().eq(other.entries.iter())
+        self.entries.len() == other.entries.len() && self.entries.iter().eq(other.entries.iter())
     }
 }
 
@@ -445,9 +490,11 @@ impl Value {
         match self {
             Value::Void => "void",
             Value::Int(_) => "int",
+            Value::UInt(_) => "u64",
+            Value::Fixed(value) => value.kind().name(),
             Value::Float(_) => "float",
             Value::Bool(_) => "bool",
-            Value::String(_) => "str",
+            Value::String(_) => "string",
             Value::Bytes(_) => "Bytes",
             Value::Args(_) => "Args",
             Value::List(_) => "list",
@@ -473,6 +520,8 @@ impl Value {
         match self {
             Value::Void => "void".into(),
             Value::Int(value) => value.to_string(),
+            Value::UInt(value) => value.to_string(),
+            Value::Fixed(value) => value.display(),
             Value::Float(value) => value.to_string(),
             Value::Bool(value) => value.to_string(),
             Value::String(value) if structural => format!("{value:?}"),
@@ -491,7 +540,11 @@ impl Value {
                 "{{{}}}",
                 values
                     .iter()
-                    .map(|(key, value)| format!("{}: {}", render_object_key(key), value.render_with_context(true)))
+                    .map(|(key, value)| format!(
+                        "{}: {}",
+                        render_object_key(key),
+                        value.render_with_context(true)
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -516,10 +569,14 @@ impl Value {
             Value::Table(table) => format!("<table rows={}>", table.len()),
             Value::Schema(schema) => format!("<schema fields={}>", schema.fields.len()),
             Value::Error(error) => {
-                let ErrorValue { message, kind, code, cause } = &**error;
-                let mut rendered = format!(
-                    "error(kind: {kind:?}, message: {message:?}, code: {code}"
-                );
+                let ErrorValue {
+                    message,
+                    kind,
+                    code,
+                    cause,
+                } = &**error;
+                let mut rendered =
+                    format!("error(kind: {kind:?}, message: {message:?}, code: {code}");
                 if let Some(cause) = cause {
                     rendered.push_str(&format!(", cause: {}", cause.render_with_context(true)));
                 }
@@ -537,6 +594,8 @@ impl Value {
         match value {
             ConfigValue::Str(value) => Value::String(value),
             ConfigValue::Int(value) => Value::Int(value),
+            ConfigValue::UInt(value) => Value::UInt(value),
+            ConfigValue::Fixed(value) => Value::Fixed(value),
             ConfigValue::Float(value) => Value::Float(value),
             ConfigValue::Bool(value) => Value::Bool(value),
             ConfigValue::List(values) => {
@@ -551,9 +610,7 @@ impl Value {
             ConfigValue::Map(values) => Value::Map(
                 values
                     .into_iter()
-                    .map(|(key, value)| {
-                        (Value::from_config(key), Value::from_config(value))
-                    })
+                    .map(|(key, value)| (Value::from_config(key), Value::from_config(value)))
                     .collect(),
             ),
             ConfigValue::Option(value) => {
@@ -584,6 +641,8 @@ impl Value {
         match self {
             Value::Void
             | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Fixed(_)
             | Value::Float(_)
             | Value::Bool(_)
             | Value::String(_)
@@ -617,6 +676,13 @@ impl Value {
     pub(crate) fn data_ordering(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Value::Int(left), Value::Int(right)) => Some(left.cmp(right)),
+            (Value::UInt(left), Value::UInt(right)) => Some(left.cmp(right)),
+            (Value::Fixed(left), Value::Fixed(right)) if left.kind() == right.kind() => {
+                match (left, right) {
+                    (crate::numeric::FixedValue::F32(a), crate::numeric::FixedValue::F32(b)) => a.partial_cmp(b),
+                    _ => left.integer()?.partial_cmp(&right.integer()?),
+                }
+            }
             (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
             (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
             (Value::Bool(left), Value::Bool(right)) => Some(left.cmp(right)),
@@ -628,6 +694,8 @@ impl Value {
         match self {
             Value::Void => Ok(ConfigValue::Int(0)),
             Value::Int(value) => Ok(ConfigValue::Int(value)),
+            Value::UInt(value) => Ok(ConfigValue::UInt(value)),
+            Value::Fixed(value) => Ok(ConfigValue::Fixed(value)),
             Value::Float(value) => Ok(ConfigValue::Float(value)),
             Value::Bool(value) => Ok(ConfigValue::Bool(value)),
             Value::String(value) => Ok(ConfigValue::Str(value)),

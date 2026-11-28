@@ -5,23 +5,23 @@ fn str_methods_match_legacy_std_text_functions() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { trim, upper, contains, replace, split } from "std/text";
+            use pkg std::text::{ trim, upper, contains, replace, split };
 
             function main() -> int {
-                var raw: str = "  spar  ";
-                var legacy: str = upper(value: trim(value: raw));
-                var modern: str = raw.trim().upper();
+                var raw: string = "  spar  ";
+                var legacy: string = upper(value: trim(value: raw));
+                var modern: string = raw.trim().upper();
                 if legacy != modern { return 1; }
                 if !modern.contains(needle: "PAR") { return 2; }
                 if contains(value: modern, needle: "PAR") != modern.contains(needle: "PAR") { return 3; }
                 if replace(value: modern, from: "SP", to: "St") != modern.replace(from: "SP", to: "St") { return 4; }
-                var pieces: [str] = "a,b,c".split(separator: ",");
+                var pieces: [string] = "a,b,c".split(separator: ",");
                 if pieces.length() != 3 { return 5; }
                 return 0;
             };
             "#,
         )
-        .expect("str methods should preserve std/text free-function behavior");
+        .expect("string methods should preserve std/text free-function behavior");
 
     assert_eq!(outcome.exit_status, 0);
 }
@@ -31,8 +31,8 @@ fn bytes_and_list_methods_live_on_values_without_removing_free_functions() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { bytes } from "std/random";
-            import pkg { map, filter, take, count, get } from "std/data";
+            use pkg std::random::{ bytes };
+            use pkg std::data::{ map, filter, take, count, get };
 
             function main() -> int {
                 var blob: Bytes = bytes(count: 4);
@@ -76,9 +76,9 @@ fn map_methods_cover_length_keys_values_and_canonical_get() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { collectTable, groupBy, get } from "std/data";
+            use pkg std::data::{ collectTable, groupBy, get };
 
-            struct User { name: str = ""; team: str = ""; };
+            struct User { name: string = ""; team: string = ""; };
 
             function main() -> int {
                 var users: Table<User> = [
@@ -86,7 +86,7 @@ fn map_methods_cover_length_keys_values_and_canonical_get() {
                     User(name: "Ada", team: "blue"),
                     User(name: "Ngozi", team: "red")
                 ] |> collectTable();
-                var groups: Map<str, Table<User>> = users
+                var groups: Map<string, Table<User>> = users
                     |> groupBy(key: |value: User| value.team);
 
                 if groups.length() != 2 || groups.isEmpty() { return 1; }
@@ -107,7 +107,7 @@ fn option_and_result_are_first_class_generic_values_with_core_methods() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { some, none, ok, err } from "std";
+            use pkg std::{ some, none, ok, err };
 
             function main() -> int {
                 var present: Option<int> = some<int>(value: 7);
@@ -117,8 +117,8 @@ fn option_and_result_are_first_class_generic_values_with_core_methods() {
                 if present.unwrap() != 7 { return 3; }
                 if absent.unwrapOr(fallback: 9) != 9 { return 4; }
 
-                var success: Result<int, str> = ok<int, str>(value: 11);
-                var failure: Result<int, str> = err<int, str>(error: "boom");
+                var success: Result<int, string> = ok<int, string>(value: 11);
+                var failure: Result<int, string> = err<int, string>(error: "boom");
                 if !success.isOk() || success.isErr() { return 5; }
                 if !failure.isErr() || failure.isOk() { return 6; }
                 if success.unwrap() != 11 { return 7; }
@@ -140,7 +140,7 @@ fn option_and_result_unwrap_fail_strictly_on_the_wrong_variant() {
     let option_error = engine
         .execute_source(
             r#"
-            import pkg { none } from "std";
+            use pkg std::{ none };
             function main() -> int {
                 var value: Option<int> = none<int>();
                 return value.unwrap();
@@ -155,9 +155,9 @@ fn option_and_result_unwrap_fail_strictly_on_the_wrong_variant() {
     let result_error = engine
         .execute_source(
             r#"
-            import pkg { err } from "std";
+            use pkg std::{ err };
             function main() -> int {
-                var value: Result<int, str> = err<int, str>(error: "boom");
+                var value: Result<int, string> = err<int, string>(error: "boom");
                 return value.unwrap();
             };
             "#,
@@ -173,7 +173,7 @@ fn option_and_result_type_arities_are_checked() {
     let option_errors = Engine::new(CompileOptions::default())
         .check_source(
             r#"
-            function badOption(value: Option<int, str>) -> int { return 0; };
+            function badOption(value: Option<int, string>) -> int { return 0; };
             "#,
         )
         .expect_err("Option with two type arguments must be rejected");
@@ -221,10 +221,10 @@ fn generic_list_methods_infer_untyped_closure_parameters_and_results() {
 fn primitive_methods_cover_string_numeric_bool_and_bytes_baseline() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(r#"
-            import pkg { bytes } from "std/random";
+            use pkg std::random::{ bytes };
 
             fn main() -> int {
-                var text: str = "  Spar Language  ";
+                var text: string = "  Spar Language  ";
                 if text.trimStart().startsWith(prefix: "Spar") == false { return 1; }
                 if text.trimEnd().endsWith(suffix: "Language") == false { return 2; }
                 if "SPAR".toLowerCase() != "spar" { return 3; }

@@ -14,8 +14,8 @@ fn collections_and_option_fields_work_together_in_canonical_source() {
         .execute_source(
             r#"
             struct User {
-                name: str = "Mike";
-                nickname: Option<str> = none();
+                name: string = "Mike";
+                nickname: Option<string> = none();
             };
 
             fn main() -> int {
@@ -23,7 +23,7 @@ fn collections_and_option_fields_work_together_in_canonical_source() {
                 numbers.insert(index: 1, value: 2);
                 numbers.append(value: 4);
 
-                var mut scores: Map<str, int> = {};
+                var mut scores: Map<string, int> = {};
                 scores.insert(key: "mike", value: numbers.length());
 
                 var user: User = User();
@@ -57,15 +57,15 @@ fn typed_json_and_http_share_recursive_named_struct_decoding() {
 
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
-        import pkg {{ parse }} from "std/json";
+        use pkg std::http::{{ get, HttpResponse }};
+        use pkg std::json::{{ parse }};
 
         struct Author {{
-            login: str = "";
+            login: string = "";
         }};
 
         struct Release {{
-            tagName: str = "";
+            tagName: string = "";
             author: Author = Author();
         }};
 
@@ -98,7 +98,7 @@ fn as_args_expands_each_list_element_to_one_exact_argv_entry() {
         .execute_source(
             r#"
             fn main() -> __shell {
-                var excludes: List<str> = ["-x", "name with spaces", "*.literal"];
+                var excludes: List<string> = ["-x", "name with spaces", "*.literal"];
                 return __shell {
                     sh -c 'test "$#" -eq 3 && test "$1" = "-x" && test "$2" = "name with spaces" && test "$3" = "*.literal"' marker ${excludes.asArgs()};
                 };
@@ -115,7 +115,7 @@ fn named_structs_are_required_for_typed_structured_values() {
     let errors = engine()
         .check_source(
             r#"
-            struct Address { city: str = "Awka"; };
+            struct Address { city: string = "Awka"; };
 
             fn address() -> Address {
                 return { city: "Awka"; };
@@ -124,7 +124,11 @@ fn named_structs_are_required_for_typed_structured_values() {
         )
         .expect_err("anonymous object literals must not construct named structured values");
 
-    let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let rendered = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         rendered.contains("Address") || rendered.contains("Record") || rendered.contains("object"),
         "{rendered}"

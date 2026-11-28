@@ -21,7 +21,7 @@ fn record_type_does_not_disable_declared_struct_shape_checks() {
     // check than the old "missing field" one this test originally probed —
     // still a rejection, just for a more fundamental reason.
     let source = r#"
-        struct User { name: str; age: int; };
+        struct User { name: string; age: int; };
         var user: User = { name: "Obi"; };
         function main() -> int { return 0; };
     "#;
@@ -43,7 +43,7 @@ fn compiles_multi_file_project_end_to_end() {
         "export var port: int = 8080;\n",
     )
     .unwrap();
-    let source = "import \"shared.spar\" as shared;\nexport var port: int = shared.port;\n";
+    let source = "use mod shared as shared;\nexport var port: int = shared.port;\n";
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
@@ -68,13 +68,13 @@ fn evaluates_transitive_cross_file_function_call() {
     fs::write(
         temp.path().join("derived.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "export var answer: int = values::value();\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import \"derived.spar\" as derived;\n",
+        "use mod derived as derived;\n",
         "export var result: int = derived::answer;\n",
     );
     let compilation = Compiler::new(CompileOptions {
@@ -103,7 +103,7 @@ fn preserves_diagnostics_from_imported_evaluation() {
         ..CompileOptions::default()
     })
     .compile(concat!(
-        "import \"broken.spar\" as broken;\n",
+        "use mod broken as broken;\n",
         "export var result: int = broken::answer;\n",
     ));
 
@@ -123,12 +123,12 @@ fn rejects_transitive_aliased_import_cycle() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("a.spar"),
-        concat!("import \"b.spar\" as b;\n", "export var a: int = b::b;\n",),
+        concat!("use mod b as b;\n", "export var a: int = b::b;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("b.spar"),
-        concat!("import \"a.spar\" as a;\n", "export var b: int = a::a;\n",),
+        concat!("use mod a as a;\n", "export var b: int = a::a;\n",),
     )
     .unwrap();
     let compilation = Compiler::new(CompileOptions {
@@ -136,7 +136,7 @@ fn rejects_transitive_aliased_import_cycle() {
         ..CompileOptions::default()
     })
     .compile(concat!(
-        "import \"a.spar\" as a;\n",
+        "use mod a as a;\n",
         "export var result: int = a::a;\n",
     ));
 
@@ -163,15 +163,14 @@ fn resolves_field_access_on_a_cross_file_plain_var() {
     fs::write(
         temp.path().join("network.spar"),
         concat!(
-            "export struct Network { name: str; driver: str; };\n",
-
+            "export struct Network { name: string; driver: string; };\n",
             "export var appNetwork: Network = Network(name: \"app-net\", driver: \"bridge\");\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import \"network.spar\" as net;\n",
-        "export var netName: str = net::appNetwork::name;\n",
+        "use mod network as net;\n",
+        "export var netName: string = net::appNetwork::name;\n",
     );
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
@@ -204,21 +203,21 @@ fn selective_import_brings_helpers_from_the_modules_own_imports() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("colors.spar"),
-        "function red() -> str { return \"#f00\"; };\n",
+        "function red() -> string { return \"#f00\"; };\n",
     )
     .unwrap();
     fs::write(
         temp.path().join("toolkit.spar"),
         concat!(
-            "import { red } from \"colors.spar\";\n",
-            "function shade() -> str { return red(); };\n",
-            "function color() -> str { return shade(); };\n",
+            "use mod colors::{ red };\n",
+            "function shade() -> string { return red(); };\n",
+            "function color() -> string { return shade(); };\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import { color } from \"toolkit.spar\";\n",
-        "export var picked: str = color();\n",
+        "use mod toolkit::{ color };\n",
+        "export var picked: string = color();\n",
     );
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
@@ -236,7 +235,7 @@ fn selective_import_brings_helpers_from_the_modules_own_imports() {
 #[test]
 fn shell_interpolation_spans_point_at_the_real_source() {
     let source =
-        "function demo(input: str) -> __shell { return __shell { echo -n \"${input}\"; }; };\n";
+        "function demo(input: string) -> __shell { return __shell { echo -n \"${input}\"; }; };\n";
     let tokens = spar::Lexer::new(source).tokenize().unwrap();
     let program = spar::Parser::new(tokens).parse().unwrap();
     let spar::ast::TopLevelItem::Function(function) = &program.items[0] else {
@@ -293,7 +292,7 @@ fn callable_assignment_rejects_incompatible_named_function_signature() {
     let source = r#"
         function inc(value: int) -> int { return value + 1; };
         function main() -> int {
-            var bad: fn(value: str) -> int = inc;
+            var bad: fn(value: string) -> int = inc;
             return 0;
         };
     "#;
@@ -301,7 +300,7 @@ fn callable_assignment_rejects_incompatible_named_function_signature() {
     assert!(
         errors
             .iter()
-            .any(|error| error.to_string().contains("fn(value: str) -> int")
+            .any(|error| error.to_string().contains("fn(value: string) -> int")
                 || error.to_string().contains("callable")),
         "{errors:?}"
     );
@@ -329,7 +328,7 @@ fn struct_constructor_rejects_unknown_and_duplicate_overrides() {
     let unknown = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User(email: "x@example.com");
                 return user.age;
@@ -347,7 +346,7 @@ fn struct_constructor_rejects_unknown_and_duplicate_overrides() {
     let duplicate = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User(name: "A", name: "B");
                 return user.age;
@@ -369,7 +368,7 @@ fn immutable_struct_binding_rejects_field_assignment() {
     let errors = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User();
                 user.age = 25;
@@ -393,7 +392,7 @@ fn impl_blocks_reject_non_struct_targets_and_duplicate_methods() {
             r#"
             enum UserId { First, Second };
             impl UserId {
-                function value(self) -> str { return self.value; };
+                function value(self) -> string { return self.value; };
             };
             "#,
         )
@@ -403,9 +402,9 @@ fn impl_blocks_reject_non_struct_targets_and_duplicate_methods() {
     let duplicate = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; };
-            impl User { function name(self) -> str { return self.name; }; };
-            impl User { function name(self) -> str { return self.name; }; };
+            struct User { name: string = "Unknown"; };
+            impl User { function name(self) -> string { return self.name; }; };
+            impl User { function name(self) -> string { return self.name; }; };
             "#,
         )
         .expect_err("duplicate method definitions must fail");
@@ -447,14 +446,14 @@ fn private_impl_method_is_not_available_to_external_callers() {
     let errors = Engine::default()
         .check_source(
             r#"
-            export struct User { name: str = "Obi"; };
+            export struct User { name: string = "Obi"; };
             impl User {
-                function publicName(self) -> str { return self.normalized(); };
-                private function normalized(self) -> str { return self.name; };
+                function publicName(self) -> string { return self.normalized(); };
+                private function normalized(self) -> string { return self.name; };
             };
             function main() -> int {
                 var user = User();
-                var value: str = user.normalized();
+                var value: string = user.normalized();
                 return 0;
             };
             "#,
@@ -474,7 +473,7 @@ fn structured_pipe_binds_first_unsupplied_compatible_named_parameter() {
     Engine::default()
         .check_source(
             r#"
-            fn decorate(prefix: str, value: int) -> int { return value; };
+            fn decorate(prefix: string, value: int) -> int { return value; };
             fn main() -> int {
                 var value: int = 5 |> decorate(prefix: "value=");
                 return value;
@@ -512,7 +511,7 @@ fn structured_pipe_typechecks_function_calls_and_reports_input_mismatch() {
     assert!(
         errors.iter().any(|error| {
             let message = error.to_string();
-            message.contains("structured pipe") && message.contains("str")
+            message.contains("structured pipe") && message.contains("string")
         }),
         "{errors:?}"
     );
@@ -525,7 +524,7 @@ fn table_is_a_builtin_generic_type_with_schema_aware_methods() {
             var copied: List<Record> = rows.rows();
             var first: Table<Record> = rows.take(count: 1);
             var rest: Table<Record> = rows.skip(count: 1);
-            var columns: List<str> = rows.columns();
+            var columns: List<string> = rows.columns();
             var schema: Schema = rows.schema();
             if rows.isEmpty() { return 0; }
             return first.length() + rest.length() + copied.length() + columns.length();
@@ -578,7 +577,7 @@ fn mixed_structured_pipelines_are_rejected_in_byte_only_shell_surfaces() {
         .check_source(
             r#"
             function main() -> int {
-                var value: str = $(printf x | from lines |> to lines | cat);
+                var value: string = $(printf x | from lines |> to lines | cat);
                 return 0;
             };
             "#,
@@ -616,8 +615,8 @@ fn shell_diagnostics_talk_about_shell_result_and_the_tilde_marker() {
     let substitution = Engine::default()
         .check_source(
             r#"
-            function main() -> ShellResult<int, str> {
-                var v: str = $(echo "[1]" | from json |> to json);
+            function main() -> ShellResult<int, string> {
+                var v: string = $(echo "[1]" | from json |> to json);
                 return 0;
             };
             "#,

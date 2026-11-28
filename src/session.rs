@@ -160,6 +160,25 @@ pub struct Session {
     prelude_params: BTreeMap<&'static str, Vec<String>>,
 }
 
+const SESSION_CACHE_MAGIC: &[u8] = b"SPARSESS2\0";
+const MAX_SESSION_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionCachePayload {
+    format: u32,
+    compiler_version: String,
+    committed_source: String,
+    globals: HashMap<String, ConfigValue>,
+    #[serde(with = "crate::compiled::map_as_pairs")]
+    structs: HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
+    identifiers: BTreeSet<String>,
+    functions: BTreeSet<String>,
+    function_params: BTreeMap<String, Vec<String>>,
+    function_return_types: BTreeMap<String, crate::ast::SparType>,
+    function_async: BTreeSet<String>,
+    data_prelude: bool,
+}
+
 struct EvaluatedCandidate {
     /// The normalized fragment that was evaluated, before it is reduced to
     /// the declarations the session replays.
@@ -190,6 +209,52 @@ impl Session {
             structured_terminal: false,
             prelude_params: BTreeMap::new(),
         }
+    }
+
+    /// Persist committed declarations and evaluated configuration for a fresh
+    /// process. Unsupported live values make this session cache-ineligible.
+    pub fn to_cache_bytes(&self) -> Result<Vec<u8>, String> {
+        let payload = SessionCachePayload {
+            format: 2,
+            compiler_version: env!("CARGO_PKG_VERSION").into(),
+            committed_source: self.committed_source.clone(),
+            globals: self.globals.clone(),
+            structs: self.structs.clone(),
+            identifiers: self.identifiers.clone(),
+            functions: self.functions.clone(),
+            function_params: self.function_params.clone(),
+            function_return_types: self.function_return_types.clone(),
+            function_async: self.function_async.clone(),
+            data_prelude: self.options.data_prelude,
+        };
+        let mut bytes = SESSION_CACHE_MAGIC.to_vec();
+        bytes.extend(bitcode::serialize(&payload).map_err(|error| format!("cannot serialize session: {error}"))?);
+        Ok(bytes)
+    }
+
+    /// Restore a previously validated session without parsing, resolving, or
+    /// evaluating committed source. Invalid bytes leave the session unchanged.
+    pub fn restore_cache_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > MAX_SESSION_CACHE_BYTES || !bytes.starts_with(SESSION_CACHE_MAGIC) {
+            return Err("invalid session cache header or size".into());
+        }
+        let payload: SessionCachePayload = bitcode::deserialize(&bytes[SESSION_CACHE_MAGIC.len()..])
+            .map_err(|error| format!("invalid session cache: {error}"))?;
+        if payload.format != 2 || payload.compiler_version != env!("CARGO_PKG_VERSION") {
+            return Err("session cache format or compiler version changed".into());
+        }
+        self.committed_source = payload.committed_source;
+        self.globals = payload.globals;
+        self.structs = payload.structs;
+        self.identifiers = payload.identifiers;
+        self.functions = payload.functions;
+        self.function_params = payload.function_params;
+        self.function_return_types = payload.function_return_types;
+        self.function_async = payload.function_async;
+        if payload.data_prelude {
+            self.enable_data_prelude();
+        }
+        Ok(())
     }
 
     /// Evaluates `fragment` as if appended to everything previously
@@ -833,9 +898,10 @@ impl Session {
             .with_interactive_expressions()
             .compile(&runtime_source)
             .into_result()?;
-        let program = std::sync::Arc::new(
-            crate::compiled::CompiledProgram::from_compilation(compilation, options)?,
-        );
+        let program = std::sync::Arc::new(crate::compiled::CompiledProgram::from_compilation(
+            compilation,
+            options,
+        )?);
         let mut context = runtime_context(cwd, environment);
         context.set_structured_terminal(self.structured_terminal);
         // On a structured terminal, a pipeline ending the body (`cmd | from fmt`)
@@ -849,15 +915,61 @@ impl Session {
             awaited,
         )?;
         match execution {
-            crate::runtime::InteractiveRuntimeExecution::Value(preview) => Ok((preview.value, None)),
+            crate::runtime::InteractiveRuntimeExecution::Value(preview) => {
+                Ok((preview.value, None))
+            }
             crate::runtime::InteractiveRuntimeExecution::Captured { returned, capture } => {
                 Ok((returned, Some(capture)))
             }
-            crate::runtime::InteractiveRuntimeExecution::Process(_) => Err(vec![SparError::EvalError {
-                message: format!("'{name}' did not return a value"),
-                span: crate::Span::dummy(),
-            }]),
+            crate::runtime::InteractiveRuntimeExecution::Process(_) => {
+                Err(vec![SparError::EvalError {
+                    message: format!("'{name}' did not return a value"),
+                    span: crate::Span::dummy(),
+                }])
+            }
         }
+    }
+
+    /// Like `eval_call_runtime_with_context`, but runs a zero-argument call (`name()`) straight from an
+    /// already compiled program instead of recompiling the whole committed source. The caller must pass
+    /// a program compiled from this session's current committed source; any call this cannot run
+    /// directly falls back to the compiling path.
+    pub fn eval_call_runtime_with_program(
+        &self,
+        program: &Arc<crate::CompiledProgram>,
+        call: &str,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+    ) -> Result<(crate::runtime::Value, Option<InteractiveRuntimeValue>), Vec<SparError>> {
+        let trimmed = call.trim().trim_end_matches(';').trim_end();
+        if let Some(name) = trimmed.strip_suffix("()") {
+            let name = name.trim();
+            let present = program.modules.get(program.entry.0 as usize).is_some_and(|module| {
+                module.functions.iter().any(|f| f.key.group.is_none() && f.name == name)
+            });
+            if present && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') && !self.function_async.contains(name)
+                && self.function_params.get(name).is_some_and(|params| params.is_empty()) {
+                let mut context = runtime_context(cwd, environment);
+                context.set_structured_terminal(self.structured_terminal);
+                context.set_capture_mixed(self.structured_terminal);
+                let (execution, _) = crate::runtime::execute_interactive_preview_with_context(
+                    program, name, context, usize::MAX, false,
+                )?;
+                match execution {
+                    crate::runtime::InteractiveRuntimeExecution::Value(preview) => return Ok((preview.value, None)),
+                    crate::runtime::InteractiveRuntimeExecution::Captured { returned, capture } => {
+                        return Ok((returned, Some(capture)));
+                    }
+                    crate::runtime::InteractiveRuntimeExecution::Process(_) => {
+                        return Err(vec![SparError::EvalError {
+                            message: format!("'{name}' did not return a value"),
+                            span: crate::Span::dummy(),
+                        }]);
+                    }
+                }
+            }
+        }
+        self.eval_call_runtime_with_context(call, cwd, environment)
     }
 
     /// Evaluates a transient fragment while capturing its direct stdout writes.
@@ -1162,6 +1274,30 @@ impl Session {
             })
             .map(Vec::as_slice)
     }
+    /// Restore a compiled graph using this session's host, native and package
+    /// options, without recompiling its committed source.
+    pub fn compiled_program_from_cache_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Arc<crate::CompiledProgram>, String> {
+        let options = CompileOptions { evaluate: false, ..self.options.clone() };
+        crate::CompiledProgram::from_cache_bytes(bytes, options)
+    }
+
+    /// Compile the current committed source once for repeated native calls.
+    /// The snapshot does not change after later `eval` calls; refresh it when
+    /// the session configuration changes.
+    pub fn compile_committed(&self) -> Result<Arc<crate::CompiledProgram>, Vec<SparError>> {
+        let options = CompileOptions {
+            evaluate: false,
+            ..self.options.clone()
+        };
+        let compilation = Compiler::new(options.clone())
+            .with_interactive_expressions()
+            .compile(&self.committed_source);
+        crate::CompiledProgram::from_compilation(compilation, options).map(Arc::new)
+    }
+
     /// Every fragment committed so far, concatenated — mainly useful for
     /// diagnostics/debugging a session, not for driving further logic.
     pub fn committed_source(&self) -> &str {
@@ -1211,13 +1347,20 @@ fn type_source_text(ty: &crate::ast::SparType) -> String {
     fn internalize(ty: &crate::ast::SparType) -> crate::ast::SparType {
         match ty {
             crate::ast::SparType::Shell => crate::ast::SparType::Named("__shell".into()),
-            crate::ast::SparType::List(inner) => crate::ast::SparType::List(Box::new(internalize(inner))),
-            crate::ast::SparType::Tuple(items) => crate::ast::SparType::Tuple(items.iter().map(internalize).collect()),
+            crate::ast::SparType::List(inner) => {
+                crate::ast::SparType::List(Box::new(internalize(inner)))
+            }
+            crate::ast::SparType::Tuple(items) => {
+                crate::ast::SparType::Tuple(items.iter().map(internalize).collect())
+            }
             crate::ast::SparType::Applied { name, arguments } => crate::ast::SparType::Applied {
                 name: name.clone(),
                 arguments: arguments.iter().map(internalize).collect(),
             },
-            crate::ast::SparType::Function { params, return_type } => crate::ast::SparType::Function {
+            crate::ast::SparType::Function {
+                params,
+                return_type,
+            } => crate::ast::SparType::Function {
                 params: params
                     .iter()
                     .map(|param| crate::ast::CallableParamType {
@@ -1249,6 +1392,8 @@ fn interactive_value_type(value: &crate::runtime::Value) -> Option<crate::ast::S
     match value {
         Value::Void => Some(SparType::Void),
         Value::Int(_) => Some(SparType::Int),
+        Value::UInt(_) => Some(SparType::UInt),
+        Value::Fixed(value) => Some(SparType::Fixed(value.kind())),
         Value::Float(_) => Some(SparType::Float),
         Value::Bool(_) => Some(SparType::Bool),
         Value::String(_) => Some(SparType::Str),
@@ -1536,8 +1681,9 @@ fn declarations_only(source: &str) -> Option<String> {
         let text = source.get(start..end)?;
         let is_declaration = match item {
             crate::ast::TopLevelItem::Statement(statement) => match statement {
-                crate::ast::Statement::LocalVar(_)
-                | crate::ast::Statement::TupleBinding { .. } => true,
+                crate::ast::Statement::LocalVar(_) | crate::ast::Statement::TupleBinding { .. } => {
+                    true
+                }
                 crate::ast::Statement::Assignment { .. }
                 | crate::ast::Statement::FieldAssignment { .. } => is_call_free_assignment(text),
                 _ => false,
@@ -1715,51 +1861,53 @@ fn literal_source(
             out.push_str(if fields.is_empty() { "}" } else { " }" });
             Some(out)
         }
-        (SparType::Applied { name, arguments }, value) => match (name.as_str(), arguments.as_slice())
-        {
-            ("Option", [inner]) => match value {
-                ConfigValue::Option(Some(value)) => {
-                    Some(format!("some(value: {})", literal_source(inner, value, context)?))
+        (SparType::Applied { name, arguments }, value) => {
+            match (name.as_str(), arguments.as_slice()) {
+                ("Option", [inner]) => match value {
+                    ConfigValue::Option(Some(value)) => Some(format!(
+                        "some(value: {})",
+                        literal_source(inner, value, context)?
+                    )),
+                    // `none()` cannot be typed from here once it is nested in a
+                    // constructor, so an empty option keeps the initializer.
+                    ConfigValue::Option(None) => None,
+                    _ => None,
+                },
+                ("Map", [key, element]) if matches!(key, SparType::Str) => {
+                    let pairs: Vec<(String, &ConfigValue)> = match value {
+                        ConfigValue::Object(fields) => fields
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value))
+                            .collect(),
+                        ConfigValue::Map(pairs) => pairs
+                            .iter()
+                            .map(|(key, value)| match key {
+                                ConfigValue::Str(key) => Some((key.clone(), value)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()?,
+                        _ => return None,
+                    };
+                    let mut out = String::from("{");
+                    for (key, value) in pairs {
+                        out.push_str(&format!(
+                            " {}: {};",
+                            quote_key(&key)?,
+                            literal_source(element, value, context)?
+                        ));
+                    }
+                    out.push_str(if out.len() == 1 { "}" } else { " }" });
+                    Some(out)
                 }
-                // `none()` cannot be typed from here once it is nested in a
-                // constructor, so an empty option keeps the initializer.
-                ConfigValue::Option(None) => None,
                 _ => None,
-            },
-            ("Map", [key, element]) if matches!(key, SparType::Str) => {
-                let pairs: Vec<(String, &ConfigValue)> = match value {
-                    ConfigValue::Object(fields) => fields
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value))
-                        .collect(),
-                    ConfigValue::Map(pairs) => pairs
-                        .iter()
-                        .map(|(key, value)| match key {
-                            ConfigValue::Str(key) => Some((key.clone(), value)),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()?,
-                    _ => return None,
-                };
-                let mut out = String::from("{");
-                for (key, value) in pairs {
-                    out.push_str(&format!(
-                        " {}: {};",
-                        quote_key(&key)?,
-                        literal_source(element, value, context)?
-                    ));
-                }
-                out.push_str(if out.len() == 1 { "}" } else { " }" });
-                Some(out)
             }
-            _ => None,
-        },
+        }
         (SparType::Named(name), ConfigValue::Str(variant)) => {
             let declaration = context.enums.get(name.as_str())?;
             declaration
                 .variants
                 .iter()
-                .any(|candidate| candidate == variant)
+                .any(|candidate| candidate.name == *variant)
                 .then(|| format!("{name}::{variant}"))
         }
         (SparType::Named(name), ConfigValue::Object(fields)) => {
@@ -2000,7 +2148,7 @@ mod tests {
         session
             .eval(
                 r#"struct Config {
-    name: str = "top";
+    name: string = "top";
     prompt: Record = {
         depth: 1;
         inner: { flag: true; };
@@ -2062,12 +2210,12 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let mut session = crate::Engine::default().session();
 
         session
-            .eval_interactive(r#"var name: str = "OCC""#)
+            .eval_interactive(r#"var name: string = "OCC""#)
             .unwrap();
         assert_eq!(session.value("name"), Some(&ConfigValue::Str("OCC".into())));
 
         session
-            .eval_interactive("function greet(name: str) -> str { return name; }")
+            .eval_interactive("function greet(name: string) -> string { return name; }")
             .unwrap();
         assert!(session.has_function("greet"));
         assert_eq!(
@@ -2082,7 +2230,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     fn session_exposes_function_names_and_parameter_names_for_interactive_clients() {
         let mut session = crate::Engine::default().session();
         session
-            .eval_interactive("function create(name: str, path: str) -> str { return name; }")
+            .eval_interactive("function create(name: string, path: string) -> string { return name; }")
             .unwrap();
 
         assert!(session.function_names().any(|name| name == "create"));
@@ -2096,7 +2244,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     fn input_completeness_distinguishes_finished_input_from_structural_eof() {
         assert_eq!(input_completeness("build()"), InputCompleteness::Complete);
         assert_eq!(
-            input_completeness("var name: str = \"OCC\""),
+            input_completeness("var name: string = \"OCC\""),
             InputCompleteness::Complete
         );
         assert_eq!(
@@ -2110,11 +2258,11 @@ struct Config { prompt: Prompt = Prompt(); };"#,
             InputCompleteness::Incomplete
         );
         assert_eq!(
-            input_completeness("var files: [str] = ["),
+            input_completeness("var files: [string] = ["),
             InputCompleteness::Incomplete
         );
         assert_eq!(
-            input_completeness("var name: str = \"OCC"),
+            input_completeness("var name: string = \"OCC"),
             InputCompleteness::Incomplete
         );
     }
@@ -2195,7 +2343,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
             arguments: vec![crate::ast::SparType::Shell, crate::ast::SparType::Str],
         }));
         let text = type_source_text(&ty);
-        assert_eq!(text, "List<ShellResult<__shell, str>>");
+        assert_eq!(text, "List<ShellResult<__shell, string>>");
         let source = format!("var x: {text};");
         let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
         crate::parser::Parser::new(tokens).parse().unwrap();
@@ -2279,7 +2427,9 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     fn committed_mutations_survive_without_replaying_their_statements() {
         let mut session = Engine::default().session();
         session.eval("var mut total: int = 0;").unwrap();
-        session.eval("for k in [1, 2, 3] { total = total + k; }").unwrap();
+        session
+            .eval("for k in [1, 2, 3] { total = total + k; }")
+            .unwrap();
         session.eval("total = total * 10;").unwrap();
         session.eval("var other: int = total + 1;").unwrap();
 
@@ -2321,22 +2471,22 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let environment = std::env::vars_os().collect::<Vec<_>>();
         for source in [
             "struct Q { n: int = 5; };",
-            "struct P { x: int = 1; y: int = 2; q: Q = Q(); tag: str = \"t\"; };",
+            "struct P { x: int = 1; y: int = 2; q: Q = Q(); tag: string = \"t\"; };",
             "enum K { One, Two };",
             "var mut p: P = P();",
             "p.x = 9;",
             "for k in [1, 2] { p.x = p.x + k; }",
             "p.q.n = 7;",
-            "var mut m: Map<str, int> = { a: 1; };",
+            "var mut m: Map<string, int> = { a: 1; };",
             "m.insert(key: \"b\", value: 2);",
-            "var mut s: str = \"say \\\"hi\\\" $\" + \"{1}\";",
+            "var mut s: string = \"say \\\"hi\\\" $\" + \"{1}\";",
             "s = s + \"!\";",
             "var mut o: Option<int> = none();",
             "o = some(value: 4);",
             "var mut r: Record = { a: 1; b: \"x\"; };",
             "var mut k: K = K::One;",
             "k = K::Two;",
-            "var mut t: (int, str) = (1, \"a\");",
+            "var mut t: (int, string) = (1, \"a\");",
             "var mut nested: List<List<int>> = [[1], [2, 3]];",
             "nested = [[4]];",
             "var later: int = 1;",
@@ -2392,8 +2542,12 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     #[test]
     fn unprintable_values_keep_replaying_simple_assignments() {
         let mut session = Engine::default().session();
-        session.eval("var mut a: Result<int, str> = ok(value: 1);").unwrap();
-        session.eval("var b: Result<int, str> = ok(value: 2);").unwrap();
+        session
+            .eval("var mut a: Result<int, string> = ok(value: 1);")
+            .unwrap();
+        session
+            .eval("var b: Result<int, string> = ok(value: 2);")
+            .unwrap();
         session.eval("a = b;").unwrap();
         session.eval("var z: int = 1;").unwrap();
         session.eval("var y: int = 1;").unwrap();
@@ -2438,7 +2592,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     #[test]
     fn transient_shell_plan_sees_persistent_spar_values_without_committing_command_source() {
         let mut session = Engine::default().session();
-        session.eval("var name: str = \"OCC\";").unwrap();
+        session.eval("var name: string = \"OCC\";").unwrap();
         let before = session.committed_source().to_string();
 
         let plan = session.eval_shell_plan("echo ${name}").unwrap();
@@ -2493,7 +2647,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
             .unwrap();
         let mut session = engine.session();
         session
-            .eval(r#"import pkg { answer } from "sparsh/config"; var result: int = answer();"#)
+            .eval(r#"use pkg sparsh::config::{ answer }; var result: int = answer();"#)
             .unwrap();
 
         assert_eq!(session.value("result"), Some(&ConfigValue::Int(42)));
@@ -2507,8 +2661,8 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let result = session
             .eval_interactive_preview_with_context(
                 r#"
-                import pkg { collectTable } from "std/data";
-                struct User { name: str = ""; age: int = 0; };
+                use pkg std::data::{ collectTable };
+                struct User { name: string = ""; age: int = 0; };
                 var users: [User] = [User(name: "Obi", age: 24), User(name: "Ada", age: 31)];
                 users |> collectTable()
                 "#,
@@ -2544,7 +2698,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let mut session = Engine::default().session();
         session.set_structured_terminal(true);
         session
-            .eval(r#"import pkg { where } from "std/data";"#)
+            .eval(r#"use pkg std::data::{ where };"#)
             .unwrap();
         let cwd = std::env::current_dir().unwrap();
         let environment = std::env::vars_os().collect::<Vec<_>>();
@@ -2622,7 +2776,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let mut session = Engine::default().session();
         session.set_structured_terminal(true);
         session
-            .eval(r#"import pkg { where } from "std/data";"#)
+            .eval(r#"use pkg std::data::{ where };"#)
             .unwrap();
         let cwd = std::env::current_dir().unwrap();
         let environment = std::env::vars_os().collect::<Vec<_>>();
@@ -2644,7 +2798,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         assert!(!rendered.contains("start a declaration"), "{rendered}");
     }
 
-    const WHERE_IMPORT: &str = "import pkg { where } from \"std/data\";";
+    const WHERE_IMPORT: &str = "use pkg std::data::{ where };";
     const CSV_SOURCE: &str = "printf 'name,age\\nObi,24\\nAda,31\\nZed,12\\n'";
 
     #[test]
@@ -2764,7 +2918,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         session.eval("var n: int = count();").unwrap();
         assert_eq!(session.value("n"), Some(&ConfigValue::Int(7)));
         session
-            .eval(r#"import pkg { take } from "std/data";"#)
+            .eval(r#"use pkg std::data::{ take };"#)
             .expect("an explicit import after the prelude must not collide");
         // Running it twice is harmless.
         session.enable_data_prelude();
@@ -3012,7 +3166,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         };
         assert_eq!(
             hint.as_deref(),
-            Some("import it first: import pkg { where } from \"std/data\";")
+            Some("import it first: use pkg std::data::where;")
         );
     }
 
@@ -3023,7 +3177,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let environment = std::env::vars_os().collect::<Vec<_>>();
         let first = session
             .eval_interactive_preview_with_context(
-                r#"import pkg { take } from "std/data"; var numbers: [int] = [1, 2, 3]; numbers |> take(count: 3)"#,
+                r#"use pkg std::data::{ take }; var numbers: [int] = [1, 2, 3]; numbers |> take(count: 3)"#,
                 &cwd,
                 &environment,
                 None,
@@ -3064,8 +3218,8 @@ struct Config { prompt: Prompt = Prompt(); };"#,
         let cwd = std::env::current_dir().unwrap();
         let environment = std::env::vars_os().collect::<Vec<_>>();
         let prefix = r#"
-            import pkg { schema, inspect, collectTable } from "std/data";
-            struct User { name: str = ""; age: int = 0; };
+            use pkg std::data::{ schema, inspect, collectTable };
+            struct User { name: string = ""; age: int = 0; };
             var users: [User] = [User(name: "Obi", age: 24), User(name: "Ada", age: 31)];
         "#;
         session.eval(prefix).unwrap();
@@ -3117,7 +3271,7 @@ struct Config { prompt: Prompt = Prompt(); };"#,
     fn identifier_snapshot_tracks_functions_and_globals() {
         let mut session = Engine::default().session();
         session
-            .eval("var project: str = \"spar\"; function build(name: str) -> str { return name; };")
+            .eval("var project: string = \"spar\"; function build(name: string) -> string { return name; };")
             .unwrap();
 
         let names = session.identifiers().collect::<Vec<_>>();
@@ -3152,5 +3306,31 @@ struct Config { prompt: Prompt = Prompt(); };"#,
             panic!("expected a single command step, got {step:?}");
         };
         assert_eq!(command.args, vec!["0".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod cache_roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn committed_session_restores_without_replaying_source() {
+        let mut original = crate::Engine::default().session();
+        original.eval("var count: int = 3; fn answer() -> int { return count; };").unwrap();
+        let bytes = original.to_cache_bytes().unwrap();
+        let mut restored = crate::Engine::default().session();
+        restored.restore_cache_bytes(&bytes).unwrap();
+        assert_eq!(restored.value("count"), Some(&ConfigValue::Int(3)));
+        assert!(restored.has_function("answer"));
+        assert_eq!(restored.committed_source(), original.committed_source());
+        assert!(restored.restore_cache_bytes(b"broken").is_err());
+        assert!(restored.restore_cache_bytes(b"{}").is_err());
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 0xff;
+        assert!(restored.restore_cache_bytes(&corrupt).is_err());
+        assert!(restored.restore_cache_bytes(&bytes[..SESSION_CACHE_MAGIC.len() + 1]).is_err());
+        let oversized = vec![0; MAX_SESSION_CACHE_BYTES + 1];
+        assert!(restored.restore_cache_bytes(&oversized).is_err());
+        assert_eq!(restored.value("count"), Some(&ConfigValue::Int(3)));
     }
 }

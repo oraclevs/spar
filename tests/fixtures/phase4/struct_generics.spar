@@ -1,8 +1,8 @@
 struct Pair<T, V> { left: T; right: V; };
 struct Container<T> { values: List<T>; };
 fn main() -> int {
-    var example: Pair<str, int> = Pair<str, int>(left: "hello", right: 42);
-    var names: Container<str> = Container<str>(values: ["a", "b"]);
+    var example: Pair<string, int> = Pair<string, int>(left: "hello", right: 42);
+    var names: Container<string> = Container<string>(values: ["a", "b"]);
     if example.left == "hello" { return example.right; }
     return 1;
 };

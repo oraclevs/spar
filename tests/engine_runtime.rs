@@ -69,7 +69,7 @@ fn execute_path_awaits_an_imported_async_function() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "async function main() -> int { return await values::answer(); };\n",
         ),
     )
@@ -92,7 +92,7 @@ fn execute_path_drives_imported_promise_created_during_initialization() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "var pending: Promise<int> = values::answer();\n",
             "async function main() -> int { return await pending; };\n",
         ),
@@ -129,7 +129,7 @@ fn canonical_struct_uses_generic_defaults_and_field_access() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct Config<T> { name: str = "default"; value: T; };
+            struct Config<T> { name: string = "default"; value: T; };
             fn main() -> int {
                 var app: Config<int> = Config<int>(value: 7);
                 if app.name == "default" { return app.value; }
@@ -152,7 +152,7 @@ fn execute_path_runs_a_multi_file_projects_main() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "var result: int = values::answer();\n",
             "function main() -> int { return result; };\n",
         ),
@@ -176,7 +176,7 @@ fn check_path_never_evaluates_a_multi_file_project() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"broken.spar\" as broken;\n",
+            "use mod broken as broken;\n",
             "var result: int = broken::answer;\n",
             "function main() -> int { return result; };\n",
         ),
@@ -196,18 +196,18 @@ fn execute_path_reports_import_cycles_the_same_way_check_does() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("a.spar"),
-        concat!("import \"b.spar\" as b;\n", "export var a: int = b::b;\n",),
+        concat!("use mod b as b;\n", "export var a: int = b::b;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("b.spar"),
-        concat!("import \"a.spar\" as a;\n", "export var b: int = a::a;\n",),
+        concat!("use mod a as a;\n", "export var b: int = a::a;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"a.spar\" as a;\n",
+            "use mod a as a;\n",
             "var result: int = a::a;\n",
             "function main() -> int { return result; };\n",
         ),
@@ -236,7 +236,7 @@ fn execute_path_runs_imported_generic_functions() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"generic.spar\" as generic;\n",
+            "use mod generic as generic;\n",
             "function main() -> int { return generic::identity<int>(value: 11); };\n",
         ),
     )
@@ -262,8 +262,8 @@ fn execute_path_preserves_generics_through_selective_imports() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import { identity } from \"generic.spar\";\n",
-            "import { Box } from \"generic.spar\";\n",
+            "use mod generic::{ identity };\n",
+            "use mod generic::{ Box };\n",
             "function main() -> int {\n",
             "    var boxed: Box<int> = Box<int>(value: identity(value: 19));\n",
             "    return boxed.value;\n",
@@ -336,7 +336,7 @@ fn struct_constructor_clones_defaults_and_applies_named_overrides() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; active: bool = true; };
+            struct User { name: string = "Unknown"; age: int = 18; active: bool = true; };
             function main() -> int {
                 var user = User(name: "Obi", age: 24);
                 if user.name == "Obi" && user.active { return user.age; }
@@ -353,7 +353,7 @@ fn mutable_struct_binding_allows_field_assignment() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var mut user = User();
                 user.age = 25;
@@ -370,12 +370,12 @@ fn impl_methods_static_factories_and_mut_self_execute() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; active: bool = true; };
+            struct User { name: string = "Unknown"; age: int = 18; active: bool = true; };
             impl User {
                 function isAdult(self) -> bool { return self.age >= 18; };
                 function deactivate(mut self) -> void { self.active = false; };
-                function adult(name: str) -> User { return User(name: name, age: 18); };
-                private function normalized(self) -> str { return self.name; };
+                function adult(name: string) -> User { return User(name: name, age: 18); };
+                private function normalized(self) -> string { return self.name; };
             };
             function main() -> int {
                 var mut user = User.adult(name: "Obi");
@@ -395,8 +395,8 @@ fn multiple_impl_blocks_merge_into_one_method_set() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Obi"; age: int = 24; };
-            impl User { function name(self) -> str { return self.name; }; };
+            struct User { name: string = "Obi"; age: int = 24; };
+            impl User { function name(self) -> string { return self.name; }; };
             impl User { function age(self) -> int { return self.age; }; };
             function main() -> int {
                 var user = User();

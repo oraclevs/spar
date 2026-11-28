@@ -20,8 +20,8 @@ fn compile_error(source: &str) -> String {
 }
 
 const PRELUDE: &str = r#"
-    import pkg { map, where, collect } from "std/data";
-    struct User { name: str = ""; age: int = 0; };
+    use pkg std::data::{ map, where, collect };
+    struct User { name: string = ""; age: int = 0; };
 "#;
 
 fn main_body(body: &str) -> String {
@@ -153,19 +153,19 @@ fn arity_and_type_mismatches_are_still_rejected() {
     ));
     assert!(arity.contains("expected fn(value: T) -> bool"), "{arity}");
     let typed = compile_error(&main_body(
-        r#"var xs: List<int> = [1, 2] |> where(predicate: |n: str| true) |> collect(); return 0;"#,
+        r#"var xs: List<int> = [1, 2] |> where(predicate: |n: string| true) |> collect(); return 0;"#,
     ));
     assert!(typed.contains("conflicting inference"), "{typed}");
     // A named function with the wrong parameter *type* is rejected on the type, not the name.
     let wrong = compile_error(&format!(
         r#"{PRELUDE}
-        fn bad(person: str) -> bool {{ return true; }};
+        fn bad(person: string) -> bool {{ return true; }};
         fn main() -> int {{
             var xs: List<int> = [1, 2] |> where(predicate: bad) |> collect();
             return 0;
         }};"#
     ));
-    assert!(wrong.contains("str") && wrong.contains("int"), "{wrong}");
+    assert!(wrong.contains("string") && wrong.contains("int"), "{wrong}");
 }
 
 #[test]

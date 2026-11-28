@@ -11,7 +11,7 @@ fn run(source: &str) -> i32 {
 fn contextual_keyword_is_a_named_constructor_argument() {
     assert_eq!(
         run(r#"
-        struct Alias { command: List<str> = []; };
+        struct Alias { command: List<string> = []; };
         fn main() -> int {
             var alias = Alias(command: ["git", "status"]);
             return alias.command.length();
@@ -40,7 +40,7 @@ fn named_closure_call_resolves_local_callable() {
 fn map_default_has_the_declared_parameter_type() {
     assert_eq!(
         run(r#"
-        fn count(headers: Map<str, str> = {}) -> int { return headers.length(); };
+        fn count(headers: Map<string, string> = {}) -> int { return headers.length(); };
         fn main() -> int { return count(); };
     "#),
         0
@@ -54,7 +54,7 @@ fn http_get_wrapper_awaits_its_request() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, Duration, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, Duration, HttpResponse }};
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/");
             return response.status;
@@ -79,7 +79,7 @@ fn http_get_wrapper_awaits_its_request() {
     assert_eq!(outcome.exit_status, 200);
 }
 
-// `@LoadEnv` takes precedence over everything else in `RuntimeContext`'s
+// `#![LoadEnv]` takes precedence over everything else in `RuntimeContext`'s
 // environment map, including a value an embedding host explicitly set on
 // the context before running — one precedence rule everywhere, not a
 // special case for the embedding API. `get`/`has` still see the dotenv
@@ -94,8 +94,8 @@ fn dotenv_wins_over_compiled_native_calls_context_value() {
     let engine = Engine::default().with_base_dir(directory.path());
     let source = format!(
         r#"
-        @LoadEnv
-        import pkg {{ get, has }} from "std/env";
+        #![LoadEnv]
+        use pkg std::env::{{ get, has }};
         fn main() -> int {{
             if !has(name: "{key}") {{ return 1; }}
             if get(name: "{key}") == "from-file" {{ return 2; }}

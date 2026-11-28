@@ -12,6 +12,7 @@ pub(crate) mod schema;
 pub(crate) mod stream;
 pub(crate) mod table;
 pub(crate) mod value;
+mod value_cache;
 
 pub use context::{RuntimeContext, RuntimeInput, RuntimeOutput};
 pub use native::{
@@ -23,7 +24,7 @@ pub use resource::ResourceId;
 pub use schema::{Schema, SchemaField, SchemaInferenceError, SchemaType};
 pub use stream::{StreamResource, StreamState};
 pub use table::TableValue;
-pub use value::{ErrBox, OkBox, ErrorValue, Shared, Value};
+pub use value::{ErrBox, ErrorValue, OkBox, Shared, Value};
 
 use crate::ast::SparType;
 use crate::async_runtime::{RuntimeFault, TaskInvocation, TaskStatus};
@@ -46,7 +47,7 @@ pub(crate) struct Frame {
 }
 
 #[derive(Clone, Debug)]
-struct RuntimeTypeBinding {
+pub(crate) struct RuntimeTypeBinding {
     ty: SparType,
     /// Module where unqualified named types in `ty` were resolved at the call
     /// site. This lets a generic stdlib wrapper decode caller-owned structs.
@@ -413,7 +414,7 @@ impl<'a> Runtime<'a> {
                     scheduler,
                     is_entry: false,
                     shell_depth: 0,
-            shell_result_depth: 0,
+                    shell_result_depth: 0,
                     shell_outcome: None,
                     jobs: Vec::new(),
                     last_job: None,
@@ -423,8 +424,11 @@ impl<'a> Runtime<'a> {
                     context: invocation.context,
                     _marker: std::marker::PhantomData,
                 };
-                let result =
-                    worker_runtime.call_function(invocation.function, invocation.arguments);
+                let result = worker_runtime.call_function_with_bindings(
+                    invocation.function,
+                    invocation.arguments,
+                    invocation.type_bindings,
+                );
                 // `exit(code:)` inside this task's own call chain set
                 // `requested_exit` on this task's *isolated* context
                 // (`spawn_child` gives every task its own copy) — nothing
@@ -454,12 +458,12 @@ impl<'a> Runtime<'a> {
             scheduler: pool_scheduler,
             is_entry: true,
             shell_depth: 0,
-                    shell_result_depth: 0,
+            shell_result_depth: 0,
             shell_outcome: None,
             jobs: Vec::new(),
             last_job: None,
             shell_exit: false,
-                    last_shell_step_spans: Vec::new(),
+            last_shell_step_spans: Vec::new(),
             shell_cwd: None,
             context,
             _marker: std::marker::PhantomData,
@@ -471,15 +475,26 @@ struct ModuleState {
     results: std::sync::Arc<
         std::sync::Mutex<HashMap<crate::compiled::ModuleId, crate::evaluator::EvalResult>>,
     >,
+    runtime_globals: Arc<Mutex<HashMap<(ModuleId, String), Value>>>,
+    initialization: Arc<(Mutex<HashMap<ModuleId, ModuleInitialization>>, std::sync::Condvar)>,
     hosts: crate::HostRegistry,
     natives: std::sync::Arc<NativeRegistry>,
     effect_ledger: Option<crate::session::EffectLedger>,
+}
+
+#[derive(Clone)]
+enum ModuleInitialization {
+    Running(std::thread::ThreadId),
+    Complete,
+    Failed(RuntimeFault),
 }
 
 impl ModuleState {
     fn new(program: &CompiledProgram) -> Self {
         Self {
             results: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            runtime_globals: Arc::new(Mutex::new(HashMap::new())),
+            initialization: Arc::new((Mutex::new(HashMap::new()), std::sync::Condvar::new())),
             hosts: program.options.hosts.clone(),
             natives: std::sync::Arc::new(program.options.natives.clone()),
             effect_ledger: program.options.effect_ledger.clone(),
@@ -492,6 +507,8 @@ impl ModuleState {
     fn share(&self) -> Self {
         Self {
             results: self.results.clone(),
+            runtime_globals: self.runtime_globals.clone(),
+            initialization: self.initialization.clone(),
             hosts: self.hosts.clone(),
             natives: self.natives.clone(),
             effect_ledger: self.effect_ledger.clone(),
@@ -665,7 +682,6 @@ fn mixed_input_cancel(shared: &Arc<Mutex<MixedInputState>>) {
     state.cancelled = true;
     if let Some(mut stream) = state.stream.take() {
         let _ = stream.cancel();
-        state.status = stream.wait().ok();
         // The process group is gone, so the readers hit EOF. Keep whatever
         // stderr was already in flight; only stdout is discarded.
         while let Ok(Some(chunk)) = stream.next_chunk() {
@@ -673,6 +689,7 @@ fn mixed_input_cancel(shared: &Arc<Mutex<MixedInputState>>) {
                 state.stderr.extend_from_slice(&bytes);
             }
         }
+        state.status = stream.wait().ok();
     }
     state.decoder.take();
     state.pending.clear();
@@ -722,7 +739,7 @@ fn runtime_value_to_scoc_option(value: Value, span: &Span) -> Result<scoc::Optio
         Value::String(value) => Ok(scoc::OptionValue::String(value)),
         other => Err(SparError::EvalError {
             message: format!(
-                "SCOC decoder options must evaluate to bool, int, float, or str; got {}",
+                "SCOC decoder options must evaluate to bool, int, float, or string; got {}",
                 other.type_name()
             ),
             span: span.clone(),
@@ -783,6 +800,76 @@ pub(crate) fn execute_program_with_context(
         }
         other => Ok(other),
     }
+}
+
+/// Invoke a function reference or closure from `program` and return its
+/// structured value. The caller supplies fresh shell state for each call.
+/// Reuses evaluated module declarations across calls to the same compiled program.
+/// Call arguments and RuntimeContext remain fresh for each invocation.
+pub struct PreparedRuntime {
+    program: Arc<CompiledProgram>,
+    state: ModuleState,
+}
+
+impl PreparedRuntime {
+    pub fn new(program: Arc<CompiledProgram>, context: RuntimeContext) -> Result<Self, Vec<SparError>> {
+        let mut runtime = Runtime::new_entry_runtime(Arc::clone(&program), context);
+        runtime.ensure_module(program.entry).map_err(|fault| vec![fault.into_error()])?;
+        let state = runtime.state.as_ref().expect("entry runtime has module state").share();
+        Ok(Self { program, state })
+    }
+
+    pub fn call(&self, callable: Value, arguments: Vec<Value>, context: RuntimeContext) -> Result<Value, Vec<SparError>> {
+        let mut runtime = Runtime::new_entry_runtime(Arc::clone(&self.program), context);
+        runtime.state = Some(self.state.share());
+        let called: Result<Value, RuntimeFault> = (|| {
+            let value = match callable {
+                Value::Closure(closure) => runtime.call_closure(&closure, arguments, &Span::dummy()),
+                Value::Function(function) if runtime.function_is_async(function)? => {
+                    let spawn_context = runtime.context.spawn_child();
+                    let spawn_depth = runtime.call_depth;
+                    let handle = runtime.scheduler.spawn(function, arguments, spawn_context, spawn_depth);
+                    runtime.drive_promise(handle, &Span::dummy())
+                }
+                Value::Function(function) => runtime.call_function(function, arguments),
+                other => Err(type_error("fn", &other, &Span::dummy()).into()),
+            }?;
+            if let Some(fatal) = runtime.scheduler.settle_and_take_fatal() { return Err(fatal); }
+            Ok(value)
+        })();
+        called.map_err(|fault| vec![fault.into_error()])
+    }
+}
+
+pub(crate) fn call_value_with_context(
+    program: &Arc<CompiledProgram>,
+    callable: Value,
+    arguments: Vec<Value>,
+    context: RuntimeContext,
+) -> Result<Value, Vec<SparError>> {
+    let mut runtime = Runtime::new_entry_runtime(Arc::clone(program), context);
+    let called: Result<Value, RuntimeFault> = (|| {
+        runtime.ensure_module(program.entry)?;
+        let value = match callable {
+            Value::Closure(closure) => runtime.call_closure(&closure, arguments, &Span::dummy()),
+            Value::Function(function) if runtime.function_is_async(function)? => {
+                let spawn_context = runtime.context.spawn_child();
+                let spawn_depth = runtime.call_depth;
+                let handle =
+                    runtime
+                        .scheduler
+                        .spawn(function, arguments, spawn_context, spawn_depth);
+                runtime.drive_promise(handle, &Span::dummy())
+            }
+            Value::Function(function) => runtime.call_function(function, arguments),
+            other => Err(type_error("fn", &other, &Span::dummy()).into()),
+        }?;
+        if let Some(fatal) = runtime.scheduler.settle_and_take_fatal() {
+            return Err(fatal);
+        }
+        Ok(value)
+    })();
+    called.map_err(|fault| vec![fault.into_error()])
 }
 
 /// Calls `function` (from `program`) with `arguments`, in `context`. If it
@@ -1132,6 +1219,22 @@ impl Runtime<'_> {
         self.call_function_typed(id, arguments, None)
     }
 
+    fn call_function_with_bindings(
+        &mut self,
+        id: FunctionId,
+        arguments: Vec<Value>,
+        type_bindings: Vec<(String, RuntimeTypeBinding)>,
+    ) -> Result<Value, RuntimeFault> {
+        crate::recursion::with_stack(|| {
+            self.call_function_with_frame_typed_inner(id, arguments, None, type_bindings)
+        })
+        .map(|(value, _, _)| value)
+        .map_err(|fault| match self.program.function(id) {
+            Some(function) => fault.leave_function(&function.name),
+            None => fault,
+        })
+    }
+
     fn call_function_typed(
         &mut self,
         id: FunctionId,
@@ -1157,7 +1260,7 @@ impl Runtime<'_> {
         return_type: Option<RuntimeTypeBinding>,
     ) -> Result<(Value, Frame, Option<LocalSlot>), RuntimeFault> {
         crate::recursion::with_stack(|| {
-            self.call_function_with_frame_typed_inner(id, arguments, return_type)
+            self.call_function_with_frame_typed_inner(id, arguments, return_type, Vec::new())
         })
         .map_err(|fault| match self.program.function(id) {
             Some(function) => fault.leave_function(&function.name),
@@ -1171,6 +1274,7 @@ impl Runtime<'_> {
         id: FunctionId,
         arguments: Vec<Value>,
         return_type: Option<RuntimeTypeBinding>,
+        type_bindings: Vec<(String, RuntimeTypeBinding)>,
     ) -> Result<(Value, Frame, Option<LocalSlot>), RuntimeFault> {
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(runtime_error(
@@ -1196,6 +1300,9 @@ impl Runtime<'_> {
         self.call_depth += 1;
         let result: Result<(Value, Frame, Option<LocalSlot>), RuntimeFault> = (|| {
             let mut frame = Frame::new(slot_count);
+            if !type_bindings.is_empty() {
+                frame.type_bindings = Some(Box::new(type_bindings.into_iter().collect()));
+            }
             if let Some(actual_return) = return_type.as_ref() {
                 bind_runtime_type_parameters(
                     declared_return_type,
@@ -1239,7 +1346,10 @@ impl Runtime<'_> {
                 }
             }
             let shell_result_function = matches!(declared_return_type, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2);
-            let previous_depth = std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result_function));
+            let previous_depth = std::mem::replace(
+                &mut self.shell_result_depth,
+                usize::from(shell_result_function),
+            );
             let body_result = self.run_body(&program, id, body, &mut frame, module);
             self.shell_result_depth = previous_depth;
             let value = match body_result? {
@@ -1279,6 +1389,8 @@ impl Runtime<'_> {
                 .map_err(RuntimeFault::in_arguments)?;
             bits[index] = match (prim, value) {
                 (Prim::Int, Value::Int(v)) => v as u64,
+                (Prim::UInt, Value::UInt(v)) => v,
+                (Prim::Fixed(kind), Value::Fixed(v)) if v.kind() == *kind => v.bits(),
                 (Prim::Float, Value::Float(v)) => v.to_bits(),
                 (Prim::Bool, Value::Bool(v)) => v as u64,
                 _ => {
@@ -1298,6 +1410,8 @@ impl Runtime<'_> {
         )?;
         Ok(match vm_function.ret {
             Prim::Int => Value::Int(result as i64),
+            Prim::UInt => Value::UInt(result),
+            Prim::Fixed(kind) => Value::Fixed(crate::numeric::FixedValue::from_bits(kind, result)),
             Prim::Float => Value::Float(f64::from_bits(result)),
             Prim::Bool => Value::Bool(result != 0),
             Prim::Void => Value::Void,
@@ -1312,12 +1426,13 @@ impl Runtime<'_> {
         &mut self,
         id: FunctionId,
         arguments: &[CompiledExpression],
+        type_bindings: &[(String, SparType)],
         caller: &mut Frame,
         caller_module: ModuleId,
         return_type: Option<&SparType>,
     ) -> Result<Value, RuntimeFault> {
         crate::recursion::with_stack(|| {
-            self.call_direct_inline_inner(id, arguments, caller, caller_module, return_type)
+            self.call_direct_inline_inner(id, arguments, type_bindings, caller, caller_module, return_type)
         })
         .map_err(|fault| match self.program.function(id) {
             Some(function) => fault.leave_function(&function.name),
@@ -1330,6 +1445,7 @@ impl Runtime<'_> {
         &mut self,
         id: FunctionId,
         arguments: &[CompiledExpression],
+        type_bindings: &[(String, SparType)],
         caller: &mut Frame,
         caller_module: ModuleId,
         return_type: Option<&SparType>,
@@ -1355,7 +1471,7 @@ impl Runtime<'_> {
         if arguments.len() > parameter_slots.len() {
             return Err(runtime_error("too many direct-call arguments", function_span).into());
         }
-        if let Some(vm_function) = program.vm.get(id) {
+        if type_bindings.is_empty() { if let Some(vm_function) = program.vm.get(id) {
             if arguments.len() == vm_function.params.len()
                 && arguments.len() <= 8
                 && !arguments
@@ -1364,9 +1480,15 @@ impl Runtime<'_> {
             {
                 return self.call_vm(program, id, vm_function, arguments, caller, caller_module);
             }
-        }
+        }}
         let module = function.key.module;
         let mut frame = Frame::new(function.slot_count);
+        if !type_bindings.is_empty() {
+            let bindings = frame.type_bindings.get_or_insert_with(Default::default);
+            for (name, ty) in type_bindings {
+                bindings.insert(name.clone(), resolve_runtime_type(ty, caller, caller_module));
+            }
+        }
         // Generic reification only matters when the callee's declared return
         // type mentions a type parameter; skip the per-call type clone otherwise.
         if let Some(site_type) = return_type {
@@ -1410,7 +1532,10 @@ impl Runtime<'_> {
                 frame.write(slot, value, function_span)?;
             }
             let shell_result_function = matches!(&function.return_type, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2);
-            let previous_depth = std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result_function));
+            let previous_depth = std::mem::replace(
+                &mut self.shell_result_depth,
+                usize::from(shell_result_function),
+            );
             let body_result = self.run_body(program, id, &function.body, &mut frame, module);
             self.shell_result_depth = previous_depth;
             match body_result? {
@@ -1619,6 +1744,35 @@ impl Runtime<'_> {
         Ok(RuntimeFlow::Normal)
     }
 
+    fn resolve_bound_method(
+        &self,
+        frame: &Frame,
+        parameter: &str,
+        trait_name: &str,
+        method: &str,
+        span: &Span,
+    ) -> Result<FunctionId, RuntimeFault> {
+        let binding = frame.type_bindings.as_ref().and_then(|bindings| bindings.get(parameter))
+            .ok_or_else(|| runtime_error(&format!("missing concrete type for bound '{parameter}: {trait_name}'"), span))?;
+        let owner = match &binding.ty {
+            SparType::Named(name) | SparType::Applied { name, .. } => name,
+            _ => return Err(runtime_error(&format!("bound '{parameter}: {trait_name}' has no concrete struct implementation"), span).into()),
+        };
+        let group = format!("impl:{owner}");
+        let find = |module: &crate::compiled::CompiledModule| module.functions.iter().find(|function| {
+            function.key.group.as_deref() == Some(group.as_str()) && function.name == method
+        }).map(|function| function.id);
+        if let Some(function) = self.program.modules.get(binding.module.0 as usize).and_then(find) {
+            return Ok(function);
+        }
+        let mut candidates = self.program.modules.iter().filter_map(find);
+        let first = candidates.next();
+        match (first, candidates.next()) {
+            (Some(function), None) => Ok(function),
+            _ => Err(runtime_error(&format!("cannot resolve unique implementation of '{trait_name}::{method}' for '{owner}'"), span).into()),
+        }
+    }
+
     fn eval_expression(
         &mut self,
         expression: &CompiledExpression,
@@ -1754,7 +1908,7 @@ impl Runtime<'_> {
             CompiledExpression::Panic { message, span } => {
                 let message = self.eval_expression(message, frame, module)?;
                 let Value::String(message) = message else {
-                    return Err(type_error("str", &message, span).into());
+                    return Err(type_error("string", &message, span).into());
                 };
                 Err(RuntimeFault::Fatal(Box::new(runtime_error(&message, span))))
             }
@@ -1875,7 +2029,13 @@ impl Runtime<'_> {
                 for argument in arguments {
                     values.push(self.eval_expression(argument, frame, module)?);
                 }
-                let (result, updated_receiver) = match target {
+                let resolved_target = match target {
+                    CompiledMethodTarget::Bound { parameter, trait_name, method } => CompiledMethodTarget::Function(
+                        self.resolve_bound_method(frame, parameter, trait_name, method, span)?
+                    ),
+                    other => other.clone(),
+                };
+                let (result, updated_receiver) = match &resolved_target {
                     CompiledMethodTarget::Function(function) => {
                         // Mirror CompiledExpression::DirectCall: an async
                         // `impl` method must hand back a real Promise for
@@ -1896,10 +2056,12 @@ impl Runtime<'_> {
                                 self.call_depth,
                             )));
                         }
-                        let requested = return_type.as_ref().map(|ty| resolve_runtime_type(ty, frame, module));
-                        let (result, method_frame, parameter_slots) =
-                            self.call_function_with_frame_typed(*function, values, requested)
-                                .map_err(|fault| fault.note_call(span))?;
+                        let requested = return_type
+                            .as_ref()
+                            .map(|ty| resolve_runtime_type(ty, frame, module));
+                        let (result, method_frame, parameter_slots) = self
+                            .call_function_with_frame_typed(*function, values, requested)
+                            .map_err(|fault| fault.note_call(span))?;
                         let updated = if *mutates_receiver {
                             let self_slot = parameter_slots.ok_or_else(|| {
                                 runtime_error("mutable method is missing self parameter", span)
@@ -1941,6 +2103,7 @@ impl Runtime<'_> {
                             (result, None)
                         }
                     }
+                    CompiledMethodTarget::Bound { .. } => unreachable!("bound target resolved above"),
                 };
                 if let Some(updated) = updated_receiver {
                     let target = receiver_lvalue.as_ref().ok_or_else(|| {
@@ -1953,6 +2116,7 @@ impl Runtime<'_> {
             CompiledExpression::DirectCall {
                 function,
                 arguments,
+                type_bindings,
                 return_type,
                 span,
             } => {
@@ -1961,6 +2125,7 @@ impl Runtime<'_> {
                         .call_direct_inline(
                             *function,
                             arguments,
+                            type_bindings,
                             frame,
                             module,
                             return_type.as_ref(),
@@ -1974,9 +2139,13 @@ impl Runtime<'_> {
                 // Async generic reification is not currently consumed by a
                 // native reflection API. Ordinary promise execution remains
                 // type-erased; sync generic wrappers preserve their target.
-                Ok(Value::Promise(self.scheduler.spawn(
+                let bindings = type_bindings.iter().map(|(name, ty)| (
+                    name.clone(), resolve_runtime_type(ty, frame, module)
+                )).collect();
+                Ok(Value::Promise(self.scheduler.spawn_typed(
                     *function,
                     values,
+                    bindings,
                     self.context.spawn_child(),
                     self.call_depth,
                 )))
@@ -2163,6 +2332,8 @@ impl Runtime<'_> {
                             match value {
                                 Value::String(value) => output.push_str(&value),
                                 Value::Int(value) => output.push_str(&value.to_string()),
+                                Value::UInt(value) => output.push_str(&value.to_string()),
+                                Value::Fixed(value) => output.push_str(&value.display()),
                                 Value::Float(value) => output.push_str(&value.to_string()),
                                 Value::Bool(value) => output.push_str(&value.to_string()),
                                 other => return Err(type_error("primitive", &other, span).into()),
@@ -2171,6 +2342,39 @@ impl Runtime<'_> {
                     }
                 }
                 Ok(Value::String(output))
+            }
+            CompiledExpression::Variant { variant, fields, .. } => {
+                let mut record = Record::new();
+                record.insert(VARIANT_TAG, Value::String(variant.clone()));
+                for (name, value) in fields {
+                    let value = self.eval_expression(value, frame, module)?;
+                    record.insert(name.as_str(), value);
+                }
+                Ok(Value::Object(record.into()))
+            }
+            CompiledExpression::Match { scrutinee, arms, span } => {
+                let value = self.eval_expression(scrutinee, frame, module)?;
+                let (variant, fields) = match &value {
+                    Value::String(name) => (name.as_str(), None),
+                    Value::Object(record) => match record.get(VARIANT_TAG) {
+                        Some(Value::String(name)) => (name.as_str(), Some(record)),
+                        _ => ("", None),
+                    },
+                    _ => ("", None),
+                };
+                for arm in arms {
+                    if arm.variant.as_deref().is_some_and(|expected| expected != variant) {
+                        continue;
+                    }
+                    for (field, slot) in &arm.bindings {
+                        let Some(field_value) = fields.and_then(|record| record.get(field)) else {
+                            return Err(runtime_error("match binding has no value", span).into());
+                        };
+                        frame.write(*slot, field_value.clone(), span)?;
+                    }
+                    return self.eval_expression(&arm.body, frame, module);
+                }
+                Err(runtime_error("no match arm matched", span).into())
             }
             CompiledExpression::Comprehension {
                 binding,
@@ -2255,7 +2459,7 @@ impl Runtime<'_> {
                 let text = match args.first() {
                     Some(Value::String(text)) => text,
                     Some(other) => {
-                        return Err(type_error("str", other, span).into());
+                        return Err(type_error("string", other, span).into());
                     }
                     None => {
                         return Err(
@@ -2763,7 +2967,7 @@ impl Runtime<'_> {
                     if sort_key.data_ordering(&sort_key).is_none() {
                         return Err(runtime_error(
                             &format!(
-                                "sortBy key must return int, float, str, or bool; found {}",
+                                "sortBy key must return int, float, string, or bool; found {}",
                                 sort_key.type_name()
                             ),
                             span,
@@ -3234,7 +3438,9 @@ impl Runtime<'_> {
                             vec![error.as_ref().clone()],
                             span,
                         )?;
-                        Ok(Value::Result(Err(crate::runtime::value::ErrBox::with_exit_code(mapped, error.exit_code))))
+                        Ok(Value::Result(Err(
+                            crate::runtime::value::ErrBox::with_exit_code(mapped, error.exit_code),
+                        )))
                     }
                 }
             }
@@ -3496,13 +3702,13 @@ impl Runtime<'_> {
             return Err(runtime_error("missing fields argument", span).into());
         };
         let Value::List(values) = value else {
-            return Err(type_error("List<str>", value, span).into());
+            return Err(type_error("List<string>", value, span).into());
         };
         values
             .iter()
             .map(|value| match value {
                 Value::String(field) => Ok(field.clone()),
-                other => Err(type_error("str", other, span).into()),
+                other => Err(type_error("string", other, span).into()),
             })
             .collect()
     }
@@ -3751,16 +3957,16 @@ impl Runtime<'_> {
         }
         if args.len() != 2 {
             return Err(runtime_error(
-                "'read' requires a type and a variable name: read <int|float|bool|str> <name>",
+                "'read' requires a type and a variable name: read <int|float|bool|string> <name>",
                 span,
             )
             .into());
         }
         let type_token = args[0].as_str();
         let name = &args[1];
-        if !matches!(type_token, "int" | "float" | "bool" | "str") {
+        if !matches!(type_token, "int" | "float" | "bool" | "string") {
             return Err(runtime_error(
-                &format!("'read': unknown type '{type_token}' (expected int, float, bool, or str)"),
+                &format!("'read': unknown type '{type_token}' (expected int, float, bool, or string)"),
                 span,
             )
             .into());
@@ -4087,7 +4293,11 @@ impl Runtime<'_> {
                             run_now: false,
                         };
                         let plan = self.eval_shell_plan(&single, &mut frame, shell.module)?;
-                        self.execute_native_shell_plan_at(&plan, &shell.span, &shell_step_spans(&single))?
+                        self.execute_native_shell_plan_at(
+                            &plan,
+                            &shell.span,
+                            &shell_step_spans(&single),
+                        )?
                     }
                 };
                 if self.shell_exit {
@@ -4847,20 +5057,45 @@ impl Runtime<'_> {
     }
 
     fn ensure_module(&mut self, module: crate::compiled::ModuleId) -> Result<(), RuntimeFault> {
+        let initialization = self.state.as_ref().ok_or_else(|| module_state_error(&Span::dummy()))?.initialization.clone();
+        let (lock, ready) = &*initialization;
+        let owner = std::thread::current().id();
+        let mut statuses = lock.lock().unwrap();
+        loop {
+            match statuses.get(&module).cloned() {
+                Some(ModuleInitialization::Complete) => return Ok(()),
+                Some(ModuleInitialization::Failed(error)) => return Err(error),
+                Some(ModuleInitialization::Running(thread)) if thread == owner => return Ok(()),
+                Some(ModuleInitialization::Running(_)) => statuses = ready.wait(statuses).unwrap(),
+                None => {
+                    statuses.insert(module, ModuleInitialization::Running(owner));
+                    break;
+                }
+            }
+        }
+        drop(statuses);
+        let result = self.initialize_module(module);
+        if result.is_err() {
+            if let Some(state) = &self.state {
+                state.results.lock().unwrap().remove(&module);
+                state.runtime_globals.lock().unwrap().retain(|(id, _), _| *id != module);
+            }
+        }
+        let mut statuses = lock.lock().unwrap();
+        statuses.insert(module, match &result {
+            Ok(()) => ModuleInitialization::Complete,
+            Err(error) => ModuleInitialization::Failed(error.clone()),
+        });
+        ready.notify_all();
+        result
+    }
+
+    fn initialize_module(&mut self, module: crate::compiled::ModuleId) -> Result<(), RuntimeFault> {
         let state = self
             .state
             .as_ref()
             .ok_or_else(|| module_state_error(&Span::dummy()))?;
         let results = state.results.clone();
-        // Locked for the whole function: module initialization is rare and
-        // one-shot, so serializing it across every worker thread is cheap,
-        // and holding the lock the entire time is what stops two threads
-        // from racing to evaluate the same not-yet-loaded module's top
-        // level twice (which would double any top-level side effects).
-        let mut results_guard = results.lock().unwrap();
-        if results_guard.contains_key(&module) {
-            return Ok(());
-        }
         let compiled = self.program.modules.get(module.0 as usize).ok_or_else(|| {
             runtime_error(&format!("unknown module ID {}", module.0), &Span::dummy())
         })?;
@@ -4874,11 +5109,11 @@ impl Runtime<'_> {
         };
         if module == self.program.entry {
             if let Some(path) = &compiled.checked.program.load_env {
-                // `@LoadEnv` values take precedence over the live shell
+                // `#![LoadEnv]` values take precedence over the live shell
                 // environment — a key the file declares wins; std/env's
                 // `get`/`has` only fall back to the shell for keys the file
                 // doesn't mention.
-                for (key, value) in crate::dotenv::load(&base_dir.join(path))? {
+                for (key, value) in crate::dotenv::load_relative(base_dir, path)? {
                     self.context.env_set(key, value);
                 }
             }
@@ -4939,7 +5174,13 @@ impl Runtime<'_> {
             replacements.insert(pending.handle, handle);
         }
         remap_promises_in_result(&mut result, &replacements);
-        results_guard.insert(module, result);
+        results.lock().unwrap().insert(module, result);
+        let initializers = compiled.runtime_initializers.clone();
+        for initializer in initializers {
+            let mut frame = Frame::new(initializer.slot_count);
+            let value = self.eval_expression(&initializer.value, &mut frame, module)?;
+            self.write_global(module, &initializer.name, value, &initializer.span)?;
+        }
         Ok(())
     }
 
@@ -5170,6 +5411,16 @@ impl Runtime<'_> {
                 .ok_or_else(|| runtime_error("no background job has been started", span).into());
         }
         self.ensure_module(module)?;
+        if let Some(value) = self.state.as_ref().and_then(|state| {
+            state
+                .runtime_globals
+                .lock()
+                .unwrap()
+                .get(&(module, name.to_string()))
+                .cloned()
+        }) {
+            return Ok(value);
+        }
         let value = match self.state.as_ref() {
             Some(state) => {
                 let guard = state.results.lock().unwrap();
@@ -5214,8 +5465,28 @@ impl Runtime<'_> {
         let result = guard
             .get_mut(&module)
             .ok_or_else(|| module_state_error(span))?;
-        let value = value.try_into_config(span)?;
-        result.globals.insert(name.to_string(), value);
+        let config = match value.clone().try_into_config(span) {
+            Ok(config) => config,
+            Err(_) if name != "sparOutput" => {
+                result.globals.remove(name);
+                state
+                    .runtime_globals
+                    .lock()
+                    .unwrap()
+                    .insert((module, name.to_string()), value);
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if name == "sparOutput" && !matches!(config, ConfigValue::Object(_)) {
+            return Err(runtime_error("sparOutput must remain a Record", span).into());
+        }
+        state
+            .runtime_globals
+            .lock()
+            .unwrap()
+            .remove(&(module, name.to_string()));
+        result.globals.insert(name.to_string(), config);
         Ok(())
     }
 
@@ -5241,6 +5512,15 @@ impl Runtime<'_> {
             .symbols;
         let (value, expected) = match path {
             [name] => {
+                if let Some(value) = state
+                    .runtime_globals
+                    .lock()
+                    .unwrap()
+                    .get(&(module, name.clone()))
+                    .cloned()
+                {
+                    return Ok(value);
+                }
                 if let Some(value) = result.globals.get(name).cloned() {
                     let expected = symbols.globals.get(name).and_then(|entry| match entry {
                         crate::resolver::GlobalEntry::Var { ty, .. } => Some(ty.clone()),
@@ -5489,24 +5769,31 @@ fn value_from_config_typed(
     }
 }
 
-fn convert_builtin(kind: &str, value: Value, span: &Span) -> Result<Value, RuntimeFault> {
+pub(crate) fn convert_builtin(kind: &str, value: Value, span: &Span) -> Result<Value, RuntimeFault> {
     match kind {
         "str" => Ok(Value::String(value.render_display())),
         "int" => match value {
             Value::Int(value) => Ok(Value::Int(value)),
-            Value::Float(value) => Ok(Value::Int(value as i64)),
+            Value::UInt(value) => i64::try_from(value).map(Value::Int)
+                .map_err(|_| runtime_error("u64 value is out of range for int", span).into()),
+            Value::Fixed(value) if value.kind().is_integer() => Ok(Value::Int(value.integer().expect("integer kind") as i64)),
+            Value::Fixed(crate::numeric::FixedValue::F32(value)) => checked_float_to_i64(f64::from(value), span).map(Value::Int),
+            Value::Float(value) => checked_float_to_i64(value, span).map(Value::Int),
             Value::String(value) => value.trim().parse::<i64>().map(Value::Int).map_err(|_| {
                 runtime_error(&format!("cannot convert {value:?} to int"), span).into()
             }),
-            other => Err(type_error("int, float, or str", &other, span).into()),
+            other => Err(type_error("int, float, or string", &other, span).into()),
         },
         "float" => match value {
             Value::Int(value) => Ok(Value::Float(value as f64)),
+            Value::UInt(value) => Ok(Value::Float(value as f64)),
+            Value::Fixed(crate::numeric::FixedValue::F32(value)) => Ok(Value::Float(f64::from(value))),
+            Value::Fixed(value) => Ok(Value::Float(value.integer().expect("integer kind") as f64)),
             Value::Float(value) => Ok(Value::Float(value)),
             Value::String(value) => value.trim().parse::<f64>().map(Value::Float).map_err(|_| {
                 runtime_error(&format!("cannot convert {value:?} to float"), span).into()
             }),
-            other => Err(type_error("int, float, or str", &other, span).into()),
+            other => Err(type_error("int, float, or string", &other, span).into()),
         },
         "bool" => match value {
             Value::Bool(value) => Ok(Value::Bool(value)),
@@ -5516,11 +5803,58 @@ fn convert_builtin(kind: &str, value: Value, span: &Span) -> Result<Value, Runti
                 _ => Err(runtime_error(
                     &format!("cannot convert {value:?} to bool (expected true or false)"),
                     span,
-                ).into()),
+                )
+                .into()),
             },
-            other => Err(type_error("str or bool", &other, span).into()),
+            other => Err(type_error("string or bool", &other, span).into()),
         },
+        "u64" => {
+            let integer = match value {
+                Value::UInt(value) => return Ok(Value::UInt(value)),
+                Value::Int(value) => i128::from(value),
+                Value::Fixed(value) if value.kind().is_integer() => value.integer().expect("integer kind"),
+                Value::String(value) => return value.trim().parse::<u64>().map(Value::UInt)
+                    .map_err(|_| runtime_error("value is out of range for u64", span).into()),
+                other => return Err(type_error("integer or string", &other, span).into()),
+            };
+            u64::try_from(integer).map(Value::UInt)
+                .map_err(|_| runtime_error("value is out of range for u64", span).into())
+        }
+        name if crate::numeric::FixedKind::from_name(name).is_some() => {
+            let kind = crate::numeric::FixedKind::from_name(name).expect("guarded fixed type");
+            if kind == crate::numeric::FixedKind::F32 {
+                let value = match value {
+                    Value::Float(value) => value,
+                    Value::Int(value) => value as f64,
+                    Value::UInt(value) => value as f64,
+                    Value::Fixed(crate::numeric::FixedValue::F32(value)) => return Ok(Value::Fixed(crate::numeric::FixedValue::F32(value))),
+                    Value::Fixed(value) => value.integer().expect("integer kind") as f64,
+                    Value::String(value) => value.trim().parse::<f64>()
+                        .map_err(|_| runtime_error("invalid f32 value", span))?,
+                    other => return Err(type_error("number or string", &other, span).into()),
+                };
+                return Ok(Value::Fixed(crate::numeric::FixedValue::from_float(value)));
+            }
+            let integer = match value {
+                Value::Int(value) => i128::from(value),
+                Value::UInt(value) => i128::from(value),
+                Value::Fixed(value) if value.kind().is_integer() => value.integer().expect("integer kind"),
+                Value::String(value) => value.trim().parse::<i128>()
+                    .map_err(|_| runtime_error("invalid integer value", span))?,
+                other => return Err(type_error("integer or string", &other, span).into()),
+            };
+            crate::numeric::FixedValue::from_integer(kind, integer).map(Value::Fixed)
+                .ok_or_else(|| runtime_error(&format!("value is out of range for {}", kind.name()), span).into())
+        }
         _ => Err(runtime_error("unknown conversion builtin", span).into()),
+    }
+}
+
+fn checked_float_to_i64(value: f64, span: &Span) -> Result<i64, RuntimeFault> {
+    if value.is_finite() && value >= i64::MIN as f64 && value < 9_223_372_036_854_775_808.0 {
+        Ok(value as i64)
+    } else {
+        Err(runtime_error("float value is out of range for int", span).into())
     }
 }
 
@@ -5528,6 +5862,8 @@ fn shell_primitive_to_string(value: Value, span: &Span) -> Result<String, Runtim
     match value {
         Value::String(value) => Ok(value),
         Value::Int(value) => Ok(value.to_string()),
+        Value::UInt(value) => Ok(value.to_string()),
+        Value::Fixed(value) => Ok(value.display()),
         Value::Float(value) => Ok(value.to_string()),
         Value::Bool(value) => Ok(value.to_string()),
         other => Err(type_error("primitive", &other, span).into()),
@@ -5574,6 +5910,7 @@ fn remap_promises(
                 remap_promises(value, replacements);
             }
         }
+        ConfigValue::UInt(_) | ConfigValue::Fixed(_) => {}
         ConfigValue::Option(value) => {
             if let Some(value) = value {
                 remap_promises(value, replacements);
@@ -5658,6 +5995,49 @@ fn eval_operation(
         };
     }
     match operation {
+        TypedOperation::Fixed(kind, op) => match values {
+            [Value::Fixed(left), Value::Fixed(right)] if left.kind() == kind && right.kind() == kind => {
+                match left.checked_binary(op, *right) {
+                    Some(crate::numeric::FixedOutcome::Number(value)) => Ok(Value::Fixed(value)),
+                    Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(Value::Bool(value)),
+                    None if matches!(op, crate::ast::BinOp::Div | crate::ast::BinOp::Rem)
+                        && (matches!(right, crate::numeric::FixedValue::F32(0.0))
+                            || right.integer() == Some(0)) => Err(SparError::EvalError { message: "division by zero".into(), span: span.clone() }),
+                    None => Err(integer_overflow_error("fixed-width arithmetic", span)),
+                }
+            }
+            _ => Err(operation_type_error(operation, values, span)),
+        },
+        TypedOperation::UInt(op) => match values {
+            [Value::UInt(a), Value::UInt(b)] => {
+                use crate::ast::BinOp;
+                let arithmetic = match op {
+                    BinOp::Add => Some((a.checked_add(*b), "addition")),
+                    BinOp::Sub => Some((a.checked_sub(*b), "subtraction")),
+                    BinOp::Mul => Some((a.checked_mul(*b), "multiplication")),
+                    BinOp::Div => Some((a.checked_div(*b), "division")),
+                    BinOp::Rem => Some((a.checked_rem(*b), "remainder")),
+                    BinOp::Eq => return Ok(Value::Bool(a == b)),
+                    BinOp::NotEq => return Ok(Value::Bool(a != b)),
+                    BinOp::Lt => return Ok(Value::Bool(a < b)),
+                    BinOp::Gt => return Ok(Value::Bool(a > b)),
+                    BinOp::LtEq => return Ok(Value::Bool(a <= b)),
+                    BinOp::GtEq => return Ok(Value::Bool(a >= b)),
+                    _ => None,
+                };
+                let Some((result, operation_name)) = arithmetic else {
+                    return Err(operation_type_error(operation, values, span));
+                };
+                result.map(Value::UInt).ok_or_else(|| {
+                    if *b == 0 && matches!(op, BinOp::Div | BinOp::Rem) {
+                        SparError::EvalError { message: "division by zero".into(), span: span.clone() }
+                    } else {
+                        integer_overflow_error(operation_name, span)
+                    }
+                })
+            }
+            _ => Err(operation_type_error(operation, values, span)),
+        },
         TypedOperation::IntAdd => match values {
             [Value::Int(a), Value::Int(b)] => a
                 .checked_add(*b)
@@ -5738,9 +6118,14 @@ fn eval_operation(
         TypedOperation::FloatEq => {
             binary!(Value::Float(a), Value::Float(b) => Value::Bool(a == b))
         }
-        TypedOperation::StringEq => {
-            binary!(Value::String(a), Value::String(b) => Value::Bool(a == b))
-        }
+        // Enum values are strings, except payload variants, which are tagged records.
+        TypedOperation::StringEq => match values {
+            [Value::String(a), Value::String(b)] => Ok(Value::Bool(a == b)),
+            [left @ Value::Object(_), right] | [left, right @ Value::Object(_)] => {
+                Ok(Value::Bool(left == right))
+            }
+            _ => Err(operation_type_error(operation, values, span)),
+        },
         TypedOperation::DynamicEq => match values {
             [left, right] => Ok(Value::Bool(left == right)),
             _ => Err(operation_type_error(operation, values, span)),
@@ -5792,9 +6177,13 @@ fn eval_operation(
         TypedOperation::FloatNotEq => {
             binary!(Value::Float(a), Value::Float(b) => Value::Bool(a != b))
         }
-        TypedOperation::StringNotEq => {
-            binary!(Value::String(a), Value::String(b) => Value::Bool(a != b))
-        }
+        TypedOperation::StringNotEq => match values {
+            [Value::String(a), Value::String(b)] => Ok(Value::Bool(a != b)),
+            [left @ Value::Object(_), right] | [left, right @ Value::Object(_)] => {
+                Ok(Value::Bool(left != right))
+            }
+            _ => Err(operation_type_error(operation, values, span)),
+        },
         TypedOperation::BoolNotEq => {
             binary!(Value::Bool(a), Value::Bool(b) => Value::Bool(a != b))
         }
@@ -5836,6 +6225,12 @@ fn eval_operation(
             [Value::Int(value)] => value
                 .checked_neg()
                 .map(Value::Int)
+                .ok_or_else(|| integer_overflow_error("negation", span)),
+            _ => Err(operation_type_error(operation, values, span)),
+        },
+        TypedOperation::FixedNeg(kind) => match values {
+            [Value::Fixed(value)] if value.kind() == kind => value.checked_neg()
+                .map(Value::Fixed)
                 .ok_or_else(|| integer_overflow_error("negation", span)),
             _ => Err(operation_type_error(operation, values, span)),
         },
@@ -5968,6 +6363,9 @@ pub(super) fn shell_step_spans(shell: &CompiledShellExpr) -> Vec<Span> {
         })
         .collect()
 }
+
+/// Record key that marks a payload-enum variant value; unit variants stay plain strings.
+pub(crate) const VARIANT_TAG: &str = "$variant";
 
 fn runtime_error(message: &str, span: &Span) -> SparError {
     SparError::EvalError {

@@ -254,8 +254,8 @@ mod tests {
             message: "division by zero".into(),
             span: Span::new(36, 42, 2, 12).with_file(id),
         };
-        let out = ErrorRenderer::new("entry source line one\nentry two\n", "script.spar")
-            .render(&error);
+        let out =
+            ErrorRenderer::new("entry source line one\nentry two\n", "script.spar").render(&error);
         assert!(out.contains("/tmp/render-lib.spar:2:12"), "{out}");
         assert!(out.contains("return 10 / x;"), "{out}");
         assert!(!out.contains("entry two"), "{out}");

@@ -44,9 +44,9 @@ fn v2_language_acceptance_composes_data_functions_and_value_methods() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { collectTable, filter, groupBy, get, select } from "std/data";
+            use pkg std::data::{ collectTable, filter, groupBy, get, select };
 
-            struct User { name: str = ""; team: str = ""; active: bool = false; };
+            struct User { name: string = ""; team: string = ""; active: bool = false; };
 
             function main() -> int {
                 var users: Table<User> = [
@@ -58,7 +58,7 @@ fn v2_language_acceptance_composes_data_functions_and_value_methods() {
                 var active: Table<User> = users
                     |> filter(predicate: |value: User| value.active);
                 var projected: Table<Record> = active |> select(fields: ["name", "team"]);
-                var groups: Map<str, Table<User>> = users
+                var groups: Map<string, Table<User>> = users
                     |> groupBy(key: |value: User| value.team);
 
                 if projected.count() != 2 { return 1; }
@@ -79,13 +79,13 @@ fn v2_language_acceptance_covers_option_and_result_values() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { some, none, ok, err } from "std";
+            use pkg std::{ some, none, ok, err };
 
             function main() -> int {
                 var someValue: Option<int> = some<int>(value: 7);
                 var noneValue: Option<int> = none<int>();
-                var okValue: Result<int, str> = ok<int, str>(value: 11);
-                var errValue: Result<int, str> = err<int, str>(error: "boom");
+                var okValue: Result<int, string> = ok<int, string>(value: 11);
+                var errValue: Result<int, string> = err<int, string>(error: "boom");
 
                 if someValue.unwrapOr(fallback: 0) != 7 { return 1; }
                 if noneValue.unwrapOr(fallback: 9) != 9 { return 2; }

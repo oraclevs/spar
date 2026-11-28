@@ -6,6 +6,8 @@ use super::Value;
 pub enum SchemaType {
     Void,
     Int,
+    UInt,
+    Fixed(crate::numeric::FixedKind),
     Float,
     Bool,
     Str,
@@ -28,9 +30,11 @@ impl SchemaType {
         match self {
             Self::Void => "void".into(),
             Self::Int => "int".into(),
+            Self::UInt => "u64".into(),
+            Self::Fixed(kind) => kind.name().into(),
             Self::Float => "float".into(),
             Self::Bool => "bool".into(),
-            Self::Str => "str".into(),
+            Self::Str => "string".into(),
             Self::Bytes => "Bytes".into(),
             Self::List(inner) => format!("List<{}>", inner.display_name()),
             Self::Record => "Record".into(),
@@ -135,6 +139,8 @@ pub fn schema_type_of(value: &Value) -> SchemaType {
     match value {
         Value::Void => SchemaType::Void,
         Value::Int(_) => SchemaType::Int,
+        Value::UInt(_) => SchemaType::UInt,
+        Value::Fixed(value) => SchemaType::Fixed(value.kind()),
         Value::Float(_) => SchemaType::Float,
         Value::Bool(_) => SchemaType::Bool,
         Value::String(_) => SchemaType::Str,
@@ -221,7 +227,10 @@ mod tests {
     #[test]
     fn conflicting_field_types_become_dynamic() {
         let rows = vec![
-            Value::Object(Shared::from(indexmap::IndexMap::from([("value".into(), Value::Int(1))]))),
+            Value::Object(Shared::from(indexmap::IndexMap::from([(
+                "value".into(),
+                Value::Int(1),
+            )]))),
             Value::Object(Shared::from(indexmap::IndexMap::from([(
                 "value".into(),
                 Value::String("one".into()),

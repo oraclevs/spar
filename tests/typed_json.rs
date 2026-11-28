@@ -14,16 +14,16 @@ fn run(source: &str) -> Result<i32, String> {
 #[test]
 fn typed_json_decodes_scalars_lists_maps_records_and_null_options() {
     let status = run(r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
 
         fn main() -> int {
-            var text: str = parse<str>(text: "\"spar\"");
+            var text: string = parse<string>(text: "\"spar\"");
             var enabled: bool = parse<bool>(text: "true");
             var count: int = parse<int>(text: "42");
             var ratio: float = parse<float>(text: "2.5");
             var absent: Option<int> = parse<Option<int>>(text: "null");
             var numbers: List<int> = parse<List<int>>(text: "[1,2,3]");
-            var mapping: Map<str, int> = parse<Map<str, int>>(text: "{\"one\":1,\"two\":2}");
+            var mapping: Map<string, int> = parse<Map<string, int>>(text: "{\"one\":1,\"two\":2}");
             var record: Record = parse<Record>(text: "{\"name\":\"Ada\",\"active\":true}");
 
             if text != "spar" { return 1; }
@@ -46,17 +46,17 @@ fn typed_json_decodes_scalars_lists_maps_records_and_null_options() {
 #[test]
 fn typed_json_materializes_nested_structs_and_option_fields() {
     let status = run(r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
 
         struct Author {
             id: int = 0;
-            login: str = "";
+            login: string = "";
         };
 
         struct Release {
-            tagName: str = "";
+            tagName: string = "";
             author: Author = Author();
-            note: Option<str> = none();
+            note: Option<string> = none();
         };
 
         fn main() -> int {
@@ -85,7 +85,7 @@ fn typed_json_materializes_nested_structs_and_option_fields() {
 #[test]
 fn typed_json_error_reports_the_full_nested_path_for_wrong_field_type() {
     let error = run(r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
 
         struct Author { id: int = 0; };
         struct Release { author: Author = Author(); };
@@ -101,16 +101,16 @@ fn typed_json_error_reports_the_full_nested_path_for_wrong_field_type() {
 
     assert!(error.contains("[1].author.id"), "{error}");
     assert!(error.contains("expected int"), "{error}");
-    assert!(error.contains("str") || error.contains("string"), "{error}");
+    assert!(error.contains("string") || error.contains("string"), "{error}");
 }
 
 #[test]
 fn typed_json_error_reports_missing_required_field_path() {
     let error = run(r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
 
-        struct Address { city: str; };
-        struct User { name: str; address: Address; };
+        struct Address { city: string; };
+        struct User { name: string; address: Address; };
 
         fn main() -> int {
             var user: User = parse<User>(
@@ -122,13 +122,16 @@ fn typed_json_error_reports_missing_required_field_path() {
     .expect_err("missing required JSON field must fail");
 
     assert!(error.contains("address.city"), "{error}");
-    assert!(error.contains("missing") || error.contains("required"), "{error}");
+    assert!(
+        error.contains("missing") || error.contains("required"),
+        "{error}"
+    );
 }
 
 #[test]
 fn typed_json_error_reports_root_type_mismatch() {
     let error = run(r#"
-        import pkg { parse } from "std/json";
+        use pkg std::json::{ parse };
 
         fn main() -> int {
             var values: List<int> = parse<List<int>>(text: "{\"value\":1}");
@@ -137,15 +140,20 @@ fn typed_json_error_reports_root_type_mismatch() {
     "#)
     .expect_err("root JSON shape mismatch must fail");
 
-    assert!(error.contains("expected List<int>") || error.contains("expected List"), "{error}");
-    assert!(error.contains("object") || error.contains("Record"), "{error}");
+    assert!(
+        error.contains("expected List<int>") || error.contains("expected List"),
+        "{error}"
+    );
+    assert!(
+        error.contains("object") || error.contains("Record"),
+        "{error}"
+    );
 }
-
 
 #[test]
 fn json_stringify_accepts_any_and_encodes_option_values() {
     let status = run(r#"
-        import pkg { stringify } from "std/json";
+        use pkg std::json::{ stringify };
 
         fn main() -> int {
             var missing: Option<int> = none();

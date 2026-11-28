@@ -79,8 +79,9 @@ mod tests {
 
     #[test]
     fn byte_only_shell_plan_api_rejects_mixed_structured_pipeline() {
-        let error = super::parse_shell_plan("printf x | from lines |> take(count: 1) |> to lines | cat")
-            .expect_err("byte-only ShellPlan must not erase structured stages");
+        let error =
+            super::parse_shell_plan("printf x | from lines |> take(count: 1) |> to lines | cat")
+                .expect_err("byte-only ShellPlan must not erase structured stages");
         assert!(
             error
                 .to_string()
@@ -129,7 +130,7 @@ mod tests {
         let error = super::parse_shell_plan("FOO=bar").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("export FOO=bar"), "{message}");
-        assert!(message.contains("var foo: str"), "{message}");
+        assert!(message.contains("var foo: string"), "{message}");
     }
 
     #[test]

@@ -13,9 +13,10 @@ pub struct Task {
     pub private: bool,
     pub group: Option<String>,
     pub confirm: Option<String>,
-    pub dependencies: Vec<String>,
+    pub dependencies: Vec<TaskDependency>,
     pub parameters: Vec<TaskParameter>,
     pub environment: BTreeMap<String, String>,
+    pub no_env: bool,
     pub cwd: Option<PathBuf>,
     pub commands: Vec<TaskCommand>,
 }
@@ -62,7 +63,7 @@ pub enum TemplatePart {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoundValue {
     Scalar(String),
     Variadic(Vec<String>),
@@ -196,6 +197,25 @@ pub struct TaskInvocation {
     pub arguments: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependency {
+    pub task: String,
+    pub arguments: Vec<TaskDependencyArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependencyArg {
+    pub name: String,
+    pub value: PlanningExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanningExpr {
+    Literal(String),
+    Parameter(String),
+    Add(Box<PlanningExpr>, Box<PlanningExpr>),
+}
+
 /// Top-level CLI keywords that always win over bare task-name dispatch
 /// (`spar <name>` runs task `<name>` unless `<name>` is one of these).
 /// Keep in sync with the keyword arms matched in `main.rs`'s `parse_args`.
@@ -314,6 +334,7 @@ mod tests {
             dependencies: Vec::new(),
             parameters: Vec::new(),
             environment: BTreeMap::new(),
+            no_env: false,
             cwd: None,
             commands: Vec::new(),
         }

@@ -5,13 +5,23 @@ fn run(source: &str) -> Result<i32, String> {
     Engine::new(CompileOptions::default())
         .execute_source(source)
         .map(|outcome| outcome.exit_status)
-        .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
 }
 
 #[test]
 fn while_condition_must_be_bool() {
-    let err = run("fn main() -> int { var mut i: int = 1; while i { i = 0; } return 0; };").unwrap_err();
-    assert!(err.contains("while condition must be 'bool', found 'int'"), "{err}");
+    let err =
+        run("fn main() -> int { var mut i: int = 1; while i { i = 0; } return 0; };").unwrap_err();
+    assert!(
+        err.contains("while condition must be 'bool', found 'int'"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -32,13 +42,15 @@ fn loop_without_break_never_falls_through() {
         Ok(4)
     );
     // Code after an infinite loop is unreachable.
-    let err = run("fn f() -> int { loop { } return 1; }; fn main() -> int { return 0; };").unwrap_err();
+    let err =
+        run("fn f() -> int { loop { } return 1; }; fn main() -> int { return 0; };").unwrap_err();
     assert!(err.contains("unreachable code"), "{err}");
 }
 
 #[test]
 fn loop_with_break_falls_through_and_needs_a_return() {
-    let err = run("fn f() -> int { loop { break; } }; fn main() -> int { return 0; };").unwrap_err();
+    let err =
+        run("fn f() -> int { loop { break; } }; fn main() -> int { return 0; };").unwrap_err();
     assert!(err.to_lowercase().contains("return"), "{err}");
     assert_eq!(
         run("fn f() -> int { loop { break; } return 6; }; fn main() -> int { return f(); };"),
@@ -70,9 +82,18 @@ fn formatter_round_trips_while_and_loop() {
     assert_eq!(formatted, source);
     let messy = "fn f() -> int {\nvar mut i: int = 0;\nwhile   i<3 {i = i + 1;}\nloop { break; }\nreturn i;\n};\n";
     let formatted = spar::formatter::format_source(messy).unwrap();
-    assert!(formatted.contains("    while i < 3 {\n        i = i + 1;\n    }\n"), "{formatted}");
-    assert!(formatted.contains("    loop {\n        break;\n    }\n"), "{formatted}");
-    assert_eq!(spar::formatter::format_source(&formatted).unwrap(), formatted);
+    assert!(
+        formatted.contains("    while i < 3 {\n        i = i + 1;\n    }\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("    loop {\n        break;\n    }\n"),
+        "{formatted}"
+    );
+    assert_eq!(
+        spar::formatter::format_source(&formatted).unwrap(),
+        formatted
+    );
 }
 
 #[test]

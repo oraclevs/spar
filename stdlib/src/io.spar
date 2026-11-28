@@ -18,11 +18,11 @@ fn eprintln(value: Any = "") -> void {
     return;
 };
 
-fn readAll() -> str {
+fn readAll() -> string {
     return nativeIo::readAll();
 };
 
-fn readLine() -> str {
+fn readLine() -> string {
     return nativeIo::readLine();
 };
 

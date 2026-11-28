@@ -1,4 +1,4 @@
-//! `spar.package.lock.spar` — the exact, deterministic dependency graph Spar resolved
+//! `SparLock.spar` — the exact, deterministic dependency graph Spar resolved
 //! last time, so normal execution (`check`/`emit`/`exec`/task
 //! runs/ordinary imports) never needs the network: it reads this file
 //! and the global store, nothing else. Generated/managed by Spar; not
@@ -6,12 +6,13 @@
 //! sorted entries, so editors understand it and diffs remain stable.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 
 use crate::ast::{Expr, FieldValue, Literal, ObjectItem, StringPart, TopLevelItem};
 use crate::package::error::PackageError;
 
-pub const PACKAGE_LOCK_FILE: &str = "spar.package.lock.spar";
+pub const PACKAGE_LOCK_FILE: &str = "SparLock.spar";
 pub const LEGACY_PACKAGE_LOCK_FILE: &str = "spar.lock";
 
 /// A package's stable identity within one lockfile — how root
@@ -132,14 +133,25 @@ impl Lockfile {
             ));
         };
         if structure.name != "Lock" || !structure.type_parameters.is_empty() {
-            return Err(lock_err(path, "lockfile must use a concrete `struct Lock { ... };` declaration"));
+            return Err(lock_err(
+                path,
+                "lockfile must use a concrete `struct Lock { ... };` declaration",
+            ));
         }
         for item in &structure.items {
             if let ObjectItem::Field(field) = item {
-                let expected = if field.name == "formatVersion" { crate::ast::SparType::Int }
-                    else { crate::ast::SparType::List(Box::new(crate::ast::SparType::Named("Record".into()))) };
+                let expected = if field.name == "formatVersion" {
+                    crate::ast::SparType::Int
+                } else {
+                    crate::ast::SparType::List(Box::new(crate::ast::SparType::Named(
+                        "Record".into(),
+                    )))
+                };
                 if field.ty.as_ref() != Some(&expected) {
-                    return Err(lock_err(path, "lockfile fields require int formatVersion and List<Record> root/packages"));
+                    return Err(lock_err(
+                        path,
+                        "lockfile fields require int formatVersion and List<Record> root/packages",
+                    ));
                 }
             }
         }
@@ -326,13 +338,21 @@ impl Lockfile {
     /// so a reader never observes a partially-written lockfile.
     pub fn write_atomically(&self, path: &Path) -> Result<(), PackageError> {
         let text = self.to_spar()?;
-        let tmp = path.with_extension("spar.tmp");
-        std::fs::write(&tmp, text).map_err(|e| PackageError::Io {
-            message: format!("failed to write {}: {e}", tmp.display()),
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| PackageError::Io {
+            message: format!("failed to create lockfile beside {}: {e}", path.display()),
         })?;
-        std::fs::rename(&tmp, path).map_err(|e| PackageError::Io {
+        tmp.write_all(text.as_bytes()).and_then(|_| tmp.as_file().sync_all()).map_err(|e| PackageError::Io {
+            message: format!("failed to write {}: {e}", path.display()),
+        })?;
+        tmp.persist(path).map_err(|e| PackageError::Io {
             message: format!("failed to finalize {}: {e}", path.display()),
-        })
+        })?;
+        #[cfg(unix)]
+        std::fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|e| PackageError::Io {
+            message: format!("failed to sync lockfile directory {}: {e}", parent.display()),
+        })?;
+        Ok(())
     }
 }
 
@@ -542,7 +562,7 @@ mod tests {
     #[test]
     fn lockfile_round_trips_through_spar() {
         let original = lockfile_in_order(&["a", "b"]);
-        let path = Path::new("spar.package.lock.spar");
+        let path = Path::new("SparLock.spar");
         let text = original.to_spar().unwrap();
         assert!(text.starts_with("struct Lock {"));
         assert!(text.contains("\n    formatVersion: int = 1;\n    root: List<Record> ="));
@@ -554,7 +574,7 @@ mod tests {
     #[test]
     fn write_atomically_never_leaves_a_temp_file_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spar.package.lock.spar");
+        let path = dir.path().join("SparLock.spar");
         lockfile_in_order(&["a"]).write_atomically(&path).unwrap();
         assert!(path.exists());
         assert!(!path.with_extension("spar.tmp").exists());
@@ -577,7 +597,7 @@ mod tests {
 
     #[test]
     fn lockfile_rejects_non_immutable_github_identity() {
-        let path = Path::new("spar.package.lock.spar");
+        let path = Path::new("SparLock.spar");
         let source = lockfile_in_order(&["http"])
             .to_spar()
             .unwrap()

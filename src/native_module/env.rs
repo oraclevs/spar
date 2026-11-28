@@ -242,6 +242,9 @@ impl CallEnv {
             Value::Void => SparValue::void(),
             Value::Bool(b) => SparValue::bool(*b),
             Value::Int(i) => SparValue::int(*i),
+            Value::UInt(i) => SparValue::uint(*i),
+            Value::Fixed(crate::numeric::FixedValue::F32(value)) => SparValue::float(f64::from(*value)),
+            Value::Fixed(value) => SparValue::int(value.integer().expect("integer kind") as i64),
             Value::Float(f) => SparValue::float(*f),
             other => {
                 let tag = tag_of(other);
@@ -261,6 +264,9 @@ impl CallEnv {
             Value::Void => SparValue::void(),
             Value::Bool(b) => SparValue::bool(b),
             Value::Int(i) => SparValue::int(i),
+            Value::UInt(i) => SparValue::uint(i),
+            Value::Fixed(crate::numeric::FixedValue::F32(value)) => SparValue::float(f64::from(value)),
+            Value::Fixed(value) => SparValue::int(value.integer().expect("integer kind") as i64),
             Value::Float(f) => SparValue::float(f),
             other => {
                 let tag = tag_of(&other);
@@ -330,6 +336,7 @@ impl CallEnv {
             // SAFETY: tag says which union member is live.
             SPAR_TAG_BOOL => Ok(Value::Bool(unsafe { v.payload.u64_ } != 0)),
             SPAR_TAG_INT => Ok(Value::Int(unsafe { v.payload.i64_ })),
+            SPAR_TAG_UINT => Ok(Value::UInt(unsafe { v.payload.u64_ })),
             SPAR_TAG_FLOAT => Ok(Value::Float(unsafe { v.payload.f64_ })),
             _ => {
                 let index = self.slot_index(v)?;
@@ -357,6 +364,9 @@ pub(crate) fn tag_of(v: &Value) -> u32 {
         Value::Void => SPAR_TAG_VOID,
         Value::Bool(_) => SPAR_TAG_BOOL,
         Value::Int(_) => SPAR_TAG_INT,
+        Value::UInt(_) => SPAR_TAG_UINT,
+        Value::Fixed(crate::numeric::FixedValue::F32(_)) => SPAR_TAG_FLOAT,
+        Value::Fixed(_) => SPAR_TAG_INT,
         Value::Float(_) => SPAR_TAG_FLOAT,
         Value::String(_) => SPAR_TAG_STRING,
         Value::Bytes(_) => SPAR_TAG_BYTES,

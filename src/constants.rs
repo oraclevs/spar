@@ -38,6 +38,18 @@ pub fn eval(
 ) -> Result<ConfigValue, ConstError> {
     match expr {
         Expr::Literal(Literal::Int(v)) => Ok(ConfigValue::Int(*v)),
+        Expr::Literal(Literal::UInt(v)) => Ok(ConfigValue::UInt(*v)),
+        Expr::Literal(Literal::FixedInt(kind, value)) => {
+            crate::numeric::FixedValue::from_integer(*kind, i128::from(*value))
+                .map(ConfigValue::Fixed)
+                .ok_or_else(|| ConstError {
+                    message: format!("integer literal is out of range for {}", kind.name()),
+                    span: fallback.clone(),
+                })
+        }
+        Expr::Literal(Literal::FixedFloat(value)) => {
+            Ok(ConfigValue::Fixed(crate::numeric::FixedValue::F32(*value)))
+        }
         Expr::Literal(Literal::Float(v)) => Ok(ConfigValue::Float(*v)),
         Expr::Literal(Literal::Bool(v)) => Ok(ConfigValue::Bool(*v)),
         Expr::String(text) => {
@@ -62,7 +74,9 @@ pub fn eval(
                     return Ok(value);
                 }
                 return err(
-                    format!("'{name}' is not a constant, so it cannot be used in a const initializer"),
+                    format!(
+                        "'{name}' is not a constant, so it cannot be used in a const initializer"
+                    ),
                     &reference.span,
                 );
             }
@@ -72,6 +86,17 @@ pub fn eval(
             )
         }
         Expr::Unary { op, operand, span } => {
+            if let (UnOp::Neg, Expr::Literal(Literal::FixedInt(kind, value))) =
+                (op, operand.as_ref())
+            {
+                return crate::numeric::FixedValue::from_integer(*kind, -i128::from(*value))
+                    .map(ConfigValue::Fixed)
+                    .ok_or_else(|| overflow("negation", span));
+            }
+            if matches!((op, operand.as_ref()), (UnOp::Neg, Expr::Literal(Literal::UInt(value))) if *value == (1u64 << 63))
+            {
+                return Ok(ConfigValue::Int(i64::MIN));
+            }
             let value = eval(operand, lookup, span)?;
             match (op, value) {
                 (UnOp::Neg, ConfigValue::Int(v)) => v
@@ -79,8 +104,15 @@ pub fn eval(
                     .map(ConfigValue::Int)
                     .ok_or_else(|| overflow("negation", span)),
                 (UnOp::Neg, ConfigValue::Float(v)) => Ok(ConfigValue::Float(-v)),
+                (UnOp::Neg, ConfigValue::Fixed(value)) => value
+                    .checked_neg()
+                    .map(ConfigValue::Fixed)
+                    .ok_or_else(|| overflow("negation", span)),
                 (UnOp::Not, ConfigValue::Bool(v)) => Ok(ConfigValue::Bool(!v)),
-                _ => err("this unary operator does not apply to that constant's type", span),
+                _ => err(
+                    "this unary operator does not apply to that constant's type",
+                    span,
+                ),
             }
         }
         Expr::BinaryOp(op) => {
@@ -110,20 +142,74 @@ fn overflow(what: &str, span: &Span) -> ConstError {
     }
 }
 
-fn binary(op: &BinOp, lhs: ConfigValue, rhs: ConfigValue, span: &Span) -> Result<ConfigValue, ConstError> {
+fn binary(
+    op: &BinOp,
+    lhs: ConfigValue,
+    rhs: ConfigValue,
+    span: &Span,
+) -> Result<ConfigValue, ConstError> {
     use ConfigValue as V;
     let zero = || -> Result<V, ConstError> { err("division by zero in constant expression", span) };
+    if let (V::Fixed(left), V::Fixed(right)) = (&lhs, &rhs) {
+        if matches!(op, BinOp::Div | BinOp::Rem) && right.integer() == Some(0) {
+            return zero();
+        }
+        return match left.checked_binary(*op, *right) {
+            Some(crate::numeric::FixedOutcome::Number(value)) => Ok(V::Fixed(value)),
+            Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(V::Bool(value)),
+            None => err(
+                "integer overflow or invalid fixed-width operands in constant expression",
+                span,
+            ),
+        };
+    }
     Ok(match (op, lhs, rhs) {
-        (BinOp::Add, V::Int(a), V::Int(b)) => V::Int(a.checked_add(b).ok_or_else(|| overflow("addition", span))?),
-        (BinOp::Sub, V::Int(a), V::Int(b)) => V::Int(a.checked_sub(b).ok_or_else(|| overflow("subtraction", span))?),
-        (BinOp::Mul, V::Int(a), V::Int(b)) => V::Int(a.checked_mul(b).ok_or_else(|| overflow("multiplication", span))?),
+        (BinOp::Add, V::Int(a), V::Int(b)) => {
+            V::Int(a.checked_add(b).ok_or_else(|| overflow("addition", span))?)
+        }
+        (BinOp::Sub, V::Int(a), V::Int(b)) => V::Int(
+            a.checked_sub(b)
+                .ok_or_else(|| overflow("subtraction", span))?,
+        ),
+        (BinOp::Mul, V::Int(a), V::Int(b)) => V::Int(
+            a.checked_mul(b)
+                .ok_or_else(|| overflow("multiplication", span))?,
+        ),
         (BinOp::Div, V::Int(_), V::Int(0)) | (BinOp::Rem, V::Int(_), V::Int(0)) => return zero(),
-        (BinOp::Div, V::Int(a), V::Int(b)) => V::Int(a.checked_div(b).ok_or_else(|| overflow("division", span))?),
-        (BinOp::Rem, V::Int(a), V::Int(b)) => V::Int(a.checked_rem(b).ok_or_else(|| overflow("remainder", span))?),
+        (BinOp::Div, V::Int(a), V::Int(b)) => {
+            V::Int(a.checked_div(b).ok_or_else(|| overflow("division", span))?)
+        }
+        (BinOp::Rem, V::Int(a), V::Int(b)) => V::Int(
+            a.checked_rem(b)
+                .ok_or_else(|| overflow("remainder", span))?,
+        ),
+        (BinOp::Add, V::UInt(a), V::UInt(b)) => {
+            V::UInt(a.checked_add(b).ok_or_else(|| overflow("addition", span))?)
+        }
+        (BinOp::Sub, V::UInt(a), V::UInt(b)) => V::UInt(
+            a.checked_sub(b)
+                .ok_or_else(|| overflow("subtraction", span))?,
+        ),
+        (BinOp::Mul, V::UInt(a), V::UInt(b)) => V::UInt(
+            a.checked_mul(b)
+                .ok_or_else(|| overflow("multiplication", span))?,
+        ),
+        (BinOp::Div | BinOp::Rem, V::UInt(_), V::UInt(0)) => return zero(),
+        (BinOp::Div, V::UInt(a), V::UInt(b)) => {
+            V::UInt(a.checked_div(b).ok_or_else(|| overflow("division", span))?)
+        }
+        (BinOp::Rem, V::UInt(a), V::UInt(b)) => V::UInt(
+            a.checked_rem(b)
+                .ok_or_else(|| overflow("remainder", span))?,
+        ),
         (BinOp::Add, V::Float(a), V::Float(b)) => V::Float(a + b),
         (BinOp::Sub, V::Float(a), V::Float(b)) => V::Float(a - b),
         (BinOp::Mul, V::Float(a), V::Float(b)) => V::Float(a * b),
-        (BinOp::Div, V::Float(_), V::Float(b)) | (BinOp::Rem, V::Float(_), V::Float(b)) if b == 0.0 => return zero(),
+        (BinOp::Div, V::Float(_), V::Float(b)) | (BinOp::Rem, V::Float(_), V::Float(b))
+            if b == 0.0 =>
+        {
+            return zero()
+        }
         (BinOp::Div, V::Float(a), V::Float(b)) => V::Float(a / b),
         (BinOp::Rem, V::Float(a), V::Float(b)) => V::Float(a % b),
         (BinOp::Add, V::Str(a), V::Str(b)) => V::Str(a + &b),
@@ -136,20 +222,47 @@ fn binary(op: &BinOp, lhs: ConfigValue, rhs: ConfigValue, span: &Span) -> Result
         (BinOp::LtEq, a, b) => V::Bool(compare(&a, &b, span)? != std::cmp::Ordering::Greater),
         (BinOp::GtEq, a, b) => V::Bool(compare(&a, &b, span)? != std::cmp::Ordering::Less),
         (BinOp::Fallback, ..) => return err("`??` is not allowed in a const initializer", span),
-        _ => return err("operand types do not match for this constant expression", span),
+        _ => {
+            return err(
+                "operand types do not match for this constant expression",
+                span,
+            )
+        }
     })
 }
 
-fn compare(a: &ConfigValue, b: &ConfigValue, span: &Span) -> Result<std::cmp::Ordering, ConstError> {
+fn compare(
+    a: &ConfigValue,
+    b: &ConfigValue,
+    span: &Span,
+) -> Result<std::cmp::Ordering, ConstError> {
     use ConfigValue as V;
     match (a, b) {
         (V::Int(a), V::Int(b)) => Ok(a.cmp(b)),
+        (V::UInt(a), V::UInt(b)) => Ok(a.cmp(b)),
+        (V::Fixed(a), V::Fixed(b)) if a.kind() == b.kind() => {
+            if let (Some(left), Some(right)) = (a.integer(), b.integer()) {
+                Ok(left.cmp(&right))
+            } else if let (
+                crate::numeric::FixedValue::F32(left),
+                crate::numeric::FixedValue::F32(right),
+            ) = (a, b)
+            {
+                left.partial_cmp(right)
+                    .map_or_else(|| err("cannot compare NaN in a constant", span), Ok)
+            } else {
+                unreachable!()
+            }
+        }
         (V::Float(a), V::Float(b)) => a
             .partial_cmp(b)
             .map_or_else(|| err("cannot compare NaN in a constant", span), Ok),
         (V::Str(a), V::Str(b)) => Ok(a.cmp(b)),
         (V::Bool(a), V::Bool(b)) => Ok(a.cmp(b)),
-        _ => err("operand types do not match for this constant comparison", span),
+        _ => err(
+            "operand types do not match for this constant comparison",
+            span,
+        ),
     }
 }
 
@@ -314,7 +427,11 @@ impl<'a> Checker<'a> {
                     ForBinding::Value { name, .. } => {
                         scope.insert(name.clone(), None);
                     }
-                    ForBinding::Indexed { index_name, value_name, .. } => {
+                    ForBinding::Indexed {
+                        index_name,
+                        value_name,
+                        ..
+                    } => {
                         scope.insert(index_name.clone(), None);
                         scope.insert(value_name.clone(), None);
                     }

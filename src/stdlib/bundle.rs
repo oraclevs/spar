@@ -98,6 +98,7 @@ pub fn embedded_source(path: &Path) -> Option<&'static str> {
     }
     match relative.to_str()? {
         "async.spar" => Some(include_str!("../../stdlib/src/async.spar")),
+        "command.spar" => Some(include_str!("../../stdlib/src/command.spar")),
         "data.spar" => Some(include_str!("../../stdlib/src/data.spar")),
         "env.spar" => Some(include_str!("../../stdlib/src/env.spar")),
         "fs.spar" => Some(include_str!("../../stdlib/src/fs.spar")),
@@ -139,7 +140,9 @@ mod tests {
 
     #[test]
     fn imports_read_the_source_compiled_with_this_binary() {
-        for module in ["lib", "data", "fs", "io", "http", "json", "prelude"] {
+        for module in [
+            "lib", "command", "data", "fs", "io", "http", "json", "prelude",
+        ] {
             let path = source_module_path(module).unwrap();
             let embedded = embedded_source(&path).expect("bundled module must be embedded");
             assert_eq!(crate::stdlib::read_module_source(&path).unwrap(), embedded);

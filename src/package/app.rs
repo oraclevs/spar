@@ -44,8 +44,15 @@ pub fn resolve_app(
     }
 
     let searched = project
-        .map(|p| format!(" (searched project '{}' and its locked dependencies)", p.display()))
-        .unwrap_or_else(|| " (no spar.package.spar found in this directory or its parents)".to_string());
+        .map(|p| {
+            format!(
+                " (searched project '{}' and its locked dependencies)",
+                p.display()
+            )
+        })
+        .unwrap_or_else(|| {
+            " (no SparManifest.spar found in this directory or its parents)".to_string()
+        });
     Err(PackageError::NotFound {
         message: format!("no package named '{name}'{searched}"),
     })

@@ -24,7 +24,7 @@ pub(crate) fn register(registry: &mut NativeRegistry) {
         .expect("nativeText::parseSize registration must be unique");
     registry
         .register_method(NativeMethod::sync(
-            "str",
+            "string",
             "parseSize",
             SparType::Str,
             vec![],
@@ -72,7 +72,6 @@ pub(crate) fn register(registry: &mut NativeRegistry) {
             join_impl,
         ))
         .expect("nativeText::join registration must be unique");
-
 }
 
 fn register_unary(
@@ -96,7 +95,7 @@ fn register_unary(
         // functions remain available from std/text.
         registry
             .register_method(NativeMethod::sync(
-                "str",
+                "string",
                 name,
                 SparType::Str,
                 vec![],

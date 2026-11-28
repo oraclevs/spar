@@ -2,12 +2,12 @@ use spar::Shared;
 use spar::{CodecMode, StructuredFormatRegistry, Value};
 
 fn record(fields: &[(&str, Value)]) -> Value {
-    Value::Object(
-        Shared::from(fields
+    Value::Object(Shared::from(
+        fields
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
-            .collect::<indexmap::IndexMap<_, _>>()),
-    )
+            .collect::<indexmap::IndexMap<_, _>>(),
+    ))
 }
 
 #[test]
@@ -215,7 +215,15 @@ fn lines_serializer_is_strict_about_value_type() {
         b"one\n"
     );
     let error = serializer.push(&Value::Int(2)).unwrap_err().to_string();
-    assert!(error.contains("lines serializer expects str"), "{error}");
+    assert!(error.contains("lines serializer expects string"), "{error}");
+}
+
+#[test]
+fn json_rejects_non_string_map_keys() {
+    let registry = StructuredFormatRegistry::builtin();
+    let map = Value::Map(vec![(Value::Int(1), Value::String("one".into()))].into());
+    let error = registry.encode_values("json", &[map]).unwrap_err().to_string();
+    assert!(error.contains("map keys must be string"), "{error}");
 }
 
 #[test]

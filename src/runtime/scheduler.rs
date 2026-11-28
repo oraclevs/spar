@@ -75,8 +75,7 @@ impl Scheduler {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        crate::runtime_config::async_workers()
-            .unwrap_or_else(|| (cpus * 4).min(64))
+        crate::runtime_config::async_workers().unwrap_or_else(|| (cpus * 4).min(64))
     }
 
     fn ensure_workers_started(self: &Arc<Self>) {
@@ -135,10 +134,21 @@ impl Scheduler {
         context: RuntimeContext,
         call_depth: usize,
     ) -> PromiseHandle {
+        self.spawn_typed(function, arguments, Vec::new(), context, call_depth)
+    }
+
+    pub(crate) fn spawn_typed(
+        self: &Arc<Self>,
+        function: FunctionId,
+        arguments: Vec<Value>,
+        type_bindings: Vec<(String, super::RuntimeTypeBinding)>,
+        context: RuntimeContext,
+        call_depth: usize,
+    ) -> PromiseHandle {
         self.ensure_workers_started();
         let handle = {
             let mut guard = self.inner.lock().unwrap();
-            guard.spawn(function, arguments, context, call_depth)
+            guard.spawn_typed(function, arguments, type_bindings, context, call_depth)
         };
         self.changed.notify_all();
         handle
@@ -151,8 +161,16 @@ impl Scheduler {
 
     /// Completes an external promise. Returns false if it was cancelled (runtime shutdown) or
     /// already settled, in which case nothing is touched.
-    pub(crate) fn complete_external(&self, handle: PromiseHandle, result: Result<Value, RuntimeFault>) -> bool {
-        let done = self.inner.lock().unwrap().complete_if_running(handle, result);
+    pub(crate) fn complete_external(
+        &self,
+        handle: PromiseHandle,
+        result: Result<Value, RuntimeFault>,
+    ) -> bool {
+        let done = self
+            .inner
+            .lock()
+            .unwrap()
+            .complete_if_running(handle, result);
         if done {
             self.changed.notify_all();
         }
@@ -160,7 +178,10 @@ impl Scheduler {
     }
 
     pub(crate) fn is_cancelled(&self, handle: PromiseHandle) -> bool {
-        matches!(self.inner.lock().unwrap().status(handle), TaskStatus::Cancelled)
+        matches!(
+            self.inner.lock().unwrap().status(handle),
+            TaskStatus::Cancelled
+        )
     }
 
     /// Blocks until `handle`'s task is done. If it hasn't started yet, this

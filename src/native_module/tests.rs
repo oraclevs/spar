@@ -84,6 +84,46 @@ fn scalar_type_errors() {
 }
 
 #[test]
+fn full_range_unsigned_and_narrow_scalars_cross_the_opaque_abi_without_truncation() {
+    let args = [
+        Value::UInt(u64::MAX),
+        Value::Fixed(crate::numeric::FixedValue::I8(i8::MIN)),
+        Value::Fixed(crate::numeric::FixedValue::F32(0.25)),
+    ];
+    with_env(&args, |env, raw| unsafe {
+        assert_eq!(raw[0].tag, SPAR_TAG_UINT);
+        assert_eq!(raw[0].payload.u64_, u64::MAX);
+        assert_eq!(raw[1].tag, SPAR_TAG_INT);
+        assert_eq!(raw[1].payload.i64_, i8::MIN as i64);
+        assert_eq!(raw[2].tag, SPAR_TAG_FLOAT);
+        assert_eq!(raw[2].payload.f64_, 0.25);
+        let mut signed = 0;
+        assert_eq!((api_table().int_get.unwrap())(env, raw[0], &mut signed), SPAR_E_TYPE);
+    });
+    assert_eq!(std::mem::size_of::<SparValue>(), 16);
+}
+
+#[test]
+fn typed_u64_buffers_round_trip_values_above_i64_max() {
+    let api = api_table();
+    with_env(&[Value::List(vec![Value::UInt(u64::MAX)].into())], |env, args| unsafe {
+        let mut view = SparBufferView::zeroed();
+        assert_eq!((api.buffer_borrow.unwrap())(env, args[0], SPAR_DTYPE_U64, SPAR_BUFFER_READ, &mut view), SPAR_OK);
+        assert_eq!(*(view.data as *const u64), u64::MAX);
+        assert_eq!((api.buffer_release.unwrap())(env, view.borrow), SPAR_OK);
+        let mut writable = SparBufferView::zeroed();
+        let mut buffer = SparValue::void();
+        assert_eq!((api.buffer_new.unwrap())(env, SPAR_DTYPE_U64, 1, &mut writable, &mut buffer), SPAR_OK);
+        *(writable.data as *mut u64) = u64::MAX;
+        assert_eq!((api.buffer_release.unwrap())(env, writable.borrow), SPAR_OK);
+        let mut list = SparValue::void();
+        assert_eq!((api.buffer_to_list.unwrap())(env, buffer, &mut list), SPAR_OK);
+        let value = CallEnv::from_ptr(env).unwrap().value_of(&list).unwrap();
+        assert_eq!(value, &Value::List(vec![Value::UInt(u64::MAX)].into()));
+    });
+}
+
+#[test]
 fn stale_and_forged_handles_are_detected() {
     let api = api_table();
     // A handle from a finished call must not resolve in the next call, even if the slot is reused.

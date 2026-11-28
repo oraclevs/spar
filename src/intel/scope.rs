@@ -15,7 +15,7 @@ use std::collections::HashSet;
 /// Keywords valid where an expression or statement may start.
 pub const KEYWORDS: &[&str] = &[
     // declaration keywords
-    "var", "const", "export", "private", "import", "dynamic", "as", "struct", "type", "fn",
+    "var", "const", "export", "private", "use", "dynamic", "as", "struct", "type", "fn",
     "function", "schema", "task", "try", "catch", // control keywords
     "if", "else", "for", "while", "loop", "in", "break", "continue", "return",
     "mut", // literals
@@ -24,16 +24,28 @@ pub const KEYWORDS: &[&str] = &[
 
 /// Type names, offered in expression position as well.
 pub const TYPE_KEYWORDS: &[&str] = &[
-    "int", "float", "str", "bool", "Any", "Record", "List", "Map", "Option", "Result", "ShellResult",
+    "int",
+    "i64",
+    "float",
+    "f64",
+    "string",
+    "bool",
+    "Any",
+    "Record",
+    "List",
+    "Map",
+    "Option",
+    "Result",
+    "ShellResult",
 ];
 
 /// Built-in functions that need no import, with their signatures.
 pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
-    ("env", "(name: str) -> str"),
-    ("int", "(value: int | float | str) -> int"),
-    ("float", "(value: int | float | str) -> float"),
-    ("str", "(value: int | float | bool | str) -> str"),
-    ("bool", "(value: str | bool) -> bool"),
+    ("env", "(name: string) -> string"),
+    ("int", "(value: int | float | string) -> int"),
+    ("float", "(value: int | float | string) -> float"),
+    ("str", "(value: int | float | bool | string) -> string"),
+    ("bool", "(value: string | bool) -> bool"),
 ];
 
 fn is_internal_dependency_name(name: &str) -> bool {
@@ -76,7 +88,11 @@ pub fn complete_scope(req: &IntelRequest) -> Vec<IntelItem> {
 }
 
 /// [`complete_scope`] against an analysis of (a prefix of) `source`.
-pub fn complete_scope_with(analysis: &MemberAnalysis, source: &str, offset: usize) -> Vec<IntelItem> {
+pub fn complete_scope_with(
+    analysis: &MemberAnalysis,
+    source: &str,
+    offset: usize,
+) -> Vec<IntelItem> {
     scope_items(Some(analysis), source, offset)
 }
 
@@ -108,8 +124,19 @@ fn scope_items(analysis: Option<&MemberAnalysis>, source: &str, offset: usize) -
     if start > before_word.len()
         && matches!(
             previous,
-            "var" | "const" | "mut" | "fn" | "function" | "struct" | "enum" | "type" | "export" | "private"
-                | "schema" | "task" | "functionGroup"
+            "var"
+                | "const"
+                | "mut"
+                | "fn"
+                | "function"
+                | "struct"
+                | "enum"
+                | "type"
+                | "export"
+                | "private"
+                | "schema"
+                | "task"
+                | "functionGroup"
         )
     {
         return Vec::new();
@@ -140,7 +167,9 @@ fn scope_items(analysis: Option<&MemberAnalysis>, source: &str, offset: usize) -
                 continue;
             }
             let detail = match entry {
-                crate::resolver::GlobalEntry::Var { ty, .. } => Some(crate::typechecker::display_type(ty)),
+                crate::resolver::GlobalEntry::Var { ty, .. } => {
+                    Some(crate::typechecker::display_type(ty))
+                }
                 crate::resolver::GlobalEntry::Dynamic { .. } => Some("dynamic".to_string()),
             };
             push(name, IntelKind::Variable, detail, 1);
@@ -155,8 +184,15 @@ fn scope_items(analysis: Option<&MemberAnalysis>, source: &str, offset: usize) -
                 .map(|(param, ty)| format!("{param}: {}", crate::typechecker::display_type(ty)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let detail = format!("({params}) -> {}", crate::typechecker::display_type(&entry.ret));
-            let tier = if BUILTIN_FUNCTIONS.iter().any(|(builtin, _)| builtin == name) { 3 } else { 1 };
+            let detail = format!(
+                "({params}) -> {}",
+                crate::typechecker::display_type(&entry.ret)
+            );
+            let tier = if BUILTIN_FUNCTIONS.iter().any(|(builtin, _)| builtin == name) {
+                3
+            } else {
+                1
+            };
             push(name, IntelKind::Function, Some(detail), tier);
         }
         for path in symbols.structs.keys() {
@@ -222,10 +258,14 @@ mod tests {
 
     fn labels_at(text: &str) -> Vec<String> {
         let (source, offset) = marked(text);
-        complete_scope(&IntelRequest { source: &source, offset, base_dir: std::path::Path::new(".") })
-            .into_iter()
-            .map(|item| item.label)
-            .collect()
+        complete_scope(&IntelRequest {
+            source: &source,
+            offset,
+            base_dir: std::path::Path::new("."),
+        })
+        .into_iter()
+        .map(|item| item.label)
+        .collect()
     }
 
     fn has(labels: &[String], name: &str) -> bool {
@@ -233,9 +273,16 @@ mod tests {
     }
 
     #[test]
+    fn width_aliases_are_offered_as_types() {
+        let labels = labels_at("function f() -> int { return |; };");
+        assert!(has(&labels, "i64"), "{labels:?}");
+        assert!(has(&labels, "f64"), "{labels:?}");
+    }
+
+    #[test]
     fn params_locals_and_loop_bindings_are_in_scope() {
         let labels = labels_at(concat!(
-            "function g(p: int, q: str) -> int {\n",
+            "function g(p: int, q: string) -> int {\n",
             "    var loc: int = 2;\n",
             "    for item in [1, 2] {\n",
             "        var inner: int = item;\n",
@@ -283,7 +330,7 @@ mod tests {
 
     #[test]
     fn catch_binder_is_visible_in_the_handler() {
-        let labels = labels_at("function f() -> int {\n    try { var a: int = 1; } catch err {\n        var m: str = |;\n    };\n    return 0;\n};\n");
+        let labels = labels_at("function f() -> int {\n    try { var a: int = 1; } catch err {\n        var m: string = |;\n    };\n    return 0;\n};\n");
         assert!(has(&labels, "err"), "{labels:?}");
     }
 
@@ -292,16 +339,20 @@ mod tests {
         let (source, offset) = marked(concat!(
             "function f(v: int) -> int {\n",
             "    if true {\n",
-            "        var v: str = \"x\";\n",
+            "        var v: string = \"x\";\n",
             "        return |;\n",
             "    };\n",
             "    return 0;\n",
             "};\n",
         ));
-        let items = complete_scope(&IntelRequest { source: &source, offset, base_dir: std::path::Path::new(".") });
+        let items = complete_scope(&IntelRequest {
+            source: &source,
+            offset,
+            base_dir: std::path::Path::new("."),
+        });
         let hits: Vec<_> = items.iter().filter(|i| i.label == "v").collect();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].detail.as_deref(), Some("str"));
+        assert_eq!(hits[0].detail.as_deref(), Some("string"));
         assert_eq!(hits[0].sort_text.as_deref(), Some("0_v"));
     }
 
@@ -316,7 +367,10 @@ mod tests {
         assert_eq!(loc.sort_text.as_deref(), Some("0_loc"));
         assert_eq!(loc.detail.as_deref(), Some("int"));
         assert_eq!(loc.kind, IntelKind::Variable);
-        assert_eq!(items.iter().find(|i| i.label == "arg").unwrap().kind, IntelKind::Parameter);
+        assert_eq!(
+            items.iter().find(|i| i.label == "arg").unwrap().kind,
+            IntelKind::Parameter
+        );
     }
 
     #[test]
@@ -328,7 +382,9 @@ mod tests {
             "enum Color { Red; };\n",
             "|",
         ));
-        for expected in ["count", "helper", "Point", "Color", "if", "return", "_", "env"] {
+        for expected in [
+            "count", "helper", "Point", "Color", "if", "return", "_", "env",
+        ] {
             assert!(has(&labels, expected), "missing {expected}: {labels:?}");
         }
     }
@@ -376,7 +432,11 @@ mod tests {
     fn out_of_range_and_multibyte_offsets_do_not_panic() {
         let source = "var caf\u{e9}: int = 1;\n";
         for offset in [0, 8, 9, 1000] {
-            let _ = complete_scope(&IntelRequest { source, offset, base_dir: std::path::Path::new(".") });
+            let _ = complete_scope(&IntelRequest {
+                source,
+                offset,
+                base_dir: std::path::Path::new("."),
+            });
         }
     }
 
@@ -385,6 +445,9 @@ mod tests {
         let token = crate::token::Token::TypeSection;
         let tokens = vec![&token];
         let mut index = 0usize;
-        assert_eq!(super::super::chain::parse_type_tokens(&tokens, &mut index), None);
+        assert_eq!(
+            super::super::chain::parse_type_tokens(&tokens, &mut index),
+            None
+        );
     }
 }

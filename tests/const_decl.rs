@@ -5,7 +5,13 @@ fn run(source: &str) -> Result<i32, String> {
     Engine::new(CompileOptions::default())
         .execute_source(source)
         .map(|outcome| outcome.exit_status)
-        .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
 }
 
 fn errors_of(source: &str) -> String {
@@ -17,7 +23,7 @@ fn top_level_and_local_consts_compute_and_chain() {
     let source = r#"
         const MAX: int = 10 * 4 + 2;
         const limit: int = MAX - 2;
-        const label: str = "a" + "b";
+        const label: string = "a" + "b";
         const ratio: float = 7.5 % 2.0;
         const on: bool = MAX > 40 && !(limit == 0);
         fn f(n: int) -> int {
@@ -56,28 +62,64 @@ fn constants_fold_to_literal_operands_in_the_vm() {
     let source = "const base: int = 40 + 2;\nfn f(n: int) -> int { return n + base; };\nfn main() -> int { return f(n: 1); };\n";
     let program = Engine::default().compile_source(source).expect("compiles");
     let listing = program.disassemble();
-    assert!(listing.contains("AddII { dst: 1, a: 0, imm: 42 }") || listing.contains("imm: 42"), "{listing}");
+    assert!(
+        listing.contains("AddII { dst: 1, a: 0, imm: 42 }") || listing.contains("imm: 42"),
+        "{listing}"
+    );
     assert!(!listing.contains("LoadGlobal"), "{listing}");
 }
 
 #[test]
 fn const_cannot_be_assigned_or_mut() {
-    assert!(errors_of("const a: int = 1;\nfn main() -> int { a = 2; return a; };").contains("cannot assign to immutable binding 'a'"));
-    assert!(errors_of("fn main() -> int { const a: int = 1; a = 2; return a; };").contains("cannot assign to immutable binding 'a'"));
-    assert!(errors_of("const mut a: int = 1;\nfn main() -> int { return 0; };").contains("`const` bindings cannot be `mut`"));
+    assert!(
+        errors_of("const a: int = 1;\nfn main() -> int { a = 2; return a; };")
+            .contains("cannot assign to immutable binding 'a'")
+    );
+    assert!(
+        errors_of("fn main() -> int { const a: int = 1; a = 2; return a; };")
+            .contains("cannot assign to immutable binding 'a'")
+    );
+    assert!(
+        errors_of("const mut a: int = 1;\nfn main() -> int { return 0; };")
+            .contains("`const` bindings cannot be `mut`")
+    );
 }
 
 #[test]
 fn const_initializers_must_be_compile_time_constants() {
     for (body, needle) in [
-        ("fn g() -> int { return 1; };\nconst A: int = g();\nfn main() -> int { return A; };", "calls are not allowed in a const initializer"),
-        ("var z: int = 1;\nconst A: int = z;\nfn main() -> int { return A; };", "'z' is not a constant"),
-        ("const A: int = 1 / 0;\nfn main() -> int { return A; };", "division by zero in constant expression"),
-        ("const A: int = 9223372036854775807 + 1;\nfn main() -> int { return 0; };", "integer overflow in constant addition"),
-        ("const A: int = B;\nconst B: int = A;\nfn main() -> int { return 0; };", "depends on itself"),
-        ("const A: str = \"x${1}\";\nfn main() -> int { return 0; };", "interpolation is not allowed"),
-        ("fn main() -> int { var q: int = 2; const A: int = q; return A; };", "'q' is not a constant"),
-        ("const A: int;\nfn main() -> int { return 0; };", "needs an initializer"),
+        (
+            "fn g() -> int { return 1; };\nconst A: int = g();\nfn main() -> int { return A; };",
+            "calls are not allowed in a const initializer",
+        ),
+        (
+            "var z: int = 1;\nconst A: int = z;\nfn main() -> int { return A; };",
+            "'z' is not a constant",
+        ),
+        (
+            "const A: int = 1 / 0;\nfn main() -> int { return A; };",
+            "division by zero in constant expression",
+        ),
+        (
+            "const A: int = 9223372036854775807 + 1;\nfn main() -> int { return 0; };",
+            "integer overflow in constant addition",
+        ),
+        (
+            "const A: int = B;\nconst B: int = A;\nfn main() -> int { return 0; };",
+            "depends on itself",
+        ),
+        (
+            "const A: string = \"x${1}\";\nfn main() -> int { return 0; };",
+            "interpolation is not allowed",
+        ),
+        (
+            "fn main() -> int { var q: int = 2; const A: int = q; return A; };",
+            "'q' is not a constant",
+        ),
+        (
+            "const A: int;\nfn main() -> int { return 0; };",
+            "needs an initializer",
+        ),
     ] {
         let err = errors_of(body);
         assert!(err.contains(needle), "{needle}: {err}");
@@ -103,7 +145,8 @@ fn both_camel_case_and_screaming_snake_case_are_accepted_but_not_other_shapes() 
 #[test]
 fn consts_work_in_config_emit_and_loops() {
     let engine = Engine::new(CompileOptions::default());
-    let compilation = engine.emit_source("const PORT: int = 8000 + 80;\n#[emit]\nstruct Cfg { port: int = PORT; };");
+    let compilation = engine
+        .emit_source("const PORT: int = 8000 + 80;\nstruct Cfg { port: int = PORT; };\nvar sparOutput: Record = { Cfg: Cfg(); };");
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let json = spar::emit::build_emit_json(
         compilation.result.as_ref().unwrap(),
@@ -118,9 +161,18 @@ fn consts_work_in_config_emit_and_loops() {
 
 #[test]
 fn formatter_keeps_const() {
-    let source = "export const MAX: int = 1;\nconst local: str = \"a\";\n\nfn f() -> int {\n    const inner: int = 2;\n    return inner;\n};\n";
+    let source = "export const MAX: int = 1;\nconst local: string = \"a\";\n\nfn f() -> int {\n    const inner: int = 2;\n    return inner;\n};\n";
     let formatted = spar::formatter::format_source(source).unwrap();
-    assert!(formatted.contains("export const MAX: int = 1;"), "{formatted}");
-    assert!(formatted.contains("    const inner: int = 2;"), "{formatted}");
-    assert_eq!(spar::formatter::format_source(&formatted).unwrap(), formatted);
+    assert!(
+        formatted.contains("export const MAX: int = 1;"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("    const inner: int = 2;"),
+        "{formatted}"
+    );
+    assert_eq!(
+        spar::formatter::format_source(&formatted).unwrap(),
+        formatted
+    );
 }

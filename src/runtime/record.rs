@@ -81,7 +81,11 @@ impl Record {
 
     /// Inserts or replaces; a replaced key keeps its original position. The
     /// key is only converted to an `Arc<str>` when it is actually new.
-    pub fn insert<K: AsRef<str> + Into<Arc<str>>>(&mut self, key: K, value: Value) -> Option<Value> {
+    pub fn insert<K: AsRef<str> + Into<Arc<str>>>(
+        &mut self,
+        key: K,
+        value: Value,
+    ) -> Option<Value> {
         if let Some(at) = self.position(key.as_ref()) {
             return Some(std::mem::replace(&mut self.entries[at].1, value));
         }

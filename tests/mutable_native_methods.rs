@@ -93,7 +93,9 @@ fn mutable_native_method_rejects_immutable_or_rvalue_receiver() {
             "#,
         )
         .expect_err("immutable binding must reject mutable native method");
-    assert!(immutable.iter().any(|error| error.to_string().contains("mutable")));
+    assert!(immutable
+        .iter()
+        .any(|error| error.to_string().contains("mutable")));
 
     let immutable_global = engine
         .check_source(
@@ -120,5 +122,7 @@ fn mutable_native_method_rejects_immutable_or_rvalue_receiver() {
             "#,
         )
         .expect_err("temporary receiver must reject mutable native method");
-    assert!(rvalue.iter().any(|error| error.to_string().contains("mutable")));
+    assert!(rvalue
+        .iter()
+        .any(|error| error.to_string().contains("mutable")));
 }

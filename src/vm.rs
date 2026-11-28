@@ -27,17 +27,20 @@
 //!   fails with the same "maximum function call depth" error when
 //!   `d >= MAX_CALL_DEPTH`.
 
-use crate::ast::SparType;
+use crate::ast::{BinOp, SparType};
 use crate::compiled::{
     CompiledExpression, CompiledFunction, CompiledStatement, FunctionId, TypedOperation,
 };
 use crate::error::{Span, SparError};
 use crate::evaluator::ConfigValue;
+use crate::numeric::{FixedKind, FixedOutcome, FixedValue};
 use crate::recursion::MAX_CALL_DEPTH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Prim {
     Int,
+    UInt,
+    Fixed(FixedKind),
     Float,
     Bool,
     Void,
@@ -47,6 +50,8 @@ impl Prim {
     fn of(ty: &SparType) -> Option<Prim> {
         match ty {
             SparType::Int => Some(Prim::Int),
+            SparType::UInt => Some(Prim::UInt),
+            SparType::Fixed(kind) => Some(Prim::Fixed(*kind)),
             SparType::Float => Some(Prim::Float),
             SparType::Bool => Some(Prim::Bool),
             SparType::Void => Some(Prim::Void),
@@ -63,6 +68,14 @@ pub(crate) enum Op {
         dst: Reg,
         value: i64,
     },
+    ConstU {
+        dst: Reg,
+        value: u64,
+    },
+    ConstFixed {
+        dst: Reg,
+        value: FixedValue,
+    },
     ConstF {
         dst: Reg,
         bits: u64,
@@ -70,6 +83,24 @@ pub(crate) enum Op {
     Move {
         dst: Reg,
         src: Reg,
+    },
+    BinaryU {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        operation: BinOp,
+    },
+    BinaryFixed {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        kind: FixedKind,
+        operation: BinOp,
+    },
+    NegFixed {
+        dst: Reg,
+        a: Reg,
+        kind: FixedKind,
     },
     AddI {
         dst: Reg,
@@ -924,6 +955,12 @@ impl<'a> Lowerer<'a> {
                     ConfigValue::Int(value) => {
                         self.emit(Op::ConstI { dst, value: *value }, None);
                     }
+                    ConfigValue::UInt(value) => {
+                        self.emit(Op::ConstU { dst, value: *value }, None);
+                    }
+                    ConfigValue::Fixed(value) => {
+                        self.emit(Op::ConstFixed { dst, value: *value }, None);
+                    }
                     ConfigValue::Float(value) => {
                         self.emit(
                             Op::ConstF {
@@ -954,9 +991,13 @@ impl<'a> Lowerer<'a> {
             CompiledExpression::DirectCall {
                 function,
                 arguments,
+                type_bindings,
                 span,
                 ..
             } => {
+                if !type_bindings.is_empty() {
+                    return self.no("generic call requires runtime type bindings");
+                }
                 let callee = self.by_id.get(function.0 as usize).copied().flatten()?;
                 if !self
                     .eligible
@@ -1040,7 +1081,27 @@ impl<'a> Lowerer<'a> {
                 self.emit(op, Some(span));
                 Some(dst)
             }
+            (T::FixedNeg(kind), [operand]) => {
+                let a = self.expr(operand, None)?;
+                let dst = want.unwrap_or_else(|| self.temp());
+                self.emit(Op::NegFixed { dst, a, kind }, Some(span));
+                Some(dst)
+            }
             (_, [left, right]) => {
+                if let T::UInt(operation) = operation {
+                    let a = self.expr(left, None)?;
+                    let b = self.expr(right, None)?;
+                    let dst = want.unwrap_or_else(|| self.temp());
+                    self.emit(Op::BinaryU { dst, a, b, operation }, Some(span));
+                    return Some(dst);
+                }
+                if let T::Fixed(kind, operation) = operation {
+                    let a = self.expr(left, None)?;
+                    let b = self.expr(right, None)?;
+                    let dst = want.unwrap_or_else(|| self.temp());
+                    self.emit(Op::BinaryFixed { dst, a, b, kind, operation }, Some(span));
+                    return Some(dst);
+                }
                 // Immediate forms for `int op constant`.
                 if let CompiledExpression::Constant(ConfigValue::Int(imm), _) = right {
                     let imm = *imm;
@@ -1146,6 +1207,8 @@ fn expr_kind(e: &CompiledExpression) -> &'static str {
         E::Field { .. } => "field access",
         E::Interpolation(..) => "string interpolation",
         E::Comprehension { .. } => "comprehension",
+        E::Match { .. } => "match",
+        E::Variant { .. } => "enum variant constructor",
         E::Shell(_)
         | E::MixedShell(_)
         | E::ShellProgram { .. }
@@ -1336,52 +1399,161 @@ impl VmProgram {
         loop {
             match current.code[ip] {
                 Op::ConstI { dst, value } => set!(dst, value as u64),
+                Op::ConstU { dst, value } => set!(dst, value),
+                Op::ConstFixed { dst, value } => set!(dst, value.bits()),
                 Op::ConstF { dst, bits } => set!(dst, bits),
                 Op::Move { dst, src } => set!(dst, r!(src)),
+                Op::BinaryU { dst, a, b, operation } => {
+                    let left = r!(a);
+                    let right = r!(b);
+                    let value = match operation {
+                        BinOp::Add => left.checked_add(right),
+                        BinOp::Sub => left.checked_sub(right),
+                        BinOp::Mul => left.checked_mul(right),
+                        BinOp::Div => left.checked_div(right),
+                        BinOp::Rem => left.checked_rem(right),
+                        BinOp::Eq => Some(u64::from(left == right)),
+                        BinOp::NotEq => Some(u64::from(left != right)),
+                        BinOp::Lt => Some(u64::from(left < right)),
+                        BinOp::Gt => Some(u64::from(left > right)),
+                        BinOp::LtEq => Some(u64::from(left <= right)),
+                        BinOp::GtEq => Some(u64::from(left >= right)),
+                        _ => unreachable!("the lowerer only emits supported u64 operations"),
+                    };
+                    let Some(value) = value else {
+                        let error = if right == 0 && matches!(operation, BinOp::Div | BinOp::Rem) {
+                            division_by_zero(&current.spans[ip])
+                        } else {
+                            overflow(&current.spans[ip], overflow_what(&current.code[ip]))
+                        };
+                        return Err(self.trace_from(error, function, frames));
+                    };
+                    set!(dst, value);
+                }
+                Op::BinaryFixed { dst, a, b, kind, operation } => {
+                    let left = FixedValue::from_bits(kind, r!(a));
+                    let right = FixedValue::from_bits(kind, r!(b));
+                    let value = match left.checked_binary(operation, right) {
+                        Some(FixedOutcome::Number(value)) => value.bits(),
+                        Some(FixedOutcome::Bool(value)) => u64::from(value),
+                        None => {
+                            let error = if matches!(operation, BinOp::Div | BinOp::Rem)
+                                && (right.integer() == Some(0) || matches!(right, FixedValue::F32(0.0))) {
+                                division_by_zero(&current.spans[ip])
+                            } else {
+                                overflow(&current.spans[ip], "fixed-width arithmetic")
+                            };
+                            return Err(self.trace_from(error, function, frames));
+                        }
+                    };
+                    set!(dst, value);
+                }
+                Op::NegFixed { dst, a, kind } => {
+                    let value = FixedValue::from_bits(kind, r!(a)).checked_neg().ok_or_else(|| {
+                        self.trace_from(overflow(&current.spans[ip], "negation"), function, frames)
+                    })?;
+                    set!(dst, value.bits());
+                }
                 Op::AddI { dst, a, b } => match i!(a).checked_add(i!(b)) {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "addition"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "addition"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::SubI { dst, a, b } => match i!(a).checked_sub(i!(b)) {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "subtraction"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "subtraction"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::MulI { dst, a, b } => match i!(a).checked_mul(i!(b)) {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "multiplication"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "multiplication"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::DivI { dst, a, b, at } => {
                     let divisor = i!(b);
                     if divisor == 0 {
-                        return Err(self.trace_from(division_by_zero(&current.spans[at as usize]), function, frames));
+                        return Err(self.trace_from(
+                            division_by_zero(&current.spans[at as usize]),
+                            function,
+                            frames,
+                        ));
                     }
                     match i!(a).checked_div(divisor) {
                         Some(v) => set!(dst, v as u64),
-                        None => return Err(self.trace_from(overflow(&current.spans[ip], "division"), function, frames)),
+                        None => {
+                            return Err(self.trace_from(
+                                overflow(&current.spans[ip], "division"),
+                                function,
+                                frames,
+                            ))
+                        }
                     }
                 }
                 Op::RemI { dst, a, b, at } => {
                     let divisor = i!(b);
                     if divisor == 0 {
-                        return Err(self.trace_from(division_by_zero(&current.spans[at as usize]), function, frames));
+                        return Err(self.trace_from(
+                            division_by_zero(&current.spans[at as usize]),
+                            function,
+                            frames,
+                        ));
                     }
                     match i!(a).checked_rem(divisor) {
                         Some(v) => set!(dst, v as u64),
-                        None => return Err(self.trace_from(overflow(&current.spans[ip], "remainder"), function, frames)),
+                        None => {
+                            return Err(self.trace_from(
+                                overflow(&current.spans[ip], "remainder"),
+                                function,
+                                frames,
+                            ))
+                        }
                     }
                 }
                 Op::AddII { dst, a, imm } => match i!(a).checked_add(imm) {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "addition"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "addition"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::SubII { dst, a, imm } => match i!(a).checked_sub(imm) {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "subtraction"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "subtraction"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::IncI { reg } => set!(reg, (i!(reg).wrapping_add(1)) as u64),
                 Op::NegI { dst, a } => match i!(a).checked_neg() {
                     Some(v) => set!(dst, v as u64),
-                    None => return Err(self.trace_from(overflow(&current.spans[ip], "negation"), function, frames)),
+                    None => {
+                        return Err(self.trace_from(
+                            overflow(&current.spans[ip], "negation"),
+                            function,
+                            frames,
+                        ))
+                    }
                 },
                 Op::EqI { dst, a, b } => set!(dst, (i!(a) == i!(b)) as u64),
                 Op::NeI { dst, a, b } => set!(dst, (i!(a) != i!(b)) as u64),
@@ -1401,14 +1573,22 @@ impl VmProgram {
                 Op::DivF { dst, a, b, at } => {
                     let divisor = f!(b);
                     if divisor == 0.0 {
-                        return Err(self.trace_from(division_by_zero(&current.spans[at as usize]), function, frames));
+                        return Err(self.trace_from(
+                            division_by_zero(&current.spans[at as usize]),
+                            function,
+                            frames,
+                        ));
                     }
                     set!(dst, (f!(a) / divisor).to_bits())
                 }
                 Op::RemF { dst, a, b, at } => {
                     let divisor = f!(b);
                     if divisor == 0.0 {
-                        return Err(self.trace_from(division_by_zero(&current.spans[at as usize]), function, frames));
+                        return Err(self.trace_from(
+                            division_by_zero(&current.spans[at as usize]),
+                            function,
+                            frames,
+                        ));
                     }
                     set!(dst, (f!(a) % divisor).to_bits())
                 }
@@ -1585,6 +1765,11 @@ fn depth_error() -> SparError {
 /// Operation name for an overflow reported by the native backend.
 fn overflow_what(op: &Op) -> &'static str {
     match op {
+        Op::BinaryU { operation: BinOp::Add, .. } => "addition",
+        Op::BinaryU { operation: BinOp::Sub, .. } => "subtraction",
+        Op::BinaryU { operation: BinOp::Mul, .. } => "multiplication",
+        Op::BinaryU { operation: BinOp::Div, .. } => "division",
+        Op::BinaryU { operation: BinOp::Rem, .. } => "remainder",
         Op::AddI { .. } | Op::AddII { .. } => "addition",
         Op::SubI { .. } | Op::SubII { .. } => "subtraction",
         Op::MulI { .. } => "multiplication",

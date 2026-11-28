@@ -10,6 +10,19 @@ fn eval_src(src: &str) -> crate::evaluator::EvalResult {
         .unwrap()
 }
 
+fn output_struct<'a>(
+    result: &'a crate::evaluator::EvalResult,
+    name: &str,
+) -> &'a indexmap::IndexMap<String, crate::evaluator::ConfigValue> {
+    let crate::evaluator::ConfigValue::Object(root) = &result.globals["sparOutput"] else {
+        panic!("expected output root")
+    };
+    let crate::evaluator::ConfigValue::Object(fields) = &root[name] else {
+        panic!("expected struct value")
+    };
+    fields
+}
+
 /// Like `eval_src`, but runs the full `Engine` pipeline (which splices in
 /// the Spar-written prelude — `some`/`none`/`print`/... — before resolving)
 /// instead of the bare lex/parse/resolve/typecheck/eval chain above. Needed
@@ -25,8 +38,8 @@ fn eval_src_with_prelude(src: &str) -> crate::evaluator::EvalResult {
 #[test]
 fn eval_function_returning_str() {
     let src = r#"
-        function greet(name: str) -> str { return name; };
-        var result: str = greet(name: "world");
+        function greet(name: string) -> string { return name; };
+        var result: string = greet(name: "world");
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -39,7 +52,7 @@ fn eval_function_returning_str() {
 fn eval_indexed_for_uses_zero_based_int_index() {
     let result = eval_src(
         r#"
-        function secondIndex(values: [str]) -> int {
+        function secondIndex(values: [string]) -> int {
             for (index, value) in values {
                 if value == "second" { return index; }
             }
@@ -79,12 +92,12 @@ fn evaluator_executes_module_if_and_for_statements() {
 fn nested_block_shadowing_does_not_replace_outer_local() {
     let result = eval_src(
         r#"
-        function value() -> str {
-            var name: str = "outside";
-            if true { var name: str = "inside"; }
+        function value() -> string {
+            var name: string = "outside";
+            if true { var name: string = "inside"; }
             return name;
         };
-        var result: str = value();
+        var result: string = value();
         "#,
     );
     assert_eq!(
@@ -170,10 +183,10 @@ fn void_function_bare_return_exits_early_and_call_statement_executes_side_effect
 #[test]
 fn eval_function_parameter_default_and_explicit_override() {
     let src = r#"
-        var defaultName: str = "world";
-        function greet(name: str = defaultName) -> str { return name; };
-        var implicit: str = greet();
-        var explicit: str = greet(name: "Spar");
+        var defaultName: string = "world";
+        function greet(name: string = defaultName) -> string { return name; };
+        var implicit: string = greet();
+        var explicit: string = greet(name: "Spar");
     "#;
     let result = eval_src(src);
     assert_eq!(
@@ -189,15 +202,18 @@ fn eval_function_parameter_default_and_explicit_override() {
 #[test]
 fn eval_function_returning_named_struct() {
     let src = r#"
-        struct Conf { host: str; };
-        function makeConf(host: str) -> Conf { return Conf(host: host); };
+        struct Conf { host: string; };
+        function makeConf(host: string) -> Conf { return Conf(host: host); };
         var conf: Conf = makeConf(host: "localhost");
     "#;
     let r = eval_src(src);
     let crate::evaluator::ConfigValue::Object(conf) = &r.globals["conf"] else {
         panic!("expected named struct value")
     };
-    assert_eq!(conf["host"], crate::evaluator::ConfigValue::Str("localhost".into()));
+    assert_eq!(
+        conf["host"],
+        crate::evaluator::ConfigValue::Str("localhost".into())
+    );
 }
 
 #[test]
@@ -234,10 +250,10 @@ fn eval_comprehension() {
 #[test]
 fn eval_function_with_if_else() {
     let src = r#"
-        function choose(flag: bool) -> str {
+        function choose(flag: bool) -> string {
             if flag { return "yes"; } else { return "no"; }
         };
-        var result: str = choose(flag: true);
+        var result: string = choose(flag: true);
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -311,7 +327,8 @@ fn conversion_float_to_int() {
 
 #[test]
 fn conversion_int_to_str() {
-    let src = r#"function f(x: int) -> str { return str(value: x); }; var s: str = f(x: 42);"#;
+    let src =
+        r#"function f(x: int) -> string { return string(value: x); }; var s: string = f(x: 42);"#;
     let r = eval_src(src);
     assert_eq!(
         r.globals["s"],
@@ -321,7 +338,7 @@ fn conversion_int_to_str() {
 
 #[test]
 fn list_index_basic() {
-    let src = r#"var names: [str] = ["dev", "staging", "prod"]; var first: str = names[0];"#;
+    let src = r#"var names: [string] = ["dev", "staging", "prod"]; var first: string = names[0];"#;
     let r = eval_src(src);
     assert_eq!(
         r.globals["first"],
@@ -331,16 +348,27 @@ fn list_index_basic() {
 
 #[test]
 fn spread_named_struct_fields() {
-    let result = eval_src(r#"struct Defaults { tier: str = "free"; }; var app: Record = { ...Defaults(); limit: 500; };"#);
-    let crate::evaluator::ConfigValue::Object(app) = &result.globals["app"] else { panic!("expected record"); };
+    let result = eval_src(
+        r#"struct Defaults { tier: string = "free"; }; var app: Record = { ...Defaults(); limit: 500; };"#,
+    );
+    let crate::evaluator::ConfigValue::Object(app) = &result.globals["app"] else {
+        panic!("expected record");
+    };
     assert_eq!(app["limit"], crate::evaluator::ConfigValue::Int(500));
 }
 
 #[test]
 fn spread_named_struct_explicit_field_overrides() {
-    let result = eval_src(r#"struct Defaults { env: str = "dev"; }; var app: Record = { ...Defaults(); env: "prod"; };"#);
-    let crate::evaluator::ConfigValue::Object(app) = &result.globals["app"] else { panic!("expected record"); };
-    assert_eq!(app["env"], crate::evaluator::ConfigValue::Str("prod".into()));
+    let result = eval_src(
+        r#"struct Defaults { env: string = "dev"; }; var app: Record = { ...Defaults(); env: "prod"; };"#,
+    );
+    let crate::evaluator::ConfigValue::Object(app) = &result.globals["app"] else {
+        panic!("expected record");
+    };
+    assert_eq!(
+        app["env"],
+        crate::evaluator::ConfigValue::Str("prod".into())
+    );
 }
 
 #[test]
@@ -358,15 +386,16 @@ fn eval_dep_ordered_globals() {
 fn eval_multiple_sections_same_prefix() {
     // Both [Server] and [Server.Prod] (nested) must be evaluated
     let src = r#"
-        #[emit] struct Server {
-            host: str = "0.0.0.0";
+        struct Server {
+            host: string = "0.0.0.0";
             prod: Record = {
                 host: "prod.example.com";
             };
         };
+        var sparOutput: Record = { Server: Server(); };
     "#;
     let r = eval_src(src);
-    let server = &r.structs[&vec!["Server".to_string()]];
+    let server = output_struct(&r, "Server");
     assert_eq!(
         server["host"],
         crate::evaluator::ConfigValue::Str("0.0.0.0".into())
@@ -402,11 +431,11 @@ fn for_loop_early_return_finds_first_match() {
 fn for_loop_no_match_falls_through_to_next_stmt() {
     // Loop body condition never fires → falls through to return after loop
     let src = r#"
-        function f(nums: [int]) -> str {
+        function f(nums: [int]) -> string {
             for n in nums { if n < -999 { return "found"; } }
             return "not found";
         };
-        var result: str = f(nums: [1, 2, 3]);
+        var result: string = f(nums: [1, 2, 3]);
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -418,14 +447,14 @@ fn for_loop_no_match_falls_through_to_next_stmt() {
 #[test]
 fn for_loop_return_propagates_out() {
     let src = r#"
-        function summarize(nums: [int]) -> str {
+        function summarize(nums: [int]) -> string {
             for n in nums {
                 if n < 0 { return "found a negative"; }
             }
             return "all non-negative";
         };
-        var a: str = summarize(nums: [4, 9, -2, 7]);
-        var b: str = summarize(nums: [1, 2, 3]);
+        var a: string = summarize(nums: [4, 9, -2, 7]);
+        var b: string = summarize(nums: [1, 2, 3]);
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -443,8 +472,8 @@ fn bool_type_in_returned_named_struct_evaluates() {
     let src = r#"
         struct BuildResult {
             error: bool;
-            version: Option<str> = none();
-            message: Option<str> = none();
+            version: Option<string> = none();
+            message: Option<string> = none();
         };
         function builderFunc(major: int) -> BuildResult {
             if major <= 0 { return BuildResult(error: true, message: some(value: "bad")); }
@@ -471,13 +500,15 @@ fn private_function_callable_within_same_file() {
 
 #[test]
 fn rejects_same_section_qualified_self_reference() {
-    assert!(crate::Engine::default().check_source(r#"struct A { a1: str = "hi"; a2: str = A.a1; };"#).is_err());
+    assert!(crate::Engine::default()
+        .check_source(r#"struct A { a1: string = "hi"; a2: string = A.a1; };"#)
+        .is_err());
 }
 
 #[test]
 fn eval_cross_section_nested_to_nested_reference() {
     let src = r#"
-        #[emit] struct X {
+        struct X {
             nested: Record = {
                 v: Y().inner.val;
             };
@@ -487,12 +518,13 @@ fn eval_cross_section_nested_to_nested_reference() {
                 val: "target";
             };
         };
+        var sparOutput: Record = { X: X(); };
     "#;
     // Run several times: before the fix this flakes because evaluation
     // order between X and Y is decided by HashMap iteration order.
     for _ in 0..20 {
         let r = eval_src(src);
-        let x = &r.structs[&vec!["X".to_string()]];
+        let x = output_struct(&r, "X");
         let crate::evaluator::ConfigValue::Object(nested) = &x["nested"] else {
             panic!("expected nested record")
         };
@@ -506,7 +538,7 @@ fn eval_cross_section_nested_to_nested_reference() {
 #[test]
 fn eval_genuine_nested_cycle_reports_cyclic_error_not_overflow() {
     let src = r#"
-        #[emit] struct X {
+        struct X {
             nested: Record = {
                 v: Y().inner.val;
             };
@@ -516,6 +548,7 @@ fn eval_genuine_nested_cycle_reports_cyclic_error_not_overflow() {
                 val: X().nested.v;
             };
         };
+        var sparOutput: Record = { X: X(); };
     "#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
@@ -554,53 +587,72 @@ fn eval_self_reference_multi_level_nesting() {
 
 #[test]
 fn rejects_self_reference_direct_child_field() {
-    assert!(crate::Engine::default().check_source(r#"struct A { a1: str = "hi"; a2: str = self.a1; };"#).is_err());
+    assert!(crate::Engine::default()
+        .check_source(r#"struct A { a1: string = "hi"; a2: string = self.a1; };"#)
+        .is_err());
 }
 
 #[test]
 fn eval_named_struct_inside_nested_field() {
     let src = r#"
-        struct EnvironmentType { nodeEnv: str; port: str; };
-        #[emit] struct Api {
-            image: str = "my-api";
+        struct EnvironmentType { nodeEnv: string; port: string; };
+        struct Api {
+            image: string = "my-api";
             environment: EnvironmentType = EnvironmentType(nodeEnv: "production", port: "3000");
         };
+        var sparOutput: Record = { Api: Api(); };
     "#;
     let r = eval_src(src);
-    let api = r.structs.get(&vec!["Api".to_string()]).expect("Api must be materialized");
+    let api = output_struct(&r, "Api");
     let crate::evaluator::ConfigValue::Object(nested) = &api["environment"] else {
         panic!("nested named struct must be materialized")
     };
-    assert_eq!(nested["nodeEnv"], crate::evaluator::ConfigValue::Str("production".into()));
-    assert_eq!(nested["port"], crate::evaluator::ConfigValue::Str("3000".into()));
+    assert_eq!(
+        nested["nodeEnv"],
+        crate::evaluator::ConfigValue::Str("production".into())
+    );
+    assert_eq!(
+        nested["port"],
+        crate::evaluator::ConfigValue::Str("3000".into())
+    );
 }
 
 #[test]
 fn eval_nested_named_struct_ordering_is_deterministic() {
     let src = r#"
-        struct EnvironmentType { nodeEnv: str; port: str; };
-        #[emit] struct Api {
-            image: str = "my-api";
+        struct EnvironmentType { nodeEnv: string; port: string; };
+        struct Api {
+            image: string = "my-api";
             environment: EnvironmentType = EnvironmentType(nodeEnv: "production", port: "3000");
         };
+        var sparOutput: Record = { Api: Api(); };
     "#;
     for _ in 0..20 {
         let r = eval_src(src);
-        let api = r.structs.get(&vec!["Api".to_string()]).expect("Api must be materialized");
+        let api = output_struct(&r, "Api");
         let crate::evaluator::ConfigValue::Object(nested) = &api["environment"] else {
             panic!("nested environment struct")
         };
-        assert_eq!(nested["nodeEnv"], crate::evaluator::ConfigValue::Str("production".into()));
-        assert_eq!(nested["port"], crate::evaluator::ConfigValue::Str("3000".into()));
+        assert_eq!(
+            nested["nodeEnv"],
+            crate::evaluator::ConfigValue::Str("production".into())
+        );
+        assert_eq!(
+            nested["port"],
+            crate::evaluator::ConfigValue::Str("3000".into())
+        );
     }
 }
 
 #[test]
 fn named_struct_constructor_evaluates_to_struct_config_value() {
-    let src = "struct Leaf { name: str; };\nvar x: Leaf = Leaf(name: \"a\");\n";
+    let src = "struct Leaf { name: string; };\nvar x: Leaf = Leaf(name: \"a\");\n";
     let r = eval_src(src);
     let crate::evaluator::ConfigValue::Object(map) = &r.globals["x"] else {
-        panic!("expected named struct ConfigValue, got {:?}", r.globals["x"])
+        panic!(
+            "expected named struct ConfigValue, got {:?}",
+            r.globals["x"]
+        )
     };
     assert_eq!(map["name"], crate::evaluator::ConfigValue::Str("a".into()));
 }
@@ -608,7 +660,7 @@ fn named_struct_constructor_evaluates_to_struct_config_value() {
 #[test]
 fn list_of_named_structs_evaluates_to_list_of_struct_config_values() {
     let src = r#"
-        struct Leaf { name: str; };
+        struct Leaf { name: string; };
         var xs: List<Leaf> = [Leaf(name: "a"), Leaf(name: "b")];
     "#;
     let r = eval_src(src);
@@ -619,7 +671,10 @@ fn list_of_named_structs_evaluates_to_list_of_struct_config_values() {
     let crate::evaluator::ConfigValue::Object(first) = &items[0] else {
         panic!("expected named struct element")
     };
-    assert_eq!(first["name"], crate::evaluator::ConfigValue::Str("a".into()));
+    assert_eq!(
+        first["name"],
+        crate::evaluator::ConfigValue::Str("a".into())
+    );
 }
 
 #[test]
@@ -635,15 +690,15 @@ fn enum_variant_evaluates_to_bare_string() {
 #[test]
 fn eval_named_field_access_on_loop_var() {
     let src = r#"
-        struct Human{ name: str; age: int; };
-        function looper(people: [Human]) -> str {
+        struct Human{ name: string; age: int; };
+        function looper(people: [Human]) -> string {
             for person in people {
                 return person.name;
             }
             return "none";
         };
         var people: [Human] = [Human(name: "jude", age: 5)];
-        var result: str = looper(people: people);
+        var result: string = looper(people: people);
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -655,9 +710,9 @@ fn eval_named_field_access_on_loop_var() {
 #[test]
 fn eval_named_field_access_on_global_var() {
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         var person: Human = Human(name: "Mike", age: 5);
-        var pname: str = person.name;
+        var pname: string = person.name;
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -672,7 +727,7 @@ fn eval_original_bug_report_repro() {
     // (docs/superpowers/specs/2026-08-26-functiongroup-and-named-field-access-design.md,
     // Part B), minus the unrelated `print` builtin finding.
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
 
         function looper(people: [Human]) -> int {
             for person in people {
@@ -739,13 +794,13 @@ fn eval_function_group_design_doc_example() {
             private function semantic(hor: float, vet: float) -> [int] { return [1, 2, 3, 5]; }
         };
 
-        #[emit] struct MainCont {
+        struct MainCont {
             padding: [int] = EdgeInsect::only();
         };
+        var sparOutput: Record = { MainCont: MainCont(); };
     "#;
     let r = eval_src(src);
-    let path = vec!["MainCont".to_string()];
-    let padding = r.structs[&path]["padding"].clone();
+    let padding = output_struct(&r, "MainCont")["padding"].clone();
     match padding {
         crate::evaluator::ConfigValue::List(items) => {
             assert_eq!(items.len(), 4);
@@ -774,7 +829,7 @@ fn eval_cross_file_function_group_call() {
     .unwrap();
 
     let src = r#"
-        import "shared.spar" as shared;
+        use mod shared as shared;
         var result: int = shared::EdgeInsect::only();
     "#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
@@ -820,7 +875,7 @@ fn eval_cross_file_function_group_call_with_defaulted_arg() {
     .unwrap();
 
     let src = r#"
-        import "shared.spar" as shared;
+        use mod shared as shared;
         var result: int = shared::EdgeInsect::only();
     "#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
@@ -862,7 +917,7 @@ fn eval_cross_file_private_function_group_not_exported() {
     .unwrap();
 
     let src = r#"
-        import "shared.spar" as shared;
+        use mod shared as shared;
         var result: int = shared::Hidden::f();
     "#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
@@ -882,15 +937,15 @@ fn eval_cross_file_private_function_group_not_exported() {
 #[test]
 fn eval_dot_field_access_on_loop_var() {
     let src = r#"
-        struct Human{ name: str; age: int; };
-        function looper(people: [Human]) -> str {
+        struct Human{ name: string; age: int; };
+        function looper(people: [Human]) -> string {
             for person in people {
                 return person.name;
             }
             return "none";
         };
         var people: [Human] = [Human(name: "jude", age: 5)];
-        var result: str = looper(people: people);
+        var result: string = looper(people: people);
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -902,9 +957,9 @@ fn eval_dot_field_access_on_loop_var() {
 #[test]
 fn eval_dot_field_access_after_index() {
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         var people: [Human] = [Human(name: "jude", age: 5)];
-        var result: str = people[0].name;
+        var result: string = people[0].name;
     "#;
     let r = eval_src(src);
     assert_eq!(
@@ -915,7 +970,11 @@ fn eval_dot_field_access_after_index() {
 
 #[test]
 fn rejects_self_dot_field_access() {
-    assert!(crate::Engine::default().check_source(r#"struct Server { port: int = 8080; display: str = "port-${self.port}"; };"#).is_err());
+    assert!(crate::Engine::default()
+        .check_source(
+            r#"struct Server { port: int = 8080; display: string = "port-${self.port}"; };"#
+        )
+        .is_err());
 }
 
 #[test]
@@ -924,7 +983,7 @@ fn eval_original_bug_report_repro_with_dot_syntax() {
     // new dot syntax — confirms the whole pipeline still produces the
     // same result under the new grammar.
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         function looper(people: [Human]) -> int {
             for person in people {
                 if person.name == "jude" {
@@ -999,7 +1058,7 @@ fn eval_shell_plus_shell_composes_in_order() {
 fn deferred_shell_interpolation_uses_module_variables() {
     let result = eval_src(
         r#"
-        var name: str = "OCC";
+        var name: string = "OCC";
         var plan: __shell = __shell { echo "Hello ${name}"; };
         "#,
     );
@@ -1017,7 +1076,7 @@ fn deferred_shell_interpolation_uses_module_variables() {
 fn shell_returning_function_interpolates_named_argument() {
     let result = eval_src(
         r#"
-        function greet(name: str) -> __shell {
+        function greet(name: string) -> __shell {
             return __shell { echo "Hello ${name}"; };
         };
         var plan: __shell = greet(name: "OCC");
@@ -1071,9 +1130,9 @@ fn record_as_list_bridges_a_nested_json_array_field() {
     let program = crate::Engine::default()
         .compile_source(
             r#"
-            import pkg { parse } from "std/json";
+            use pkg std::json::{ parse };
             async function main() -> int {
-                var raw: str = "{\"verses\":[{\"book\":\"John\"},{\"book\":\"Mark\"}]}";
+                var raw: string = "{\"verses\":[{\"book\":\"John\"},{\"book\":\"Mark\"}]}";
                 var parsed: Record = parse<Record>(text: raw);
                 var verses: List<Record> = parsed.verses.asList();
                 return len(value: verses);
@@ -1090,9 +1149,9 @@ fn record_as_list_rejects_a_non_list_field() {
     let program = crate::Engine::default()
         .compile_source(
             r#"
-            import pkg { parse } from "std/json";
+            use pkg std::json::{ parse };
             async function main() -> int {
-                var raw: str = "{\"verses\":\"not a list\"}";
+                var raw: string = "{\"verses\":\"not a list\"}";
                 var parsed: Record = parse<Record>(text: raw);
                 var verses: List<Record> = parsed.verses.asList();
                 return len(value: verses);
@@ -1112,20 +1171,26 @@ fn record_as_list_rejects_a_non_list_field() {
 #[cfg(not(target_arch = "wasm32"))]
 fn eval_recursion_supports_one_thousand_calls() {
     let result = eval_src("function count(n: int) -> int { if n == 0 { return 0; } return 1 + count(n: n - 1); }; var result: int = count(n: 999);");
-    assert_eq!(result.globals["result"], crate::evaluator::ConfigValue::Int(999));
+    assert_eq!(
+        result.globals["result"],
+        crate::evaluator::ConfigValue::Int(999)
+    );
 }
 
 #[test]
 fn eval_tilde_statement_runs_in_evaluator_tier() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("eval.txt");
-    let src = format!(r#"
+    let src = format!(
+        r#"
         function f() -> int {{
             ~ echo ev > "{}";
             return 1;
         }};
         export var r: int = f();
-    "#, marker.display());
+    "#,
+        marker.display()
+    );
     eval_src(&src);
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ev\n");
 }

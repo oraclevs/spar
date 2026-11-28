@@ -6,10 +6,10 @@ function paddingAll(all: int) -> List<int> {
     return [all, all, all, all];
 };
 
-function colorWithAlpha(color: str, alpha: float) -> str {
+function colorWithAlpha(color: string, alpha: float) -> string {
     return color;
 };
 
 export struct Colors {
-    red: str = "red";
+    red: string = "red";
 };

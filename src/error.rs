@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -35,7 +35,7 @@ impl Span {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StackFrame {
     pub function: String,
     pub location: Span,
@@ -43,7 +43,7 @@ pub struct StackFrame {
 
 /// Standard stack trace. Frames are innermost first; `pending_call` is the
 /// call span the next frame will use as its location.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StackTrace {
     pub frames: Vec<StackFrame>,
     pub pending_call: Option<Span>,
@@ -108,7 +108,7 @@ impl StackTrace {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TracedError {
     pub error: SparError,
     pub trace: StackTrace,
@@ -126,7 +126,7 @@ pub(crate) fn shell_spawn_message(program: &str, error: &std::io::Error) -> Stri
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum SparError {
     LexError {
         message: String,
@@ -264,7 +264,10 @@ mod trace_tests {
     use super::*;
 
     fn eval(span: Span) -> SparError {
-        SparError::EvalError { message: "boom".into(), span }
+        SparError::EvalError {
+            message: "boom".into(),
+            span,
+        }
     }
 
     fn sp(line: u32) -> Span {
@@ -280,8 +283,20 @@ mod trace_tests {
         trace.note_call(sp(5));
         trace.push_frame("main", &error_span);
         let frames = &error.trace().unwrap().frames;
-        assert_eq!(frames[0], StackFrame { function: "boom".into(), location: sp(2) });
-        assert_eq!(frames[1], StackFrame { function: "main".into(), location: sp(5) });
+        assert_eq!(
+            frames[0],
+            StackFrame {
+                function: "boom".into(),
+                location: sp(2)
+            }
+        );
+        assert_eq!(
+            frames[1],
+            StackFrame {
+                function: "main".into(),
+                location: sp(5)
+            }
+        );
     }
 
     #[test]
@@ -300,7 +315,10 @@ mod trace_tests {
             trace.push_frame(&format!("f{n}"), &sp(n as u32 + 1));
         }
         assert_eq!(trace.display_lines().len(), 10);
-        assert!(!trace.display_lines().iter().any(|l| matches!(l, FrameLine::Elided(_))));
+        assert!(!trace
+            .display_lines()
+            .iter()
+            .any(|l| matches!(l, FrameLine::Elided(_))));
     }
 
     #[test]

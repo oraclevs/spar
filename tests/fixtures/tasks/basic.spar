@@ -1,4 +1,4 @@
-export var appName: str = "demo";
+export var appName: string = "demo";
 
 task Build {
     description: "Build the project";
@@ -16,7 +16,7 @@ task Test {
     };
 };
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     description: "Deploy to an environment";
     run {
         echo "deploy ${environment}";

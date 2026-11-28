@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use crate::ast::{
     BinOp, ClosureBody, Expr, FieldValue, ForBinding, FunctionDecl, Literal, ObjectItem,
     ReturnValue, ShellCommandExpr, ShellExpr, ShellFdRedirectTarget, ShellRedirect, ShellStep,
-    ShellWord, ShellWordPart, SparType, Statement, StringPart, UnOp,
+    ShellWord, ShellWordPart, SparType, Statement, StringPart, TypeParameter, UnOp,
 };
+use crate::ast::Pattern;
 use crate::compiled::{
+    CompiledMatchArm,
     CompiledDecoderArg, CompiledExpression, CompiledLValue, CompiledMethodTarget,
     CompiledObjectItem, CompiledShellCommand, CompiledShellDecodeStage, CompiledShellExpr,
     CompiledShellMixedPipeline, CompiledShellRedirect, CompiledShellStep,
@@ -20,9 +22,9 @@ use crate::typechecker::{
 
 fn method_owner_name(ty: &SparType) -> Option<String> {
     match ty {
-        SparType::Named(name) => Some(name.clone()),
+        SparType::Named(name) | SparType::TypeParameter(name) => Some(name.clone()),
         SparType::Applied { name, .. } => Some(name.clone()),
-        SparType::Str => Some("str".into()),
+        SparType::Str => Some("string".into()),
         SparType::Int => Some("int".into()),
         SparType::Float => Some("float".into()),
         SparType::Bool => Some("bool".into()),
@@ -104,6 +106,7 @@ pub(crate) fn lower_function(
         locals: LocalAllocator::new(symbols),
         context,
         return_type: function.ret.clone(),
+        generic_parameters: function.type_parameters.clone(),
     };
     let parameter_slots = function
         .params
@@ -157,6 +160,7 @@ pub(crate) fn lower_default(
         locals: LocalAllocator::new(symbols),
         context,
         return_type: SparType::Void,
+        generic_parameters: Vec::new(),
     };
     let expression = lowerer.lower_expression_expected(expression, Some(expected))?;
     Ok((expression, lowerer.locals.names.len()))
@@ -164,9 +168,13 @@ pub(crate) fn lower_default(
 
 /// Whether a folded constant is representable as declared type `ty` without conversion.
 fn value_fits(value: &crate::ConfigValue, ty: &SparType) -> bool {
+    if let (crate::ConfigValue::Fixed(value), SparType::Fixed(kind)) = (value, ty) {
+        return value.kind() == *kind;
+    }
     matches!(
         (value, ty),
         (crate::ConfigValue::Int(_), SparType::Int)
+            | (crate::ConfigValue::UInt(_), SparType::UInt)
             | (crate::ConfigValue::Float(_), SparType::Float)
             | (crate::ConfigValue::Bool(_), SparType::Bool)
             | (crate::ConfigValue::Str(_), SparType::Str)
@@ -250,6 +258,36 @@ impl<'a> LocalAllocator<'a> {
 
     fn expression_type(&self, expression: &Expr) -> Option<SparType> {
         infer_expression_with_locals(expression, self.symbols, &self.visible_types())
+    }
+
+    /// Names and types a pattern binds, in pattern order.
+    fn pattern_binding_types(
+        &self,
+        scrutinee_type: Option<&SparType>,
+        pattern: &Pattern,
+    ) -> Vec<(String, SparType)> {
+        let (Some(SparType::Named(enum_name)), Pattern::Variant { variant, bindings, .. }) =
+            (scrutinee_type, pattern)
+        else {
+            return Vec::new();
+        };
+        let Some(fields) = self
+            .symbols
+            .enums
+            .get(enum_name)
+            .and_then(|entry| entry.variant_fields.get(variant))
+        else {
+            return Vec::new();
+        };
+        bindings
+            .iter()
+            .filter_map(|binding| {
+                fields
+                    .iter()
+                    .find(|(name, _)| *name == binding.field)
+                    .map(|(_, ty)| (binding.local.clone(), ty.clone()))
+            })
+            .collect()
     }
 
     fn with_scope(&mut self, visit: impl FnOnce(&mut Self)) {
@@ -380,6 +418,18 @@ impl<'a> LocalAllocator<'a> {
                 self.visit_expression(&operation.lhs);
                 self.visit_expression(&operation.rhs);
             }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.visit_expression(scrutinee);
+                let scrutinee_type = self.expression_type(scrutinee);
+                for arm in arms {
+                    self.with_scope(|this| {
+                        for (local, field_type) in this.pattern_binding_types(scrutinee_type.as_ref(), &arm.pattern) {
+                            this.allocate(local, field_type);
+                        }
+                        this.visit_expression(&arm.body);
+                    });
+                }
+            }
             Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.visit_expression(item);
@@ -443,6 +493,7 @@ struct FunctionLowerer<'a> {
     locals: LocalAllocator<'a>,
     context: LoweringContext<'a>,
     return_type: SparType,
+    generic_parameters: Vec<TypeParameter>,
 }
 
 impl FunctionLowerer<'_> {
@@ -693,10 +744,49 @@ impl FunctionLowerer<'_> {
         expected: Option<&SparType>,
     ) -> Result<CompiledExpression, SparError> {
         let span = expression_span(expression);
+        if let Expr::Unary { op: UnOp::Neg, operand, .. } = expression {
+            if matches!(operand.as_ref(), Expr::Literal(Literal::UInt(value)) if *value == (1u64 << 63)) {
+                return Ok(CompiledExpression::Constant(crate::ConfigValue::Int(i64::MIN), span));
+            }
+            let literal = match operand.as_ref() {
+                Expr::Literal(Literal::FixedInt(kind, value)) => Some((*kind, *value)),
+                Expr::Literal(Literal::Int(value)) => match expected {
+                    Some(SparType::Fixed(kind)) => Some((*kind, *value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((kind, magnitude)) = literal {
+                if kind.permits_negation() && kind.is_integer() {
+                    let value = crate::numeric::FixedValue::from_integer(kind, -i128::from(magnitude))
+                        .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                    return Ok(CompiledExpression::Constant(crate::ConfigValue::Fixed(value), span));
+                }
+            }
+        }
         Ok(match expression {
             Expr::Literal(value) => CompiledExpression::Constant(
                 match value {
+                    Literal::Int(value) if expected == Some(&SparType::UInt) && *value >= 0 => {
+                        crate::ConfigValue::UInt(*value as u64)
+                    }
+                    Literal::Int(value) if matches!(expected, Some(SparType::Fixed(kind)) if kind.is_integer()) => {
+                        let Some(SparType::Fixed(kind)) = expected else { unreachable!() };
+                        let fixed = crate::numeric::FixedValue::from_integer(*kind, i128::from(*value))
+                            .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                        crate::ConfigValue::Fixed(fixed)
+                    }
+                    Literal::Float(value) if expected == Some(&SparType::Fixed(crate::numeric::FixedKind::F32)) => {
+                        crate::ConfigValue::Fixed(crate::numeric::FixedValue::from_float(*value))
+                    }
                     Literal::Int(value) => crate::ConfigValue::Int(*value),
+                    Literal::UInt(value) => crate::ConfigValue::UInt(*value),
+                    Literal::FixedInt(kind, value) => {
+                        let fixed = crate::numeric::FixedValue::from_integer(*kind, i128::from(*value))
+                            .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                        crate::ConfigValue::Fixed(fixed)
+                    }
+                    Literal::FixedFloat(value) => crate::ConfigValue::Fixed(crate::numeric::FixedValue::F32(*value)),
                     Literal::Float(value) => crate::ConfigValue::Float(*value),
                     Literal::Bool(value) => crate::ConfigValue::Bool(*value),
                 },
@@ -787,6 +877,23 @@ impl FunctionLowerer<'_> {
                 body,
                 span,
             } => self.lower_closure(params, return_type.as_ref(), body, span, expected)?,
+            Expr::Call { name, args, span, .. }
+                if self.locals.symbols.enum_constructor(name).is_some() =>
+            {
+                let (enum_name, variant, declared) = self
+                    .locals
+                    .symbols
+                    .enum_constructor(name)
+                    .expect("guarded by is_some");
+                let mut fields = Vec::with_capacity(declared.len());
+                for (field, ty) in &declared {
+                    let Some(argument) = args.iter().find(|argument| argument.param_name == *field) else {
+                        return Err(internal_lowering("missing checked variant field", span));
+                    };
+                    fields.push((field.clone(), self.lower_expression_expected(&argument.value, Some(ty))?));
+                }
+                CompiledExpression::Variant { enum_name, variant, fields, span: span.clone() }
+            }
             Expr::Call {
                 name, args, span, ..
             } => {
@@ -795,6 +902,22 @@ impl FunctionLowerer<'_> {
                     .expression_type(expression)
                     .or_else(|| expected.cloned());
                 self.lower_call(name, args, span, return_type)?
+            }
+            Expr::FnCall(call) if self.locals.symbols.enum_constructor(&call.name).is_some() => {
+                let (enum_name, variant, declared) = self
+                    .locals
+                    .symbols
+                    .enum_constructor(&call.name)
+                    .expect("guarded by is_some");
+                let mut fields = Vec::with_capacity(declared.len());
+                for (name, ty) in &declared {
+                    let argument = call.args.iter().find(|argument| argument.param_name == *name);
+                    let Some(argument) = argument else {
+                        return Err(internal_lowering("missing checked variant field", &call.span));
+                    };
+                    fields.push((name.clone(), self.lower_expression_expected(&argument.value, Some(ty))?));
+                }
+                CompiledExpression::Variant { enum_name, variant, fields, span: call.span.clone() }
             }
             Expr::FnCall(call) => {
                 let return_type = self
@@ -954,7 +1077,10 @@ impl FunctionLowerer<'_> {
                         .expression_type(&binary.rhs)
                         .is_some_and(|ty| is_dynamic(&ty)));
                 let structural_equality = matches!(binary.op, BinOp::Eq | BinOp::NotEq)
-                    && !matches!(left_type, SparType::Int | SparType::Float | SparType::Str | SparType::Bool)
+                    && !matches!(
+                        left_type,
+                        SparType::Int | SparType::UInt | SparType::Fixed(_) | SparType::Float | SparType::Str | SparType::Bool
+                    )
                     && !matches!(&left_type, SparType::Named(name) if self.locals.symbols.enums.contains_key(name));
                 CompiledExpression::Operation {
                     operation: if dynamic_equality || structural_equality {
@@ -1092,10 +1218,10 @@ impl FunctionLowerer<'_> {
                         false,
                     )
                 };
-                let entry = self
-                    .locals
-                    .symbols
-                    .lookup_method(&owner, method)
+                let bound = if self.generic_parameters.iter().any(|parameter| parameter.name == owner) {
+                    crate::typechecker::bound_method_entry(self.locals.symbols, &self.generic_parameters, &owner, method, span)?
+                } else { None };
+                let entry = bound.as_ref().map(|(_, entry)| entry).or_else(|| self.locals.symbols.lookup_method(&owner, method))
                     .ok_or_else(|| internal_lowering("missing checked method metadata", span))?;
                 if is_static == entry.has_receiver {
                     return Err(internal_lowering(
@@ -1103,7 +1229,9 @@ impl FunctionLowerer<'_> {
                         span,
                     ));
                 }
-                let target = if let Some(native_method) = entry.native_method {
+                let target = if let Some((trait_name, _)) = &bound {
+                    CompiledMethodTarget::Bound { parameter: owner.clone(), trait_name: trait_name.clone(), method: method.clone() }
+                } else if let Some(native_method) = entry.native_method {
                     CompiledMethodTarget::Native(native_method)
                 } else {
                     let key = FunctionKey {
@@ -1167,7 +1295,10 @@ impl FunctionLowerer<'_> {
                     receiver_lvalue,
                     arguments,
                     mutates_receiver: entry.receiver_mutable,
-                    return_type: self.locals.expression_type(expression).or_else(|| expected.cloned()),
+                    return_type: self
+                        .locals
+                        .expression_type(expression)
+                        .or_else(|| expected.cloned()),
                     span: span.clone(),
                 }
             }
@@ -1207,6 +1338,32 @@ impl FunctionLowerer<'_> {
                     body: Box::new(body?),
                     span: span.clone(),
                 }
+            }
+            Expr::Match { scrutinee, arms, span } => {
+                let scrutinee_type = self.locals.expression_type(scrutinee);
+                let scrutinee = Box::new(self.lower_expression(scrutinee)?);
+                let mut compiled_arms = Vec::new();
+                for arm in arms {
+                    self.locals.scopes.push(HashMap::new());
+                    let mut bindings = Vec::new();
+                    if let Pattern::Variant { bindings: pattern_bindings, .. } = &arm.pattern {
+                        let typed = self.locals.pattern_binding_types(scrutinee_type.as_ref(), &arm.pattern);
+                        for (binding, (local, ty)) in pattern_bindings.iter().zip(typed) {
+                            bindings.push((binding.field.clone(), self.locals.allocate(local, ty)));
+                        }
+                    }
+                    let body = self.lower_expression_expected(&arm.body, expected);
+                    self.locals.scopes.pop();
+                    compiled_arms.push(CompiledMatchArm {
+                        variant: match &arm.pattern {
+                            Pattern::Wildcard(_) => None,
+                            Pattern::Variant { variant, .. } => Some(variant.clone()),
+                        },
+                        bindings,
+                        body: body?,
+                    });
+                }
+                CompiledExpression::Match { scrutinee, arms: compiled_arms, span: span.clone() }
             }
             Expr::Object(items, span) => match expected {
                 Some(SparType::Applied { name, arguments })
@@ -1477,6 +1634,7 @@ impl FunctionLowerer<'_> {
             constructor_stack: self.constructor_stack.clone(),
             locals: LocalAllocator::new(self.locals.symbols),
             context: self.context,
+            generic_parameters: self.generic_parameters.clone(),
             return_type: explicit_return
                 .cloned()
                 .or_else(|| expected_signature.map(|(_, ret)| ret.clone()))
@@ -1576,8 +1734,37 @@ impl FunctionLowerer<'_> {
                     span: span.clone(),
                 });
             }
+            if let Some(crate::resolver::GlobalEntry::Var {
+                ty: SparType::Function { params, .. },
+                ..
+            }) = self.locals.symbols.lookup_global(name)
+            {
+                let mut ordered = Vec::with_capacity(params.len());
+                for parameter in params {
+                    let argument = arguments
+                        .iter()
+                        .find(|argument| argument.param_name == parameter.name)
+                        .ok_or_else(|| {
+                            internal_lowering(
+                                &format!(
+                                    "callable '{name}' is missing checked argument '{}'",
+                                    parameter.name
+                                ),
+                                span,
+                            )
+                        })?;
+                    ordered.push(
+                        self.lower_expression_expected(&argument.value, Some(&parameter.ty))?,
+                    );
+                }
+                return Ok(CompiledExpression::Invoke {
+                    callee: Box::new(CompiledExpression::Global(name.to_string(), span.clone())),
+                    arguments: ordered,
+                    span: span.clone(),
+                });
+            }
         }
-        if !name.contains("::") {
+        {
             let path = vec![name.to_string()];
             if self.locals.symbols.lookup_struct(&path).is_some() {
                 let owner = return_type
@@ -1613,6 +1800,7 @@ impl FunctionLowerer<'_> {
                             locals: LocalAllocator::new(self.locals.symbols),
                             context: self.context,
                             return_type: SparType::Void,
+                            generic_parameters: self.generic_parameters.clone(),
                         };
                         // Share the frame's allocation range, but not its lexical names.
                         defaults.locals.names = self.locals.names.clone();
@@ -1636,11 +1824,14 @@ impl FunctionLowerer<'_> {
                 return Ok(CompiledExpression::Object(values, span.clone()));
             }
         }
-        if matches!(name, "str" | "int" | "float" | "bool") {
+        if matches!(name, "str" | "int" | "float" | "bool" | "u64")
+            || crate::numeric::FixedKind::from_name(name).is_some() {
             let argument = arguments
                 .iter()
                 .find(|argument| argument.param_name == "value")
-                .ok_or_else(|| internal_lowering("conversion value argument is unavailable", span))?;
+                .ok_or_else(|| {
+                    internal_lowering("conversion value argument is unavailable", span)
+                })?;
             return Ok(CompiledExpression::Convert {
                 kind: name.to_string(),
                 value: Box::new(self.lower_expression(&argument.value)?),
@@ -1665,12 +1856,19 @@ impl FunctionLowerer<'_> {
                 name: (*function).to_string(),
             }),
             [namespace, function] => {
+                let static_method = FunctionKey {
+                    module: self.context.module,
+                    group: Some(format!("impl:{namespace}")),
+                    name: (*function).to_string(),
+                };
                 let local_group = FunctionKey {
                     module: self.context.module,
                     group: Some((*namespace).to_string()),
                     name: (*function).to_string(),
                 };
-                if self.context.functions.contains_key(&local_group) {
+                if self.context.functions.contains_key(&static_method) {
+                    Some(static_method)
+                } else if self.context.functions.contains_key(&local_group) {
                     Some(local_group)
                 } else {
                     self.context
@@ -1698,11 +1896,16 @@ impl FunctionLowerer<'_> {
                     internal_lowering("direct call target has no signature", span)
                 })?;
             let mut ordered = Vec::with_capacity(parameters.len());
+            let mut substitutions = TypeSubstitution::new();
             for (parameter_name, parameter_type) in parameters {
                 if let Some(argument) = arguments
                     .iter()
                     .find(|argument| &argument.param_name == parameter_name)
                 {
+                    if crate::typechecker::mentions_type_parameter(parameter_type) {
+                        let actual = self.locals.expression_type(&argument.value).ok_or_else(|| internal_lowering("missing checked generic argument type", span))?;
+                        unify_generic(parameter_type, &actual, &mut substitutions, span)?;
+                    }
                     ordered.push(
                         self.lower_expression_expected(&argument.value, Some(parameter_type))?,
                     );
@@ -1710,9 +1913,12 @@ impl FunctionLowerer<'_> {
                     ordered.push(CompiledExpression::DefaultArgument(span.clone()));
                 }
             }
+            let mut type_bindings: Vec<_> = substitutions.into_iter().collect();
+            type_bindings.sort_by(|left, right| left.0.cmp(&right.0));
             return Ok(CompiledExpression::DirectCall {
                 function,
                 arguments: ordered,
+                type_bindings,
                 return_type: return_type.clone(),
                 span: span.clone(),
             });
@@ -1857,6 +2063,12 @@ fn annotate_closure_parameters(expression: &mut Expr, types: &[crate::ast::Calla
 
 fn typed_binary(operation: &BinOp, operand: &SparType) -> Option<TypedOperation> {
     Some(match (operation, operand) {
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        | BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq,
+        SparType::UInt) => TypedOperation::UInt(*operation),
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        | BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq,
+        SparType::Fixed(kind)) => TypedOperation::Fixed(*kind, *operation),
         (BinOp::Add, SparType::Int) => TypedOperation::IntAdd,
         (BinOp::Add, SparType::Float) => TypedOperation::FloatAdd,
         (BinOp::Add, SparType::Str) => TypedOperation::StringConcat,
@@ -1897,6 +2109,7 @@ fn typed_unary(operation: &UnOp, operand: &SparType) -> Option<TypedOperation> {
         (UnOp::Not, SparType::Bool) => Some(TypedOperation::BoolNot),
         (UnOp::Neg, SparType::Int) => Some(TypedOperation::IntNeg),
         (UnOp::Neg, SparType::Float) => Some(TypedOperation::FloatNeg),
+        (UnOp::Neg, SparType::Fixed(kind)) if kind.permits_negation() => Some(TypedOperation::FixedNeg(*kind)),
         _ => None,
     }
 }
@@ -1914,6 +2127,7 @@ fn expression_span(expression: &Expr) -> Span {
         | Expr::Grouped(_, span)
         | Expr::Call { span, .. }
         | Expr::Closure { span, .. }
+        | Expr::Match { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Await { span, .. }
         | Expr::Comprehension { span, .. }

@@ -62,7 +62,7 @@ impl HostFunction {
 /// this is what `SymbolTable` carries, so a type-checker holding only a
 /// `&SymbolTable` (never a live `HostRegistry`) can still type a host
 /// call's return value and check its parameter names.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HostSignature {
     pub params: Vec<(String, SparType)>,
     pub ret: SparType,

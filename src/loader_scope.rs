@@ -10,10 +10,11 @@ struct Remapping {
     types: HashMap<String, SparType>,
 }
 
-pub(super) fn isolate(program: &mut Program, requested: &[ImportItem], path: &Path) {
+pub(super) fn isolate(program: &mut Program, requested: &[ImportItem], path: &Path, package_import: bool) {
     for item in &mut program.items {
         match item {
             TopLevelItem::Struct(decl) => {
+                decl.origin_package |= package_import;
                 if decl.origin.is_none() {
                     decl.origin_private = decl.private;
                 }
@@ -23,6 +24,11 @@ pub(super) fn isolate(program: &mut Program, requested: &[ImportItem], path: &Pa
             TopLevelItem::Enum(decl) => {
                 decl.origin
                     .get_or_insert_with(|| (path.to_path_buf(), decl.name.clone()));
+            }
+            TopLevelItem::Trait(decl) => {
+                decl.origin_package |= package_import;
+                decl.origin.get_or_insert_with(|| path.to_path_buf());
+                decl.origin_name.get_or_insert_with(|| decl.name.clone());
             }
             TopLevelItem::Impl(decl) => {
                 decl.origin.get_or_insert_with(|| path.to_path_buf());
@@ -41,6 +47,7 @@ pub(super) fn isolate(program: &mut Program, requested: &[ImportItem], path: &Pa
             TopLevelItem::Var(decl) => Some(decl.name.clone()),
             TopLevelItem::Function(decl) => Some(decl.name.clone()),
             TopLevelItem::Struct(decl) => Some(decl.name.clone()),
+            TopLevelItem::Trait(decl) => Some(decl.name.clone()),
             TopLevelItem::Enum(decl) => Some(decl.name.clone()),
             _ => None,
         })
@@ -65,6 +72,7 @@ pub(super) fn isolate(program: &mut Program, requested: &[ImportItem], path: &Pa
             TopLevelItem::Var(decl) => rename(&mut decl.name, &names),
             TopLevelItem::Function(decl) => rename(&mut decl.name, &names),
             TopLevelItem::Struct(decl) => rename(&mut decl.name, &names),
+            TopLevelItem::Trait(decl) => rename(&mut decl.name, &names),
             TopLevelItem::Enum(decl) => rename(&mut decl.name, &names),
             _ => {}
         }
@@ -124,6 +132,7 @@ fn reference(
 }
 
 fn function(function: &mut FunctionDecl, names: &Remapping, out: &mut HashSet<String>) {
+    parameter_bounds(&mut function.type_parameters, names, out);
     ty(&mut function.ret, names, out);
     let mut locals = HashSet::new();
     for parameter in &mut function.params {
@@ -136,6 +145,15 @@ fn function(function: &mut FunctionDecl, names: &Remapping, out: &mut HashSet<St
     statements(&mut function.body.stmts, &locals, names, out);
 }
 
+fn parameter_bounds(parameters: &mut [TypeParameter], names: &Remapping, out: &mut HashSet<String>) {
+    for parameter in parameters {
+        for bound in &mut parameter.bounds {
+            rename(bound, names);
+            out.insert(bound.clone());
+        }
+    }
+}
+
 fn visit_item(item: &mut TopLevelItem, names: &Remapping, out: &mut HashSet<String>) {
     let locals = HashSet::new();
     match item {
@@ -145,10 +163,23 @@ fn visit_item(item: &mut TopLevelItem, names: &Remapping, out: &mut HashSet<Stri
                 expr(value, &locals, names, out);
             }
         }
-        TopLevelItem::Struct(decl) => items(&mut decl.items, &locals, names, out),
+        TopLevelItem::Struct(decl) => {
+            parameter_bounds(&mut decl.type_parameters, names, out);
+            items(&mut decl.items, &locals, names, out)
+        }
+        TopLevelItem::Trait(decl) => {
+            for method in &mut decl.methods {
+                function(&mut method.function, names, out);
+            }
+        }
         TopLevelItem::Function(decl) => function(decl, names, out),
         TopLevelItem::Impl(decl) => {
+            parameter_bounds(&mut decl.type_parameters, names, out);
             ty(&mut decl.target, names, out);
+            if let Some(trait_name) = &mut decl.trait_name {
+                rename(trait_name, names);
+                out.insert(trait_name.clone());
+            }
             for method in &mut decl.methods {
                 function(&mut method.function, names, out);
             }
@@ -272,6 +303,17 @@ fn items(
 
 fn expr(value: &mut Expr, locals: &HashSet<String>, names: &Remapping, out: &mut HashSet<String>) {
     match value {
+        Expr::Match { scrutinee, arms, .. } => {
+            expr(scrutinee, locals, names, out);
+            for arm in arms {
+                let mut inner = locals.clone();
+                if let crate::ast::Pattern::Variant { enum_name, bindings, .. } = &mut arm.pattern {
+                    reference(enum_name, &HashSet::new(), names, out);
+                    inner.extend(bindings.iter().map(|binding| binding.local.clone()));
+                }
+                expr(&mut arm.body, &inner, names, out);
+            }
+        }
         Expr::NamespaceRef(reference_value) => {
             if reference_value.segments.len() == 1 {
                 reference(&mut reference_value.segments[0], locals, names, out);

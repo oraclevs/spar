@@ -1,8 +1,8 @@
 export struct HttpResponse {
     status: int = 0;
-    body: str = "";
-    headers: Map<str, str> = {};
-    contentType: Option<str> = none();
+    body: string = "";
+    headers: Map<string, string> = {};
+    contentType: Option<string> = none();
 };
 
 export struct Duration {
@@ -17,19 +17,19 @@ impl Duration {
 };
 
 export struct HttpClient {
-    baseUrl: str = "";
-    headers: Map<str, str> = {};
+    baseUrl: string = "";
+    headers: Map<string, string> = {};
     timeout: Duration = Duration();
 };
 
 impl HttpClient {
     async fn request(
         self,
-        method: str,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
-        body: str = "",
+        method: string,
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
+        body: string = "",
         jsonBody: Any = none<Any>(),
     ) -> HttpResponse {
         return nativeHttp::request(
@@ -46,28 +46,28 @@ impl HttpClient {
 
     async fn get(
         self,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
     ) -> HttpResponse {
         return await self.request(method: "GET", path: path, query: query, headers: headers);
     };
 
     async fn delete(
         self,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
     ) -> HttpResponse {
         return await self.request(method: "DELETE", path: path, query: query, headers: headers);
     };
 
     async fn post(
         self,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
-        body: str = "",
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
+        body: string = "",
         jsonBody: Any = none<Any>(),
     ) -> HttpResponse {
         return await self.request(method: "POST", path: path, query: query, headers: headers, body: body, jsonBody: jsonBody);
@@ -75,10 +75,10 @@ impl HttpClient {
 
     async fn put(
         self,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
-        body: str = "",
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
+        body: string = "",
         jsonBody: Any = none<Any>(),
     ) -> HttpResponse {
         return await self.request(method: "PUT", path: path, query: query, headers: headers, body: body, jsonBody: jsonBody);
@@ -86,10 +86,10 @@ impl HttpClient {
 
     async fn patch(
         self,
-        path: str,
-        query: Map<str, str> = {},
-        headers: Map<str, str> = {},
-        body: str = "",
+        path: string,
+        query: Map<string, string> = {},
+        headers: Map<string, string> = {},
+        body: string = "",
         jsonBody: Any = none<Any>(),
     ) -> HttpResponse {
         return await self.request(method: "PATCH", path: path, query: query, headers: headers, body: body, jsonBody: jsonBody);
@@ -103,12 +103,12 @@ impl HttpResponse {
 };
 
 async fn request(
-    method: str,
-    url: str,
-    body: str = "",
+    method: string,
+    url: string,
+    body: string = "",
     jsonBody: Any = none<Any>(),
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return nativeHttp::request(
@@ -124,51 +124,51 @@ async fn request(
 };
 
 async fn get(
-    url: str,
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    url: string,
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return await request(method: "GET", url: url, headers: headers, query: query, timeout: timeout);
 };
 
 async fn delete(
-    url: str,
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    url: string,
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return await request(method: "DELETE", url: url, headers: headers, query: query, timeout: timeout);
 };
 
 async fn post(
-    url: str,
-    body: str = "",
+    url: string,
+    body: string = "",
     jsonBody: Any = none<Any>(),
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return await request(method: "POST", url: url, body: body, jsonBody: jsonBody, headers: headers, query: query, timeout: timeout);
 };
 
 async fn put(
-    url: str,
-    body: str = "",
+    url: string,
+    body: string = "",
     jsonBody: Any = none<Any>(),
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return await request(method: "PUT", url: url, body: body, jsonBody: jsonBody, headers: headers, query: query, timeout: timeout);
 };
 
 async fn patch(
-    url: str,
-    body: str = "",
+    url: string,
+    body: string = "",
     jsonBody: Any = none<Any>(),
-    headers: Map<str, str> = {},
-    query: Map<str, str> = {},
+    headers: Map<string, string> = {},
+    query: Map<string, string> = {},
     timeout: Duration = Duration(),
 ) -> HttpResponse {
     return await request(method: "PATCH", url: url, body: body, jsonBody: jsonBody, headers: headers, query: query, timeout: timeout);

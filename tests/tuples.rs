@@ -16,9 +16,9 @@ fn run(source: &str) -> Result<i32, String> {
 #[test]
 fn typed_tuple_fields_flow_through_calls_and_locals() {
     let source = r#"
-        fn make(n: int) -> (int, str) { return (n + 2, "ok"); };
-        fn take(pair: (int, str)) -> int {
-            var copy: (int, str) = pair;
+        fn make(n: int) -> (int, string) { return (n + 2, "ok"); };
+        fn take(pair: (int, string)) -> int {
+            var copy: (int, string) = pair;
             if copy.1 == "ok" { return copy.0; }
             return 0;
         };
@@ -30,17 +30,17 @@ fn typed_tuple_fields_flow_through_calls_and_locals() {
 #[test]
 fn tuple_field_errors() {
     let bounds =
-        run("fn main() -> int { var p: (int, str) = (1, \"x\"); return p.2; };").unwrap_err();
+        run("fn main() -> int { var p: (int, string) = (1, \"x\"); return p.2; };").unwrap_err();
     assert!(bounds.contains("out of bounds"), "{bounds}");
-    let wrong = run("fn main() -> int { var p: (int, str) = (1, 2); return p.0; };").unwrap_err();
-    assert!(wrong.contains("expects `str`"), "{wrong}");
+    let wrong = run("fn main() -> int { var p: (int, string) = (1, 2); return p.0; };").unwrap_err();
+    assert!(wrong.contains("expects `string`"), "{wrong}");
 }
 
 #[test]
 fn tuple_literals_format_and_round_trip() {
-    let source = "fn main() -> int { var pair: (int, str) = (40 + 2, \"ok\"); return pair.0; };";
+    let source = "fn main() -> int { var pair: (int, string) = (40 + 2, \"ok\"); return pair.0; };";
     let formatted = spar::formatter::format_source(source).expect("tuple formats");
-    assert!(formatted.contains("(int, str)"), "{formatted}");
+    assert!(formatted.contains("(int, string)"), "{formatted}");
     assert!(formatted.contains("(40 + 2, \"ok\")"), "{formatted}");
     assert_eq!(run(&formatted), Ok(42));
 }
@@ -60,9 +60,9 @@ fn tuple_index_is_static_and_heterogeneous() {
 #[test]
 fn tuple_destructuring_evaluates_source_once_and_binds_types() {
     let source = r#"
-        fn make() -> (int, str) { return (40, "ok"); };
+        fn make() -> (int, string) { return (40, "ok"); };
         fn main() -> int {
-            var (count, label): (int, str) = make();
+            var (count, label): (int, string) = make();
             if label == "ok" { return count + 2; }
             return 0;
         };
@@ -85,7 +85,7 @@ fn destructuring_rejects_non_tuple_and_wrong_arity() {
 fn indexed_for_binding_keeps_index_and_tuple_value_access() {
     let source = r#"
         fn main() -> int {
-            var items: [(int, str)] = [(20, "a"), (21, "b")];
+            var items: [(int, string)] = [(20, "a"), (21, "b")];
             var mut total: int = 0;
             for (index, item) in items {
                 total = total + index + item.0;
@@ -115,7 +115,7 @@ fn destructured_names_follow_block_scope() {
 fn nested_tuple_access_uses_parentheses() {
     let source = r#"
         fn main() -> int {
-            var nested: ((str, int), bool) = (("ok", 42), true);
+            var nested: ((string, int), bool) = (("ok", 42), true);
             if nested.1 { return (nested.0).1; }
             return 0;
         };

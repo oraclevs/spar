@@ -21,14 +21,14 @@ fn rangeFrom(start: int, end: int) -> [int] {
     return nativeCore::range(start: start, end: end);
 };
 
-fn assert(condition: bool, message: str) -> void {
+fn assert(condition: bool, message: string) -> void {
     if !condition {
         panic(message: message);
     }
     return;
 };
 
-fn version() -> str {
+fn version() -> string {
     return "0.3.0";
 };
 

@@ -114,6 +114,7 @@ fn clone_value(env: &CallEnv, v: &SparValue) -> Result<Value, i32> {
         // SAFETY: tag selects the live union member.
         SPAR_TAG_BOOL => Value::Bool(unsafe { v.payload.u64_ } != 0),
         SPAR_TAG_INT => Value::Int(unsafe { v.payload.i64_ }),
+        SPAR_TAG_UINT => Value::UInt(unsafe { v.payload.u64_ }),
         SPAR_TAG_FLOAT => Value::Float(unsafe { v.payload.f64_ }),
         _ => env.value_of(v)?.clone(),
     })
@@ -285,10 +286,18 @@ fn pack_list(items: &[Value], dtype: u32) -> Result<Vec<u64>, i32> {
                 (SPAR_DTYPE_F64, Value::Float(f)) => (p as *mut f64).write(*f),
                 (SPAR_DTYPE_F64, Value::Int(n)) => (p as *mut f64).write(*n as f64),
                 (SPAR_DTYPE_F32, Value::Float(f)) => (p as *mut f32).write(*f as f32),
+                (SPAR_DTYPE_F32, Value::Fixed(crate::numeric::FixedValue::F32(f))) => (p as *mut f32).write(*f),
                 (SPAR_DTYPE_F32, Value::Int(n)) => (p as *mut f32).write(*n as f32),
                 (SPAR_DTYPE_BOOL, Value::Bool(b)) => p.write(*b as u8),
                 (SPAR_DTYPE_I64, Value::Int(n)) => (p as *mut i64).write(*n),
                 (SPAR_DTYPE_U64, Value::Int(n)) if *n >= 0 => (p as *mut u64).write(*n as u64),
+                (SPAR_DTYPE_U64, Value::UInt(n)) => (p as *mut u64).write(*n),
+                (SPAR_DTYPE_I8, Value::Fixed(crate::numeric::FixedValue::I8(n))) => (p as *mut i8).write(*n),
+                (SPAR_DTYPE_I16, Value::Fixed(crate::numeric::FixedValue::I16(n))) => (p as *mut i16).write(*n),
+                (SPAR_DTYPE_I32, Value::Fixed(crate::numeric::FixedValue::I32(n))) => (p as *mut i32).write(*n),
+                (SPAR_DTYPE_U8, Value::Fixed(crate::numeric::FixedValue::U8(n))) => p.write(*n),
+                (SPAR_DTYPE_U16, Value::Fixed(crate::numeric::FixedValue::U16(n))) => (p as *mut u16).write(*n),
+                (SPAR_DTYPE_U32, Value::Fixed(crate::numeric::FixedValue::U32(n))) => (p as *mut u32).write(*n),
                 (SPAR_DTYPE_I32, Value::Int(n)) => {
                     (p as *mut i32).write(i32::try_from(*n).map_err(|_| SPAR_E_RANGE)?)
                 }
@@ -425,7 +434,7 @@ pub(super) unsafe extern "C" fn buffer_borrow(
                 );
                 Ok(())
             }
-            SPAR_TAG_VOID | SPAR_TAG_BOOL | SPAR_TAG_INT | SPAR_TAG_FLOAT => Err(SPAR_E_TYPE),
+            SPAR_TAG_VOID | SPAR_TAG_BOOL | SPAR_TAG_INT | SPAR_TAG_UINT | SPAR_TAG_FLOAT => Err(SPAR_E_TYPE),
             _ => Err(SPAR_E_TYPE),
         }
     })
@@ -559,17 +568,15 @@ pub(super) unsafe extern "C" fn buffer_to_list(
         for i in 0..buf.len {
             let item = match buf.dtype {
                 SPAR_DTYPE_F64 => Value::Float((p as *const f64).add(i).read()),
-                SPAR_DTYPE_F32 => Value::Float((p as *const f32).add(i).read() as f64),
+                SPAR_DTYPE_F32 => Value::Fixed(crate::numeric::FixedValue::F32((p as *const f32).add(i).read())),
                 SPAR_DTYPE_I64 => Value::Int((p as *const i64).add(i).read()),
-                SPAR_DTYPE_U64 => Value::Int(
-                    i64::try_from((p as *const u64).add(i).read()).map_err(|_| SPAR_E_RANGE)?,
-                ),
-                SPAR_DTYPE_I32 => Value::Int((p as *const i32).add(i).read() as i64),
-                SPAR_DTYPE_U32 => Value::Int((p as *const u32).add(i).read() as i64),
-                SPAR_DTYPE_I16 => Value::Int((p as *const i16).add(i).read() as i64),
-                SPAR_DTYPE_U16 => Value::Int((p as *const u16).add(i).read() as i64),
-                SPAR_DTYPE_I8 => Value::Int((p as *const i8).add(i).read() as i64),
-                SPAR_DTYPE_U8 => Value::Int(p.add(i).read() as i64),
+                SPAR_DTYPE_U64 => Value::UInt((p as *const u64).add(i).read()),
+                SPAR_DTYPE_I32 => Value::Fixed(crate::numeric::FixedValue::I32((p as *const i32).add(i).read())),
+                SPAR_DTYPE_U32 => Value::Fixed(crate::numeric::FixedValue::U32((p as *const u32).add(i).read())),
+                SPAR_DTYPE_I16 => Value::Fixed(crate::numeric::FixedValue::I16((p as *const i16).add(i).read())),
+                SPAR_DTYPE_U16 => Value::Fixed(crate::numeric::FixedValue::U16((p as *const u16).add(i).read())),
+                SPAR_DTYPE_I8 => Value::Fixed(crate::numeric::FixedValue::I8((p as *const i8).add(i).read())),
+                SPAR_DTYPE_U8 => Value::Fixed(crate::numeric::FixedValue::U8(p.add(i).read())),
                 SPAR_DTYPE_BOOL => Value::Bool(p.add(i).read() != 0),
                 _ => return Err(SPAR_E_TYPE),
             };

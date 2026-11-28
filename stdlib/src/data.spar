@@ -64,7 +64,7 @@ fn get<K, V>(source: Lookup<K, V>, key: K) -> V {
     return nativeData::get(source: source, key: key);
 };
 
-fn select<T>(source: Sequence<T>, fields: [str]) -> Sequence<Record> {
+fn select<T>(source: Sequence<T>, fields: [string]) -> Sequence<Record> {
     return nativeData::select(source: source, fields: fields);
 };
 

@@ -1,9 +1,9 @@
+use super::repair::floor_boundary;
 use super::*;
 use crate::ast::{SparType, TopLevelItem};
 use crate::compiler::{CompileOptions, Compiler};
 use crate::loader::ImportLoader;
 use crate::resolver::GlobalEntry;
-use super::repair::floor_boundary;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -55,7 +55,9 @@ pub(crate) fn exports_with_budget(
         .name("spar-intel-exports".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            let _ = tx.send(exports_worker(&target, &base_dir, type_only, &already, budget));
+            let _ = tx.send(exports_worker(
+                &target, &base_dir, type_only, &already, budget,
+            ));
         });
     if spawned.is_err() {
         return Err(IntelError::Timeout);
@@ -66,7 +68,11 @@ pub(crate) fn exports_with_budget(
     }
 }
 
-fn import_loader(path: &str, package: bool, base_dir: &Path) -> (ImportLoader, crate::ast::ImportDecl) {
+fn import_loader(
+    path: &str,
+    package: bool,
+    base_dir: &Path,
+) -> (ImportLoader, crate::ast::ImportDecl) {
     let mut loader = ImportLoader::new(base_dir);
     if let Some(locator) = package_locator(base_dir) {
         loader = loader.with_locator(locator);
@@ -74,6 +80,7 @@ fn import_loader(path: &str, package: bool, base_dir: &Path) -> (ImportLoader, c
     let decl = crate::ast::ImportDecl {
         path: path.to_string(),
         package,
+        path_or_symbol: false,
         kind: crate::ast::ImportKind::Selective(Vec::new()),
         span: crate::error::Span::dummy(),
     };
@@ -91,7 +98,10 @@ pub fn resolve_import_path(target: &ImportTarget, base_dir: &Path) -> Option<std
         ImportTarget::Missing => return None,
     };
     let (loader, decl) = import_loader(path, package, base_dir);
-    loader.resolve_import(&decl).ok().map(|resolved| resolved.path)
+    loader
+        .resolve_import(&decl)
+        .ok()
+        .map(|resolved| resolved.path)
 }
 
 fn exports_worker(
@@ -125,8 +135,9 @@ fn exports_worker(
 
     let bytes = std::fs::read(&resolved.path)
         .map_err(|error| IntelError::NotFound(format!("{}: {error}", resolved.path.display())))?;
-    let source = String::from_utf8(bytes)
-        .map_err(|_| IntelError::Parse(format!("{} is not valid UTF-8", resolved.path.display())))?;
+    let source = String::from_utf8(bytes).map_err(|_| {
+        IntelError::Parse(format!("{} is not valid UTF-8", resolved.path.display()))
+    })?;
     check()?;
 
     let comments = crate::lexer::Lexer::new(&source)
@@ -178,21 +189,48 @@ fn exports_worker(
                 let callable = matches!(decl.ty, SparType::Function { .. })
                     || matches!(
                         entry,
-                        Some(GlobalEntry::Var { ty: SparType::Function { .. }, .. })
+                        Some(GlobalEntry::Var {
+                            ty: SparType::Function { .. },
+                            ..
+                        })
                     );
-                let kind = if callable { ExportKind::Callable } else { ExportKind::Variable };
+                let kind = if callable {
+                    ExportKind::Callable
+                } else {
+                    ExportKind::Variable
+                };
                 push(&decl.name, kind, detail, &decl.span, decl.span.start);
             }
             TopLevelItem::Struct(decl) if decl.exported && !decl.private => {
-                push(&decl.name, ExportKind::Struct, Some("struct".into()), &decl.span, decl.span.start);
+                push(
+                    &decl.name,
+                    ExportKind::Struct,
+                    Some("struct".into()),
+                    &decl.span,
+                    decl.span.start,
+                );
             }
             TopLevelItem::Function(decl) if !decl.is_private && !type_only => {
                 match symbols.as_ref().and_then(|s| s.functions.get(&decl.name)) {
                     Some(entry) => {
-                        let label = super::signature::from_entry(&decl.name, entry, Some(decl), None).label();
-                        push(&decl.name, ExportKind::Function, Some(label), &entry.span, decl.span.start);
+                        let label =
+                            super::signature::from_entry(&decl.name, entry, Some(decl), None)
+                                .label();
+                        push(
+                            &decl.name,
+                            ExportKind::Function,
+                            Some(label),
+                            &entry.span,
+                            decl.span.start,
+                        );
                     }
-                    None => push(&decl.name, ExportKind::Function, None, &decl.span, decl.span.start),
+                    None => push(
+                        &decl.name,
+                        ExportKind::Function,
+                        None,
+                        &decl.span,
+                        decl.span.start,
+                    ),
                 }
             }
             TopLevelItem::Type(decl) if decl.exported => {
@@ -201,7 +239,13 @@ fn exports_worker(
                     .and_then(|s| s.types.get(&decl.name))
                     .map(|entry| &entry.span)
                     .unwrap_or(&decl.span);
-                push(&decl.name, ExportKind::Type, Some("type".into()), span, decl.span.start);
+                push(
+                    &decl.name,
+                    ExportKind::Type,
+                    Some("type".into()),
+                    span,
+                    decl.span.start,
+                );
             }
             TopLevelItem::Enum(decl) if decl.exported => {
                 let span = symbols
@@ -209,7 +253,13 @@ fn exports_worker(
                     .and_then(|s| s.enums.get(&decl.name))
                     .map(|entry| &entry.span)
                     .unwrap_or(&decl.span);
-                push(&decl.name, ExportKind::Enum, Some("enum".into()), span, decl.span.start);
+                push(
+                    &decl.name,
+                    ExportKind::Enum,
+                    Some("enum".into()),
+                    span,
+                    decl.span.start,
+                );
             }
             TopLevelItem::FunctionGroup(decl) if !decl.is_private && !type_only => {
                 let span = symbols
@@ -217,7 +267,13 @@ fn exports_worker(
                     .and_then(|s| s.function_groups.get(&decl.name))
                     .map(|entry| &entry.span)
                     .unwrap_or(&decl.span);
-                push(&decl.name, ExportKind::Group, Some("function group".into()), span, decl.span.start);
+                push(
+                    &decl.name,
+                    ExportKind::Group,
+                    Some("function group".into()),
+                    span,
+                    decl.span.start,
+                );
             }
             _ => {}
         }
@@ -230,11 +286,14 @@ fn exports_worker(
 /// The package locator for `base_dir`'s project, if it has a manifest and lockfile.
 /// Static only: nothing is loaded or executed.
 pub(super) fn package_locator(base_dir: &Path) -> Option<crate::package::ModuleLocator> {
-    let project_dir = base_dir
-        .ancestors()
-        .find(|directory| directory.join(crate::package::PACKAGE_MANIFEST_FILE).is_file())?;
+    let project_dir = base_dir.ancestors().find(|directory| {
+        directory
+            .join(crate::package::PACKAGE_MANIFEST_FILE)
+            .is_file()
+    })?;
     let lockfile =
-        crate::package::Lockfile::read(&project_dir.join(crate::package::PACKAGE_LOCK_FILE)).ok()?;
+        crate::package::Lockfile::read(&project_dir.join(crate::package::PACKAGE_LOCK_FILE))
+            .ok()?;
     let store = crate::package::PackageStore::new(crate::package::StorePaths::from_env());
     Some(crate::package::ModuleLocator::for_root(lockfile, store))
 }
@@ -257,7 +316,10 @@ fn normalize_documentation_comment(text: &str) -> Option<String> {
     if let Some(line) = trimmed.strip_prefix("///") {
         return Some(line.trim_start().to_string());
     }
-    if let Some(block) = trimmed.strip_prefix("/**").and_then(|value| value.strip_suffix("*/")) {
+    if let Some(block) = trimmed
+        .strip_prefix("/**")
+        .and_then(|value| value.strip_suffix("*/"))
+    {
         return Some(
             block
                 .lines()
@@ -273,7 +335,9 @@ fn normalize_documentation_comment(text: &str) -> Option<String> {
 
 fn documentation_cursor(source: &str, declaration_start: usize) -> usize {
     let declaration_start = floor_boundary(source, declaration_start);
-    let line_start = source[..declaration_start].rfind('\n').map_or(0, |index| index + 1);
+    let line_start = source[..declaration_start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
     let prefix = source[line_start..declaration_start].trim();
     if prefix.is_empty() {
         return line_start;
@@ -301,16 +365,24 @@ fn leading_documentation_with(
     let mut parts = Vec::new();
     // Comments are in source order: skip those at or after the declaration.
     let upto = comments.partition_point(|comment| comment.start < cursor);
-    for comment in comments[..upto].iter().filter(|comment| !comment.is_trailing).rev() {
+    for comment in comments[..upto]
+        .iter()
+        .filter(|comment| !comment.is_trailing)
+        .rev()
+    {
         if comment.start >= cursor {
             continue;
         }
-        let end = comment.start.saturating_add(comment.text.len()).min(source.len());
+        let end = comment
+            .start
+            .saturating_add(comment.text.len())
+            .min(source.len());
         if end > cursor {
             continue;
         }
         let gap = source.get(end..cursor)?;
-        if !gap.chars().all(char::is_whitespace) || gap.chars().filter(|ch| *ch == '\n').count() > 1 {
+        if !gap.chars().all(char::is_whitespace) || gap.chars().filter(|ch| *ch == '\n').count() > 1
+        {
             break;
         }
         let Some(text) = normalize_documentation_comment(&comment.text) else {
@@ -337,7 +409,8 @@ fn mask(source: &str) -> (String, Vec<usize>) {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let mut semis = Vec::new();
-    let (mut i, mut block, mut line, mut string, mut escaped) = (0usize, 0usize, false, false, false);
+    let (mut i, mut block, mut line, mut string, mut escaped) =
+        (0usize, 0usize, false, false, false);
     fn blank(out: &mut [u8], i: usize) {
         if i < out.len() && out[i] != b'\n' {
             out[i] = b' ';
@@ -409,50 +482,52 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// The cursor sits between the braces of an `import { }` or `import pkg { }`
-/// statement. `source` is the text typed so far (it may span lines) and
-/// `offset` the cursor byte offset. Never panics on odd offsets.
+/// Find the cursor inside `use pkg/mod path::{...}` without loading modules.
+/// `offset` is a byte offset and may be inside an incomplete statement.
 pub fn import_context(source: &str, offset: usize) -> Option<ImportCursor> {
     let offset = floor_boundary(source, offset);
     let (masked, semis) = mask(source);
     if masked.len() != source.len() {
         return None;
     }
-    let start = semis.iter().copied().filter(|at| *at < offset).max().map_or(0, |at| at + 1);
-    let end = semis.iter().copied().find(|at| *at >= offset).unwrap_or(source.len());
+    let start = semis
+        .iter()
+        .copied()
+        .filter(|at| *at < offset)
+        .max()
+        .map_or(0, |at| at + 1);
+    let end = semis
+        .iter()
+        .copied()
+        .find(|at| *at >= offset)
+        .unwrap_or(source.len());
     let stmt = masked.get(start..end)?;
 
-    // `import [pkg] [type] {`
-    let mut rest = stmt;
-    let mut cursor_at = start;
-    let mut words = Vec::new();
-    loop {
-        let trimmed = rest.trim_start();
-        cursor_at += rest.len() - trimmed.len();
-        let word_len = trimmed.bytes().take_while(|b| is_word_byte(*b)).count();
-        if word_len == 0 {
-            break;
-        }
-        words.push(&trimmed[..word_len]);
-        cursor_at += word_len;
-        rest = &trimmed[word_len..];
-        if words.len() > 3 {
-            return None;
-        }
-    }
-    if words.first() != Some(&"import") {
+    let trimmed = stmt.trim_start();
+    let after_use = trimmed.strip_prefix("use")?.trim_start();
+    let (package, path_and_group) = if let Some(rest) = after_use.strip_prefix("pkg ") {
+        (true, rest.trim_start())
+    } else if let Some(rest) = after_use.strip_prefix("mod ") {
+        (false, rest.trim_start())
+    } else {
+        return None;
+    };
+    let path_start = start + stmt.len() - path_and_group.len();
+    let open_rel = path_and_group.find('{')?;
+    let open = path_start + open_rel;
+    if offset <= open || !path_and_group[..open_rel].ends_with("::") {
         return None;
     }
-    if words[1..].iter().any(|w| *w != "pkg" && *w != "type") {
+    let path = &path_and_group[..open_rel - 2];
+    if path.is_empty() || path.split("::").any(|segment| {
+        segment.is_empty() || !segment.bytes().all(is_word_byte)
+    }) {
         return None;
     }
-    let package = words.contains(&"pkg");
-    let type_only = words.contains(&"type");
-    let open = cursor_at;
-    if masked.as_bytes().get(open) != Some(&b'{') || offset <= open {
-        return None;
-    }
-    let close = masked.get(open + 1..end).and_then(|s| s.find('}')).map(|rel| open + 1 + rel);
+    let close = masked
+        .get(open + 1..end)
+        .and_then(|s| s.find('}'))
+        .map(|rel| open + 1 + rel);
     if close.is_some_and(|close| offset > close) {
         return None;
     }
@@ -461,7 +536,11 @@ pub fn import_context(source: &str, offset: usize) -> Option<ImportCursor> {
     let before = &masked[open + 1..offset];
 
     // The word under the cursor: identifier bytes immediately before it.
-    let typed_len = before.bytes().rev().take_while(|b| is_word_byte(*b)).count();
+    let typed_len = before
+        .bytes()
+        .rev()
+        .take_while(|b| is_word_byte(*b))
+        .count();
     let replace_start = offset - typed_len;
     let typed = source[replace_start..offset].to_string();
 
@@ -483,50 +562,23 @@ pub fn import_context(source: &str, offset: usize) -> Option<ImportCursor> {
         seg_start = seg_end + 1;
     }
 
-    let target = match close {
-        Some(close) => import_target(source, &masked, close + 1, end, package),
-        None => ImportTarget::Missing,
-    };
-    Some(ImportCursor { target, already, current, typed, replace_start, type_only, package, close_at: close })
-}
-
-/// The `from "x"` (or bare `from x`) clause after the closing brace.
-fn import_target(source: &str, masked: &str, from: usize, end: usize, package: bool) -> ImportTarget {
-    let end = end.min(masked.len());
-    let Some(tail) = masked.get(from..end) else {
-        return ImportTarget::Missing;
-    };
-    let trimmed = tail.trim_start();
-    let at = from + (tail.len() - trimmed.len());
-    let Some(after_from) = trimmed.strip_prefix("from").filter(|r| !r.bytes().next().is_some_and(is_word_byte)) else {
-        return ImportTarget::Missing;
-    };
-    let value = after_from.trim_start();
-    let value_at = at + 4 + (after_from.len() - value.len());
-    let text = if let Some(quoted) = value.strip_prefix('"') {
-        let Some(close_rel) = quoted.find('"') else {
-            return ImportTarget::Missing;
-        };
-        source.get(value_at + 1..value_at + 1 + close_rel)
+    let path = path.replace("::", "/");
+    let target = if package {
+        ImportTarget::Package(path)
     } else {
-        let len = value
-            .bytes()
-            .take_while(|b| is_word_byte(*b) || *b == b'/' || *b == b'.')
-            .count();
-        source.get(value_at..value_at + len)
+        ImportTarget::File(path)
     };
-    match text {
-        Some(text) if !text.is_empty() => {
-            if package {
-                ImportTarget::Package(text.to_string())
-            } else {
-                ImportTarget::File(text.to_string())
-            }
-        }
-        _ => ImportTarget::Missing,
-    }
+    Some(ImportCursor {
+        target,
+        already,
+        current,
+        typed,
+        replace_start,
+        type_only: false,
+        package,
+        close_at: close,
+    })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -540,7 +592,13 @@ mod tests {
         type_only: bool,
         already: &HashSet<String>,
     ) -> Result<Vec<ExportItem>, IntelError> {
-        exports_with_budget(target, base_dir, type_only, already, Duration::from_secs(30))
+        exports_with_budget(
+            target,
+            base_dir,
+            type_only,
+            already,
+            Duration::from_secs(30),
+        )
     }
 
     fn temp_module(src: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -557,17 +615,29 @@ mod tests {
     #[test]
     fn resolve_import_path_finds_extensionless_files_and_and_missing_files() {
         let (dir, path) = temp_module("export var a: int = 1;\n");
-        assert_eq!(resolve_import_path(&file("lib"), dir.path()), Some(path.clone()));
-        assert_eq!(resolve_import_path(&file("lib.spar"), dir.path()), Some(path));
+        assert_eq!(
+            resolve_import_path(&file("lib"), dir.path()),
+            Some(path.clone())
+        );
+        assert_eq!(
+            resolve_import_path(&file("lib.spar"), dir.path()),
+            Some(path)
+        );
         // A missing local file still resolves to where it would be (callers stat it).
-        assert_eq!(resolve_import_path(&file("nope"), dir.path()), Some(dir.path().join("nope.spar")));
-        assert_eq!(resolve_import_path(&ImportTarget::Missing, dir.path()), None);
+        assert_eq!(
+            resolve_import_path(&file("nope"), dir.path()),
+            Some(dir.path().join("nope.spar"))
+        );
+        assert_eq!(
+            resolve_import_path(&ImportTarget::Missing, dir.path()),
+            None
+        );
     }
 
     #[test]
     fn lists_exported_and_public_names_only() {
         let (dir, _) = temp_module(
-            "export var port: int = 80;\nvar hidden: int = 1;\nfunction greet(name: str) -> str { return name; };\nprivate function secret() -> int { return 1; };\nexport struct Server { host: str = \"x\"; };\n");
+            "export var port: int = 80;\nvar hidden: int = 1;\nfunction greet(name: string) -> string { return name; };\nprivate function secret() -> int { return 1; };\nexport struct Server { host: string = \"x\"; };\n");
         let items = exports_of(&file("lib.spar"), dir.path(), false, &Default::default()).unwrap();
         let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert!(names.contains(&"port") && names.contains(&"greet") && names.contains(&"Server"));
@@ -598,7 +668,10 @@ mod tests {
         assert_eq!(kind("broken"), Some(ExportKind::Function));
         assert_eq!(kind("bad"), Some(ExportKind::Variable));
         let broken = items.iter().find(|i| i.name == "broken").unwrap();
-        assert!(broken.span.end > broken.span.start, "declaration span is used");
+        assert!(
+            broken.span.end > broken.span.start,
+            "declaration span is used"
+        );
     }
 
     #[test]
@@ -609,13 +682,19 @@ mod tests {
         }
         let (dir, _) = temp_module(&src);
         let tiny = exports_of_with_budget(
-            &file("lib.spar"), dir.path(), false, &Default::default(),
+            &file("lib.spar"),
+            dir.path(),
+            false,
+            &Default::default(),
             std::time::Duration::from_millis(1),
         );
         assert_eq!(tiny.unwrap_err(), IntelError::Timeout);
         let (dir, _) = temp_module("export var a: int = 1;\n");
         let roomy = exports_of_with_budget(
-            &file("lib.spar"), dir.path(), false, &Default::default(),
+            &file("lib.spar"),
+            dir.path(),
+            false,
+            &Default::default(),
             std::time::Duration::from_secs(5),
         );
         assert_eq!(roomy.unwrap().len(), 1);
@@ -623,17 +702,17 @@ mod tests {
 
     #[test]
     fn cursor_reports_current_segment_and_package_flag() {
-        let src = "import pkg { a, b as | } from \"std/fs\";";
+        let src = "use pkg std::fs::{a, b as | };";
         let at = src.find('|').unwrap();
         let cursor = import_context(&src.replace('|', ""), at).unwrap();
         assert!(cursor.package);
         assert_eq!(cursor.current.as_deref(), Some("b"));
         assert!(cursor.already.contains("a") && !cursor.already.contains("b"));
         assert_eq!(cursor.target, ImportTarget::Package("std/fs".into()));
-        let src = "import { | }";
-        let cursor = import_context(&src.replace('|', ""), 9).unwrap();
+        let src = "use mod lib::{ | }";
+        let cursor = import_context(&src.replace('|', ""), src.find('|').unwrap()).unwrap();
         assert!(!cursor.package && cursor.current.is_none());
-        assert_eq!(cursor.target, ImportTarget::Missing);
+        assert_eq!(cursor.target, ImportTarget::File("lib".into()));
     }
 
     #[test]
@@ -699,12 +778,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("a.spar"),
-            "import { b } from \"b.spar\";\nexport var a: int = 1;\n",
+            "use mod b::{ b };\nexport var a: int = 1;\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("b.spar"),
-            "import { a } from \"a.spar\";\nexport var b: int = 2;\n",
+            "use mod a::{ a };\nexport var b: int = 2;\n",
         )
         .unwrap();
         let items = exports_of(&file("a.spar"), dir.path(), false, &Default::default()).unwrap();
@@ -738,12 +817,19 @@ mod tests {
         let (dir, _) = temp_module(&src);
         let started = std::time::Instant::now();
         let items = exports_with_budget(
-            &file("lib.spar"), dir.path(), false, &Default::default(),
+            &file("lib.spar"),
+            dir.path(),
+            false,
+            &Default::default(),
             std::time::Duration::from_secs(60),
         )
         .unwrap();
         assert_eq!(items.len(), 10_000);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
         let v7 = items.iter().find(|i| i.name == "v7").unwrap();
         assert_eq!(v7.doc.as_deref(), Some("doc 7"));
     }
@@ -757,24 +843,38 @@ mod tests {
         let (dir, _) = temp_module(&src);
         let started = std::time::Instant::now();
         let r = exports_with_budget(
-            &file("lib.spar"), dir.path(), false, &Default::default(),
+            &file("lib.spar"),
+            dir.path(),
+            false,
+            &Default::default(),
             std::time::Duration::from_millis(1),
         );
         assert_eq!(r.unwrap_err(), IntelError::Timeout);
-        assert!(started.elapsed() < std::time::Duration::from_millis(400), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
     fn blocking_fifo_target_times_out() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe.spar");
-        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         if !ok {
             return;
         }
         let started = std::time::Instant::now();
         let r = exports_with_budget(
-            &file("pipe.spar"), dir.path(), false, &Default::default(),
+            &file("pipe.spar"),
+            dir.path(),
+            false,
+            &Default::default(),
             std::time::Duration::from_millis(100),
         );
         assert_eq!(r.unwrap_err(), IntelError::Timeout);
@@ -809,21 +909,21 @@ mod tests {
 
     #[test]
     fn import_context_finds_cursor_between_braces() {
-        let src = "import { a, ";
+        let src = "use mod utils::{a, ";
         let c = import_context(src, src.len()).unwrap();
         assert_eq!(c.already.len(), 1);
         assert!(c.already.contains("a"));
         assert_eq!(c.typed, "");
-        assert_eq!(c.target, ImportTarget::Missing);
+        assert_eq!(c.target, ImportTarget::File("utils".into()));
         assert_eq!(c.close_at, None);
     }
 
     #[test]
     fn import_context_reads_target_after_the_cursor_on_the_same_or_later_line() {
-        let src = "import { a, ap }\n    from \"lib.spar\";";
+        let src = "use mod lib::{a, ap };";
         let off = src.find("ap").unwrap() + 2;
         let c = import_context(src, off).unwrap();
-        assert!(matches!(c.target, ImportTarget::File(ref f) if f == "lib.spar"));
+        assert_eq!(c.target, ImportTarget::File("lib".into()));
         assert_eq!(c.typed, "ap");
         assert_eq!(c.replace_start, src.find("ap").unwrap());
         assert!(c.already.contains("a") && !c.already.contains("ap"));
@@ -832,70 +932,76 @@ mod tests {
 
     #[test]
     fn import_context_none_outside_braces() {
-        assert!(import_context("import \"lib.spar\" as l;", 10).is_none());
+        assert!(import_context("use mod lib as l;", 10).is_none());
         assert!(import_context("var x: int = 1;", 5).is_none());
-        let src = "import { a } from \"lib.spar\";";
-        assert!(import_context(src, src.len() - 3).is_none());
+        let src = "use mod lib::{a};";
+        assert!(import_context(src, src.len() - 1).is_none());
         assert!(import_context(src, 3).is_none());
     }
 
     #[test]
     fn import_context_handles_package_form() {
-        let src = "import pkg {  } from \"std/fs\";";
-        let c = import_context(src, "import pkg { ".len()).unwrap();
+        let src = "use pkg std::fs::{  };";
+        let c = import_context(src, "use pkg std::fs::{ ".len()).unwrap();
         assert!(matches!(c.target, ImportTarget::Package(ref p) if p == "std/fs"));
     }
 
     #[test]
     fn import_context_ignores_earlier_statements_and_comments() {
-        let src = "var x: int = 1;\n// import { no }\nimport { a, } from \"m.spar\";";
+        let src = "var x: int = 1;\n// use mod no::{no}\nuse mod m::{a, };";
         let off = src.find("a,").unwrap() + 3;
         let c = import_context(src, off).unwrap();
-        assert!(matches!(c.target, ImportTarget::File(ref f) if f == "m.spar"));
+        assert!(matches!(c.target, ImportTarget::File(ref f) if f == "m"));
         assert!(c.already.contains("a"));
     }
 
     #[test]
     fn import_context_never_panics_on_odd_offsets() {
-        let src = "import { é, ü";
+        let src = "use mod x::{é, ü";
         for off in 0..src.len() + 4 {
             let _ = import_context(src, off);
         }
         let _ = import_context("", 0);
-        let _ = import_context("\"unterminated import { ", 5);
+        let _ = import_context("\"unterminated use mod x::{ ", 5);
     }
 
     #[test]
     fn import_context_cursor_segment_exclusion() {
-        let src = "import { a, b, c }";
+        let src = "use mod x::{a, b, c }";
         let c = import_context(src, src.find('c').unwrap() + 1).unwrap();
         assert_eq!(c.typed, "c");
-        assert_eq!(c.already, ["a", "b"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            c.already,
+            ["a", "b"].iter().map(|s| s.to_string()).collect()
+        );
         let mid = import_context(src, src.find('b').unwrap() + 1).unwrap();
         assert_eq!(mid.typed, "b");
-        assert_eq!(mid.already, ["a", "c"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            mid.already,
+            ["a", "c"].iter().map(|s| s.to_string()).collect()
+        );
     }
 
     #[test]
-    fn import_context_multiline_from_after_comment() {
-        let src = "import { a, }\n  // where from\n  from /* x */ \"lib.spar\";";
+    fn import_context_multiline_group() {
+        let src = "use mod lib::{\n  a,\n  // next item\n  };";
         let c = import_context(src, src.find("a,").unwrap() + 3).unwrap();
-        assert_eq!(c.target, ImportTarget::File("lib.spar".into()));
+        assert_eq!(c.target, ImportTarget::File("lib".into()));
     }
 
     #[test]
     fn import_context_braces_and_semicolons_in_strings() {
-        let src = "var s: str = \"import { x; }\";\nimport { a, } from \"we};ird.spar\";";
+        let src = "var s: string = \"use mod x::{x;}\";\nuse mod lib::{a, };";
         let off = src.rfind("a,").unwrap() + 3;
         let c = import_context(src, off).unwrap();
-        assert_eq!(c.target, ImportTarget::File("we};ird.spar".into()));
+        assert_eq!(c.target, ImportTarget::File("lib".into()));
         // inside the string literal itself there is no import context
         assert!(import_context(src, src.find("x;").unwrap()).is_none());
     }
 
     #[test]
     fn import_context_alias_lists_original_name() {
-        let src = "import { a as z, b";
+        let src = "use mod x::{a as z, b";
         let c = import_context(src, src.len()).unwrap();
         assert_eq!(c.typed, "b");
         assert!(c.already.contains("a") && !c.already.contains("z"));
@@ -903,14 +1009,14 @@ mod tests {
 
     #[test]
     fn import_context_nested_braces_do_not_confuse() {
-        let src = "import { a } from \"x\";\nvar r = { k: 1 };";
+        let src = "use mod x::{a};\nvar r = { k: 1 };";
         assert!(import_context(src, src.find("k:").unwrap()).is_none());
     }
 
     #[test]
-    fn import_target_requires_word_boundary_after_from() {
-        let src = "import { a,  } fromx \"lib.spar\";";
-        let c = import_context(src, "import { a, ".len()).unwrap();
-        assert_eq!(c.target, ImportTarget::Missing);
+    fn import_context_requires_scope_and_path() {
+        assert!(import_context("use pkg::{a}", 12).is_none());
+        assert!(import_context("use pkg std::{a}", "use pkg std::{".len()).is_some());
+        assert!(import_context("import pkg std::{a}", 17).is_none());
     }
 }

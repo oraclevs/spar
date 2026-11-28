@@ -2,7 +2,7 @@
 //!
 //! Each setting can come from four layers. Highest wins:
 //! CLI flag (`--runtime key=value`) > environment variable > manifest
-//! (`struct Runtime` in `spar.package.spar`) > built-in default.
+//! (`struct Runtime` in `SparManifest.spar`) > built-in default.
 //!
 //! The CLI resolves the layers once at startup and [`install`]s the result;
 //! embedders that never call `install` get environment variables plus defaults,
@@ -31,7 +31,7 @@ pub const KEYS: &[(&str, &str, &str, &str)] = &[
     ("native", "bool", "SPAR_NO_NATIVE", "Allow packages that ship native (C/C++/Rust) extensions (default true)."),
     ("nativeDebug", "bool", "SPAR_NATIVE_DEBUG", "Trace native module calls on stderr (default false)."),
     ("asyncWorkers", "int", "SPAR_ASYNC_WORKERS", "Async worker threads, must be > 0 (default min(cpus * 4, 64))."),
-    ("nativeModules", "str", "SPAR_NATIVE_MODULES", "`:`-separated shared libraries to load as native modules (development hook)."),
+    ("nativeModules", "string", "SPAR_NATIVE_MODULES", "`:`-separated shared libraries to load as native modules (development hook)."),
 ];
 
 impl RuntimeSettings {
@@ -40,7 +40,9 @@ impl RuntimeSettings {
         let bool_value = || match value {
             "true" | "on" | "1" => Ok(true),
             "false" | "off" | "0" => Ok(false),
-            _ => Err(format!("runtime setting '{key}' expects true/false, got '{value}'")),
+            _ => Err(format!(
+                "runtime setting '{key}' expects true/false, got '{value}'"
+            )),
         };
         match key {
             "vm" => self.vm = Some(bool_value()?),
@@ -50,7 +52,9 @@ impl RuntimeSettings {
             "nativeDebug" => self.native_debug = Some(bool_value()?),
             "asyncWorkers" => {
                 let n: usize = value.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
-                    format!("runtime setting 'asyncWorkers' expects a positive integer, got '{value}'")
+                    format!(
+                        "runtime setting 'asyncWorkers' expects a positive integer, got '{value}'"
+                    )
                 })?;
                 self.async_workers = Some(n);
             }
@@ -96,7 +100,10 @@ impl RuntimeSettings {
 
 pub fn unknown_key(key: &str) -> String {
     let valid: Vec<&str> = KEYS.iter().map(|k| k.0).collect();
-    format!("unknown runtime setting '{key}' — valid settings: {}", valid.join(", "))
+    format!(
+        "unknown runtime setting '{key}' — valid settings: {}",
+        valid.join(", ")
+    )
 }
 
 static INSTALLED: OnceLock<RuntimeSettings> = OnceLock::new();
@@ -147,9 +154,21 @@ mod tests {
 
     #[test]
     fn cli_beats_env_beats_manifest() {
-        let cli = RuntimeSettings { jit: Some(true), ..Default::default() };
-        let env = RuntimeSettings { jit: Some(false), vm: Some(false), ..Default::default() };
-        let manifest = RuntimeSettings { jit: Some(false), vm: Some(true), bytecode: Some(false), ..Default::default() };
+        let cli = RuntimeSettings {
+            jit: Some(true),
+            ..Default::default()
+        };
+        let env = RuntimeSettings {
+            jit: Some(false),
+            vm: Some(false),
+            ..Default::default()
+        };
+        let manifest = RuntimeSettings {
+            jit: Some(false),
+            vm: Some(true),
+            bytecode: Some(false),
+            ..Default::default()
+        };
         let merged = cli.over(env.over(manifest));
         assert_eq!(merged.jit, Some(true));
         assert_eq!(merged.vm, Some(false));
@@ -165,6 +184,9 @@ mod tests {
         assert_eq!((s.jit, s.async_workers), (Some(false), Some(3)));
         assert!(s.set("asyncWorkers", "0").is_err());
         assert!(s.set("jit", "maybe").is_err());
-        assert!(s.set("nope", "1").unwrap_err().contains("valid settings: vm,"));
+        assert!(s
+            .set("nope", "1")
+            .unwrap_err()
+            .contains("valid settings: vm,"));
     }
 }

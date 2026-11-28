@@ -94,6 +94,84 @@ fn float_bool_and_short_circuit_match() {
 }
 
 #[test]
+fn full_range_u64_arithmetic_matches_tree_walker() {
+    let value = differential(
+        r#"
+        fn previous(value: u64) -> u64 { return value - 1u64; };
+        fn main() -> u64 {
+            return previous(value: 18446744073709551615u64) + 1u64;
+        };
+        "#,
+    );
+    assert_eq!(value, Ok(Value::UInt(u64::MAX)));
+}
+
+#[test]
+fn narrow_width_arithmetic_matches_tree_walker() {
+    let value = differential(
+        r#"
+        fn step(value: i8) -> i8 { return value + 1i8; };
+        fn main() -> i8 { return step(value: 126i8); };
+        "#,
+    );
+    assert_eq!(value, Ok(Value::Fixed(crate::numeric::FixedValue::I8(127))));
+}
+
+#[test]
+fn f32_rounding_matches_tree_walker() {
+    let value = differential(
+        r#"
+        fn round(value: f32) -> f32 { return value + 1f32; };
+        fn main() -> f32 { return round(value: 16777216f32); };
+        "#,
+    );
+    assert_eq!(value, Ok(Value::Fixed(crate::numeric::FixedValue::F32(16777216.0))));
+}
+
+#[test]
+fn numeric_widths_match_universal_bytecode_and_tree_execution() {
+    let source = r#"
+        fn main() -> int {
+            var maximum: u64 = 18446744073709551615u64;
+            var count: u32 = 4294967295u32;
+            var signed: i8 = -128i8;
+            var rounded: f32 = 16777216f32 + 1f32;
+            if maximum > 18446744073709551614u64
+                && count == 4294967295u32
+                && signed < -127i8
+                && rounded == 16777216f32 { return 0; }
+            return 1;
+        };
+    "#;
+    let program = Engine::default().compile_source(source).expect("compiles");
+    assert!(program.bc.get(crate::compiled::FunctionId(0)).is_some());
+    assert_eq!(tier2_differential(source), Ok(0));
+}
+
+#[test]
+fn all_numeric_widths_match_vm_bytecode_and_tree_execution() {
+    let cases = [
+        ("i8", "-128i8", "+ 1i8", "-127i8"),
+        ("i16", "-32768i16", "+ 1i16", "-32767i16"),
+        ("i32", "-2147483648i32", "+ 1i32", "-2147483647i32"),
+        ("i64", "-9223372036854775808i64", "+ 1i64", "-9223372036854775807i64"),
+        ("u8", "255u8", "- 1u8", "254u8"),
+        ("u16", "65535u16", "- 1u16", "65534u16"),
+        ("u32", "4294967295u32", "- 1u32", "4294967294u32"),
+        ("u64", "18446744073709551615u64", "- 1u64", "18446744073709551614u64"),
+        ("f32", "16777216f32", "+ 1f32", "16777216f32"),
+        ("f64", "0.25f64", "+ 0.25f64", "0.5f64"),
+    ];
+    for (ty, initial, arithmetic, expected) in cases {
+        let source = format!("fn main() -> int {{ var value: {ty} = {initial} {arithmetic}; if value == {expected} {{ return 0; }} return 1; }};");
+        let program = Engine::default().compile_source(&source).unwrap();
+        assert!(program.bc.get(crate::compiled::FunctionId(0)).is_some(), "{ty}");
+        assert_eq!(differential_engine(&source), Ok(0), "VM: {ty}");
+        assert_eq!(tier2_differential(&source), Ok(0), "bytecode: {ty}");
+    }
+}
+
+#[test]
 fn mutual_recursion_and_nested_call_arguments_match() {
     let v = differential(
         r#"
@@ -197,7 +275,7 @@ fn loop_bodies_calling_lowered_functions_match() {
 #[test]
 fn value_stays_small() {
     let size = std::mem::size_of::<Value>();
-    assert!(size <= 40, "Value grew to {size} bytes");
+    assert!(size <= 32, "Value grew to {size} bytes");
 }
 
 // ── Tier 2 (universal bytecode) vs the tree walker ──────────────────────────
@@ -237,7 +315,7 @@ fn tier2_strings_records_and_lists_match() {
         r#"
         struct Point { x: int; y: int; };
         fn norm2(p: Point) -> int { return p.x * p.x + p.y * p.y; };
-        fn label(i: int) -> str { return "n" + i.toString(); };
+        fn label(i: int) -> string { return "n" + i.toString(); };
         fn main() -> int {
             var mut total: int = 0;
             for i in range(end: 50) {
@@ -280,7 +358,7 @@ fn tier2_try_catch_break_and_continue_inside_loops_match() {
 fn tier2_exit_and_early_return_match() {
     let v = tier2_differential(
         r#"
-        import pkg { exit } from "std/process";
+        use pkg std::process::{ exit };
         fn stop() -> int { exit(code: 17); return 1; };
         fn main() -> int {
             var mut n: int = 0;
@@ -512,7 +590,7 @@ fn while_with_non_primitive_state_matches_on_the_bytecode_tier() {
     let v = tier2_differential(
         r#"
         fn main() -> int {
-            var mut text: str = "";
+            var mut text: string = "";
             var mut i: int = 0;
             while i < 5 {
                 text = text + i.toString();
@@ -541,7 +619,10 @@ fn while_bodies_run_the_tree_walker_when_forced_off_every_tier() {
         p.bc = crate::runtime::bytecode::BcProgram::empty();
     }
     let outcome = engine.execute_compiled(&program).expect("runs");
-    assert_eq!(outcome.exit_status, 9 * 1_000_000 + 8 * 10_000 + 111 + 20 + 7);
+    assert_eq!(
+        outcome.exit_status,
+        9 * 1_000_000 + 8 * 10_000 + 111 + 20 + 7
+    );
 }
 
 // ── % modulo ────────────────────────────────────────────────────────────────

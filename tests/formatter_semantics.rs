@@ -17,7 +17,7 @@ fn assert_reparse_and_idempotent(source: &str) -> String {
 #[test]
 fn canonical_function_keyword_is_fn() {
     let formatted =
-        assert_reparse_and_idempotent("function greet(name: str) -> str { return name; };\n");
+        assert_reparse_and_idempotent("function greet(name: string) -> string { return name; };\n");
     assert!(formatted.starts_with("fn greet("), "{formatted}");
 }
 
@@ -35,7 +35,7 @@ fn shell_literal_dollar_does_not_turn_into_environment_interpolation() {
 #[test]
 fn shell_word_preserves_literal_and_expression_parts() {
     let formatted = assert_reparse_and_idempotent(
-        "fn main() -> __shell { var name: str = \"spar\"; return __shell { printf '%s\\n' 'literal-$HOME-'${name}; }; };\n",
+        "fn main() -> __shell { var name: string = \"spar\"; return __shell { printf '%s\\n' 'literal-$HOME-'${name}; }; };\n",
     );
     assert!(
         formatted.contains("${name}"),
@@ -50,7 +50,7 @@ fn shell_word_preserves_literal_and_expression_parts() {
 #[test]
 fn shell_args_interpolation_remains_a_whole_word() {
     let formatted = assert_reparse_and_idempotent(
-        "fn main() -> __shell { var args: List<str> = [\"one\", \"two\"]; return __shell { printf '%s\\n' ${args.asArgs()}; }; };\n",
+        "fn main() -> __shell { var args: List<string> = [\"one\", \"two\"]; return __shell { printf '%s\\n' ${args.asArgs()}; }; };\n",
     );
     assert!(
         formatted.contains("${args.asArgs()}"),
@@ -72,10 +72,10 @@ fn shell_command_substitution_and_redirects_reparse() {
 
 #[test]
 fn long_calls_and_signatures_use_vertical_arguments() {
-    let source = r#"fn summarize(accountName: str, serviceName: str, acceptedEventCount: int, rejectedEventCount: int, duplicateEventCount: int) -> str { return buildReport(accountName: accountName, serviceName: serviceName, acceptedEventCount: acceptedEventCount, rejectedEventCount: rejectedEventCount); };"#;
+    let source = r#"fn summarize(accountName: string, serviceName: string, acceptedEventCount: int, rejectedEventCount: int, duplicateEventCount: int) -> string { return buildReport(accountName: accountName, serviceName: serviceName, acceptedEventCount: acceptedEventCount, rejectedEventCount: rejectedEventCount); };"#;
     let formatted = assert_reparse_and_idempotent(source);
     assert!(
-        formatted.contains("fn summarize(\n    accountName: str,"),
+        formatted.contains("fn summarize(\n    accountName: string,"),
         "{formatted}"
     );
     assert!(
@@ -144,7 +144,7 @@ fn long_logical_conditions_wrap_without_changing_precedence() {
 
 #[test]
 fn long_method_signatures_keep_receivers_and_defaults() {
-    let source = "struct Report { total: int = 0; }; impl Report { fn summarize(self, accountName: str, serviceName: str, acceptedEventCount: int, rejectedEventCount: int = 0) -> int { return self.total; }; };";
+    let source = "struct Report { total: int = 0; }; impl Report { fn summarize(self, accountName: string, serviceName: string, acceptedEventCount: int, rejectedEventCount: int = 0) -> int { return self.total; }; };";
     let formatted = assert_reparse_and_idempotent(source);
     assert!(
         formatted.contains("fn summarize(\n        self,\n"),
@@ -159,7 +159,7 @@ fn long_method_signatures_keep_receivers_and_defaults() {
 
 #[test]
 fn wrapping_inside_interpolation_keeps_exact_string_contents() {
-    let source = r#"fn amount(firstAmount: int, secondAmount: int, thirdAmount: int, fourthAmount: int) -> int { return firstAmount + secondAmount + thirdAmount + fourthAmount; }; fn main() -> int { var text: str = "prefix:${amount(firstAmount: 10, secondAmount: 20, thirdAmount: 30, fourthAmount: 40)}:suffix"; if text == "prefix:100:suffix" { return 0; } return 1; };"#;
+    let source = r#"fn amount(firstAmount: int, secondAmount: int, thirdAmount: int, fourthAmount: int) -> int { return firstAmount + secondAmount + thirdAmount + fourthAmount; }; fn main() -> int { var text: string = "prefix:${amount(firstAmount: 10, secondAmount: 20, thirdAmount: 30, fourthAmount: 40)}:suffix"; if text == "prefix:100:suffix" { return 0; } return 1; };"#;
     let formatted = assert_reparse_and_idempotent(source);
     assert_eq!(
         spar::Engine::default()
@@ -204,7 +204,7 @@ fn medium_length_calls_split_each_argument_at_eighty_columns() {
 fn quoted_backslashes_in_shell_words_survive_formatting() {
     // A bare `%s\n` would be re-read with the backslash as an escape and become `%sn`.
     let formatted = assert_reparse_and_idempotent(
-        "fn main() -> ShellResult<int, str> {\n    printf '%s\\n' 'hi' | cat;\n    return ok(value: 0);\n};\n",
+        "fn main() -> ShellResult<int, string> {\n    printf '%s\\n' 'hi' | cat;\n    return ok(value: 0);\n};\n",
     );
     assert!(formatted.contains("'%s\\n'"), "{formatted}");
 }

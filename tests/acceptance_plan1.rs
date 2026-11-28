@@ -104,7 +104,7 @@ fn generic_callable_types_infer_through_calls() {
             r#"
             fn twice<T>(f: fn(value: T) -> T, v: T) -> T { return f(value: f(value: v)); };
             function main() -> int {
-                var s: str = twice(f: |value: str| value + "!", v: "a");
+                var s: string = twice(f: |value: string| value + "!", v: "a");
                 if s != "a!!" { return 1; }
                 return twice(f: |value: int| value * 3, v: 2);
             };
@@ -131,7 +131,7 @@ fn closure_type_errors_are_reported() {
     let message = error(
         r#"
         function main() -> int {
-            var f: fn(value: int) -> str = |value: int| value;
+            var f: fn(value: int) -> string = |value: int| value;
             return 0;
         };
         "#,
@@ -142,7 +142,7 @@ fn closure_type_errors_are_reported() {
 // ── Task 4: canonical structs, overrides, mutability ────────────────────────
 
 const USER: &str = r#"
-    struct User { name: str = "Unknown"; age: int = 18; active: bool = true; };
+    struct User { name: string = "Unknown"; age: int = 18; active: bool = true; };
 "#;
 
 #[test]
@@ -224,10 +224,10 @@ fn impl_instance_static_and_mut_self_methods() {
             impl User {{
                 function isAdult(self) -> bool {{ return self.age >= 18; }};
                 function birthday(mut self) -> void {{ self.age = self.age + 1; }};
-                function child(name: str) -> User {{ return User(name: name, age: 5); }};
+                function child(name: string) -> User {{ return User(name: name, age: 5); }};
             }};
             impl User {{
-                function label(self) -> str {{ return self.name + "!"; }};
+                function label(self) -> string {{ return self.name + "!"; }};
             }};
             function main() -> int {{
                 var mut kid: User = User.child(name: "Tobi");
@@ -316,7 +316,7 @@ fn builtin_methods_and_free_functions_agree() {
         status(
             r#"
             function main() -> int {
-                var s: str = "hello";
+                var s: string = "hello";
                 var xs: [int] = [1, 2, 3];
                 if s.length() != 5 { return 1; }
                 if s.isEmpty() { return 2; }
@@ -384,7 +384,10 @@ fn a_bare_shell_statement_in_a_function_is_rejected_with_a_hint() {
         "#,
     );
     assert!(message.contains("never run"), "{message}");
-    assert!(message.contains("ShellResult") && !message.contains("__shell"), "{message}");
+    assert!(
+        message.contains("ShellResult") && !message.contains("__shell"),
+        "{message}"
+    );
 }
 
 #[test]

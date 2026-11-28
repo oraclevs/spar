@@ -31,7 +31,7 @@ fn generic_type_parameters_are_lexical_and_have_arity() {
     assert!(bare.contains("expects 1 type argument"), "{bare}");
 
     let excess =
-        resolve_err("struct Box<T> { value: T; }; var value: Box<int, str> = { value: 1; };");
+        resolve_err("struct Box<T> { value: T; }; var value: Box<int, string> = { value: 1; };");
     assert!(excess.contains("expects 1 type argument"), "{excess}");
 }
 
@@ -50,7 +50,7 @@ fn generic_call_type_argument_arity_is_resolved() {
     );
 
     let excess = resolve_err(
-        "function identity<T>(value: T) -> T { return value; }; var x: int = identity<int, str>(value: 1);",
+        "function identity<T>(value: T) -> T { return value; }; var x: int = identity<int, string>(value: 1);",
     );
     assert!(excess.contains("at most 1 type argument"), "{excess}");
 
@@ -115,7 +115,7 @@ fn generic_native_call_type_arguments_follow_the_registered_signature() {
 
     let excess = resolve_with(
         registry(),
-        "var value: int = generic::decode<int, str>(text: \"1\");",
+        "var value: int = generic::decode<int, string>(text: \"1\");",
     )
     .expect_err("native generic arity must be validated");
     assert!(excess.contains("at most 1 type argument"), "{excess}");
@@ -158,7 +158,7 @@ fn plain_shell_construction_at_module_scope_is_allowed() {
 
 #[test]
 fn named_type_on_var_resolves_when_type_exists() {
-    let src = "struct Leaf{ name: str; };\nvar someExpr: str = \"a\";\nvar x: Leaf = someExpr;\n";
+    let src = "struct Leaf{ name: string; };\nvar someExpr: string = \"a\";\nvar x: Leaf = someExpr;\n";
     resolve_ok(src); // panics (test fails) if the declared type doesn't resolve
 }
 
@@ -204,7 +204,7 @@ fn named_type_on_section_field_errors_when_type_missing() {
 
 #[test]
 fn resolver_registers_function() {
-    let src = r#"function greet(name: str) -> str { return name; };"#;
+    let src = r#"function greet(name: string) -> string { return name; };"#;
     let sym = resolve_ok(src);
     assert!(sym.functions.contains_key("greet"));
     let f = &sym.functions["greet"];
@@ -359,7 +359,7 @@ fn host_call_with_correct_args_resolves() {
 #[test]
 fn resolver_rejects_duplicate_function() {
     let src = r#"
-        function f(x: str) -> str { return x; };
+        function f(x: string) -> string { return x; };
         function f(y: int) -> int { return y; };
     "#;
     let err = resolve_err(src);
@@ -368,7 +368,7 @@ fn resolver_rejects_duplicate_function() {
 
 #[test]
 fn resolver_call_unknown_function_error() {
-    let src = r#"var x: str = unknown(name: "hi");"#;
+    let src = r#"var x: string = unknown(name: "hi");"#;
     let err = resolve_err(src);
     assert!(err.contains("unknown") || err.contains("undefined"));
 }
@@ -376,8 +376,8 @@ fn resolver_call_unknown_function_error() {
 #[test]
 fn resolver_call_wrong_arg_name_error() {
     let src = r#"
-        function greet(name: str) -> str { return name; };
-        var x: str = greet(wrong: "hi");
+        function greet(name: string) -> string { return name; };
+        var x: string = greet(wrong: "hi");
     "#;
     let err = resolve_err(src);
     assert!(err.contains("wrong") || err.contains("param"));
@@ -388,8 +388,8 @@ fn resolver_var_in_only_one_branch_not_in_outer_scope() {
     // `a` declared only in then-branch, `b` only in else-branch;
     // after the if neither is in scope, so `return a` must produce an error
     let src = r#"
-        function f(x: bool) -> str {
-            if x { var a: str = "yes"; } else { var b: str = "no"; }
+        function f(x: bool) -> string {
+            if x { var a: string = "yes"; } else { var b: string = "no"; }
             return a;
         };
     "#;
@@ -402,20 +402,23 @@ fn resolver_section_param_rejected() {
     // The `section` type was removed entirely, so this is now caught at
     // parse time (a clearer error than the old resolve-time rejection),
     // not by resolve_err (which expects lex/parse to succeed).
-    let src = r#"function f(x: section) -> str { return "hi"; };"#;
+    let src = r#"function f(x: section) -> string { return "hi"; };"#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let err = crate::parser::Parser::new(tokens)
         .parse()
         .expect_err("`section` as a param type must be rejected");
     let err = format!("{err:?}");
-    assert!(err.contains("section") || err.contains("param"), "got: {err}");
+    assert!(
+        err.contains("section") || err.contains("param"),
+        "got: {err}"
+    );
 }
 
 #[test]
 fn resolver_closure_deps_captured() {
     let src = r#"
-        var appName: str = "keel";
-        function greet(prefix: str) -> str { return appName; };
+        var appName: string = "keel";
+        function greet(prefix: string) -> string { return appName; };
     "#;
     let sym = resolve_ok(src);
     let f = &sym.functions["greet"];
@@ -504,41 +507,30 @@ fn schema_validate(
     std::collections::HashMap<String, Vec<crate::ast::SchemaField>>,
     Vec<crate::error::SparError>,
 > {
-    use std::io::Write;
-    use std::path::Path;
-    use tempfile::NamedTempFile;
-
-    let mut schema_file = NamedTempFile::new().unwrap();
-    write!(schema_file, "{}", schema_src).unwrap();
-
-    // Write config that imports the schema temp file
-    let schema_path = schema_file.path().to_str().unwrap().to_string();
-    // Replace the placeholder path in config_src
-    let config_src_resolved = config_src.replace("SCHEMA_PATH", &schema_path);
-
-    let tokens = crate::lexer::Lexer::new(&config_src_resolved)
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("SCHEMA_PATH.spar"), schema_src).unwrap();
+    let tokens = crate::lexer::Lexer::new(config_src)
         .tokenize()
         .unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
-    let base = Path::new(".");
-    crate::loader::validate_schema_imports(&prog, base)
+    crate::loader::validate_schema_imports(&prog, dir.path())
 }
 
 #[test]
 fn valid_config_against_occ_example_passes() {
     let schema_src = r#"schema MainRoute {
-    routeOne: str;
+    routeOne: string;
     redirect: bool;
-    main: List<str>;
+    main: List<string>;
     x: Record;
 };
 "#;
-    let config_src = r#"import schema "SCHEMA_PATH";
+    let config_src = r#"use mod SCHEMA_PATH;
 
 struct MainRoute {
-    routeOne: str = "/main";
+    routeOne: string = "/main";
     redirect: bool = false;
-    main: List<str> = ["main", "ask"];
+    main: List<string> = ["main", "ask"];
     x: Record = {
         host: "localhost";
     };
@@ -550,8 +542,8 @@ struct MainRoute {
 
 #[test]
 fn missing_required_field_is_schema_error() {
-    let schema_src = "schema X { a: int; b: str; };\n";
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\n";
+    let schema_src = "schema X { a: int; b: string; };\n";
+    let config_src = "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\n";
     let errs = schema_validate(schema_src, config_src).unwrap_err();
     let combined = format!("{:?}", errs);
     assert!(
@@ -563,8 +555,8 @@ fn missing_required_field_is_schema_error() {
 
 #[test]
 fn missing_optional_field_is_fine() {
-    let schema_src = "schema X { a: int; b: Option<str>; };\n";
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\n";
+    let schema_src = "schema X { a: int; b: Option<string>; };\n";
+    let config_src = "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\n";
     let result = schema_validate(schema_src, config_src);
     assert!(
         result.is_ok(),
@@ -576,7 +568,8 @@ fn missing_optional_field_is_fine() {
 #[test]
 fn extra_field_not_in_schema_is_error() {
     let schema_src = "schema X { a: int; };\n";
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; extra: str = \"x\"; };\n";
+    let config_src =
+        "use mod SCHEMA_PATH;\nstruct X { a: int = 1; extra: string = \"x\"; };\n";
     let errs = schema_validate(schema_src, config_src).unwrap_err();
     let combined = format!("{:?}", errs);
     assert!(
@@ -590,7 +583,7 @@ fn extra_field_not_in_schema_is_error() {
 fn wrong_type_on_present_field_is_schema_error() {
     let schema_src = "schema X { a: bool; };\n";
     // config declares `a` as `int` instead of `bool`
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\n";
+    let config_src = "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\n";
     let errs = schema_validate(schema_src, config_src).unwrap_err();
     let combined = format!("{:?}", errs);
     assert!(
@@ -606,26 +599,14 @@ fn schema_bound_section_does_not_require_explicit_field_types() {
     // matching a section declared by an `import schema`, must NOT be forced
     // to write `field: Type = value;` on every field — the schema already
     // tells the typechecker each field's expected shape.
-    use std::io::Write;
-    use std::path::Path;
-    use tempfile::NamedTempFile;
-
-    let mut schema_file = NamedTempFile::new().unwrap();
-    writeln!(
-        schema_file,
-        "schema Flutter {{ projectName: str; gitInit: bool; }};"
-    )
-    .unwrap();
-    let schema_path = schema_file.path().to_str().unwrap().to_string();
-
-    let config_src = format!(
-        "import schema \"{schema_path}\";\nstruct Flutter {{ projectName: str = \"oracle\"; gitInit: bool = true; }};\n"
-    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("schema.spar"), "schema Flutter { projectName: string; gitInit: bool; };").unwrap();
+    let config_src = "use mod schema;\nstruct Flutter { projectName: string = \"oracle\"; gitInit: bool = true; };\n";
 
     let tokens = crate::lexer::Lexer::new(&config_src).tokenize().unwrap();
     let program = crate::parser::Parser::new(tokens).parse().unwrap();
 
-    let schema_bindings = crate::loader::validate_schema_imports(&program, Path::new("."))
+    let schema_bindings = crate::loader::validate_schema_imports(&program, dir.path())
         .expect("schema validation must pass — fields match the schema");
 
     let symbols = crate::resolver::Resolver::new()
@@ -644,21 +625,14 @@ fn schema_bound_section_does_not_require_explicit_field_types() {
 fn schema_bound_section_still_checks_value_type_mismatch() {
     // The exemption above must not turn into "anything goes" — a value that
     // doesn't match the schema's declared type must still be caught.
-    use std::io::Write;
-    use std::path::Path;
-    use tempfile::NamedTempFile;
-
-    let mut schema_file = NamedTempFile::new().unwrap();
-    writeln!(schema_file, "schema Flutter {{ gitInit: bool; }};").unwrap();
-    let schema_path = schema_file.path().to_str().unwrap().to_string();
-
-    let config_src =
-        format!("import schema \"{schema_path}\";\nstruct Flutter {{ gitInit: bool = \"yes\"; }};\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("schema.spar"), "schema Flutter { gitInit: bool; };").unwrap();
+    let config_src = "use mod schema;\nstruct Flutter { gitInit: bool = \"yes\"; };\n";
 
     let tokens = crate::lexer::Lexer::new(&config_src).tokenize().unwrap();
     let program = crate::parser::Parser::new(tokens).parse().unwrap();
 
-    let schema_bindings = crate::loader::validate_schema_imports(&program, Path::new("."))
+    let schema_bindings = crate::loader::validate_schema_imports(&program, dir.path())
         .expect("schema validation must pass at the loader stage — value-type checking is the typechecker's job here");
 
     let symbols = crate::resolver::Resolver::new()
@@ -669,14 +643,14 @@ fn schema_bound_section_still_checks_value_type_mismatch() {
             .unwrap_err();
     assert!(
         !errs.is_empty(),
-        "a str value for a schema-declared bool field must still error"
+        "a string value for a schema-declared bool field must still error"
     );
 }
 
 #[test]
 fn missing_required_section_is_schema_error() {
     let schema_src = "schema X { a: int; };\n";
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct Y { z: int = 1; };\n"; // [Y] not [X]
+    let config_src = "use mod SCHEMA_PATH;\nstruct Y { z: int = 1; };\n"; // [Y] not [X]
     let errs = schema_validate(schema_src, config_src).unwrap_err();
     let combined = format!("{:?}", errs);
     assert!(
@@ -689,7 +663,7 @@ fn missing_required_section_is_schema_error() {
 #[test]
 fn legacy_optional_schema_marker_is_rejected() {
     let schema_src = "schema? X { a: int; };\n";
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\n";
+    let config_src = "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\n";
     let error = schema_validate(schema_src, config_src).unwrap_err();
     assert!(format!("{error:?}").contains("Option<T>"));
 }
@@ -699,32 +673,29 @@ fn config_section_with_no_schema_entry_is_ignored() {
     // a struct the schema never mentions is an ordinary struct
     let schema_src = "schema X { a: int; };\n";
     let config_src =
-        "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\nstruct Unrelated { b: str = \"x\"; };\n";
+        "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\nstruct Unrelated { b: string = \"x\"; };\n";
     assert!(schema_validate(schema_src, config_src).is_ok());
 }
 
 #[test]
 fn schema_record_field_validates_record_declaration_type() {
     let schema_src = "schema X { x: Record; };\n";
-    let config_src = r#"import schema "SCHEMA_PATH";
-struct X { x: str = "not-a-record"; };
+    let config_src = r#"use mod SCHEMA_PATH;
+struct X { x: string = "not-a-record"; };
 "#;
     let errs = schema_validate(schema_src, config_src).unwrap_err();
     let combined = format!("{:?}", errs);
-    assert!(combined.contains("Record") && combined.contains("str"), "got: {combined}");
+    assert!(
+        combined.contains("Record") && combined.contains("string"),
+        "got: {combined}"
+    );
 }
 
 #[test]
-fn importing_a_non_schema_file_as_schema_is_error() {
+fn importing_an_ordinary_module_does_not_apply_schema_validation() {
     let not_a_schema = "var x: int = 1;\n"; // no schema declarations
-    let config_src = "import schema \"SCHEMA_PATH\";\nstruct X { a: int = 1; };\n";
-    let errs = schema_validate(not_a_schema, config_src).unwrap_err();
-    let combined = format!("{:?}", errs);
-    assert!(
-        combined.contains("schema file"),
-        "must explain that the imported file is not a schema file: {}",
-        combined
-    );
+    let config_src = "use mod SCHEMA_PATH;\nstruct X { a: int = 1; };\n";
+    assert!(schema_validate(not_a_schema, config_src).is_ok());
 }
 
 // ── Fix 1: two schema imports — Rule 2 must be per combined set ──────────────
@@ -734,30 +705,16 @@ fn importing_a_non_schema_file_as_schema_is_error() {
 /// reject the section declared by schema B (and vice-versa).
 #[test]
 fn two_schema_imports_each_owning_one_section_passes() {
-    use std::io::Write;
-    use std::path::Path;
-    use tempfile::NamedTempFile;
-
-    // Schema A declares [A]
-    let mut schema_a = NamedTempFile::new().unwrap();
-    writeln!(schema_a, "schema A {{ x: int; }};").unwrap();
-
-    // Schema B declares [B]
-    let mut schema_b = NamedTempFile::new().unwrap();
-    writeln!(schema_b, "schema B {{ y: str; }};").unwrap();
-
-    let path_a = schema_a.path().to_str().unwrap().to_string();
-    let path_b = schema_b.path().to_str().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("schemaA.spar"), "schema A { x: int; };").unwrap();
+    std::fs::write(dir.path().join("schemaB.spar"), "schema B { y: string; };").unwrap();
 
     // Config imports both schemas and has both sections
-    let config_src = format!(
-        "import schema \"{path_a}\";\nimport schema \"{path_b}\";\n\
-         struct A {{ x: int = 1; }};\nstruct B {{ y: str = \"hello\"; }};\n"
-    );
+    let config_src = "use mod schemaA;\nuse mod schemaB;\nstruct A { x: int = 1; };\nstruct B { y: string = \"hello\"; };\n";
 
     let tokens = crate::lexer::Lexer::new(&config_src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
-    let result = crate::loader::validate_schema_imports(&prog, Path::new("."));
+    let result = crate::loader::validate_schema_imports(&prog, dir.path());
     assert!(
         result.is_ok(),
         "two schema imports, each owning one section, must pass: {:?}",
@@ -773,19 +730,23 @@ fn two_schema_imports_each_owning_one_section_passes() {
 /// not literally present in the section's own `Field` items as missing.
 #[test]
 fn struct_declaration_spread_requires_migration() {
-    let errors = crate::Engine::default().check_source("struct X { ...Defaults; a: int = 1; };").unwrap_err();
-    assert!(errors.iter().any(|error| error.to_string().contains("expected a name")));
+    let errors = crate::Engine::default()
+        .check_source("struct X { ...Defaults; a: int = 1; };")
+        .unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.to_string().contains("expected a name")));
 }
 
 #[test]
 fn resolver_rejects_self_in_struct_default() {
-    let error = resolve_err("struct Postgres { image: str = self.image; };");
+    let error = resolve_err("struct Postgres { image: string = self.image; };");
     assert!(error.contains("self"), "{error}");
 }
 
 #[test]
 fn resolver_rejects_self_reference_outside_section() {
-    let src = r#"var x: str = self::y;"#;
+    let src = r#"var x: string = self::y;"#;
     let err = resolve_err(src);
     assert!(
         err.contains("self"),
@@ -857,7 +818,9 @@ fn resolver_rejects_unknown_struct_field_type() {
 
 #[test]
 fn resolver_accepts_typed_struct_constructor() {
-    resolve_ok(r#"struct Postgres { image: str = "postgres:16"; }; var postgres: Postgres = Postgres();"#);
+    resolve_ok(
+        r#"struct Postgres { image: string = "postgres:16"; }; var postgres: Postgres = Postgres();"#,
+    );
 }
 
 #[test]
@@ -866,13 +829,13 @@ fn imported_type_selectively_can_bind_a_section() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("types.spar"),
-        "export struct PostgresType{ image: str; };\n",
+        "export struct PostgresType{ image: string; };\n",
     )
     .unwrap();
     let src = concat!(
-        "import { PostgresType } from \"types.spar\";\n",
+        "use mod types::{ PostgresType };\n",
         "struct Postgres {\n",
-        "    image: str = \"postgres:16\";\n",
+        "    image: string = \"postgres:16\";\n",
         "};\n",
     );
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
@@ -892,8 +855,7 @@ fn imported_type_selectively_can_bind_a_section() {
 fn object_literal_resolves_inner_namespace_ref() {
     // resolve_ok's own `.unwrap()` panics with the error detail if this
     // fails to resolve — that panic-on-Err IS the test's failure mode.
-    let src =
-        "var host: str = \"h\";\nvar x: Record = { name: host; };\n";
+    let src = "var host: string = \"h\";\nvar x: Record = { name: host; };\n";
     resolve_ok(src);
 }
 
@@ -925,13 +887,13 @@ fn enum_non_pascal_case_name_errors() {
 
 #[test]
 fn enum_and_type_name_collision_errors() {
-    let errs = resolve_err("struct Devices{ x: str; };\nenum Devices { Ios };\n");
+    let errs = resolve_err("struct Devices{ x: string; };\nenum Devices { Ios };\n");
     assert!(errs.contains("already declared as a type"), "got: {errs}");
 }
 
 #[test]
 fn type_and_enum_name_collision_errors_reverse_order() {
-    let errs = resolve_err("enum Devices { Ios };\nstruct Devices { x: str; };\n");
+    let errs = resolve_err("enum Devices { Ios };\nstruct Devices { x: string; };\n");
     assert!(errs.contains("already declared as an enum"), "got: {errs}");
 }
 
@@ -964,9 +926,9 @@ fn enum_variant_ref_resolves_inside_function_body() {
 #[test]
 fn named_field_access_on_global_var_resolves() {
     let src = r#"
-        struct Human { name: str = ""; age: int = 0; };
+        struct Human { name: string = ""; age: int = 0; };
         var person: Human = Human(name: "Mike", age: 5);
-        var pname: str = person.name;
+        var pname: string = person.name;
     "#;
     resolve_ok(src);
 }
@@ -974,8 +936,8 @@ fn named_field_access_on_global_var_resolves() {
 #[test]
 fn named_field_access_on_function_local_var_resolves() {
     let src = r#"
-        struct Human{ name: str; age: int; };
-        function greet(h: Human) -> str {
+        struct Human{ name: string; age: int; };
+        function greet(h: Human) -> string {
             var local: Human = h;
             return local.name;
         };
@@ -986,7 +948,7 @@ fn named_field_access_on_function_local_var_resolves() {
 #[test]
 fn named_field_access_on_loop_var_resolves() {
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         function looper(people: [Human]) -> int {
             for person in people {
                 if person.name == "jude" { return 6; }
@@ -1112,7 +1074,7 @@ fn function_group_call_from_function_body_resolves() {
 #[test]
 fn function_group_name_colliding_with_import_alias_errors() {
     let src = r#"
-        import "does_not_matter.spar" as EdgeInsect;
+        use mod does_not_matter as EdgeInsect;
         functionGroup EdgeInsect {
             function only() -> int { return 1; }
         };
@@ -1149,9 +1111,9 @@ fn dot_field_access_on_section_resolves() {
 #[test]
 fn dot_field_access_on_global_var_resolves() {
     let src = r#"
-        struct Human { name: str = ""; age: int = 0; };
+        struct Human { name: string = ""; age: int = 0; };
         var person: Human = Human(name: "Mike", age: 5);
-        var pname: str = person.name;
+        var pname: string = person.name;
     "#;
     resolve_ok(src);
 }
@@ -1159,7 +1121,7 @@ fn dot_field_access_on_global_var_resolves() {
 #[test]
 fn dot_field_access_on_loop_var_resolves() {
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         function looper(people: [Human]) -> int {
             for person in people {
                 if person.name == "jude" { return 6; }
@@ -1174,9 +1136,9 @@ fn dot_field_access_on_loop_var_resolves() {
 #[test]
 fn dot_field_access_after_index_resolves() {
     let src = r#"
-        struct Human{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         var people: [Human] = [{ name: "jude"; age: 5; }];
-        var pname: str = people[0].name;
+        var pname: string = people[0].name;
     "#;
     resolve_ok(src);
 }
@@ -1222,7 +1184,7 @@ fn old_style_section_double_colon_field_access_errors_with_migration_hint() {
 
 #[test]
 fn old_style_self_double_colon_errors_with_migration_hint() {
-    let src = r#"struct Server { port: int = 8080; display: str = self::port; };"#;
+    let src = r#"struct Server { port: int = 8080; display: string = self::port; };"#;
     let errs = resolve_err(src);
     assert!(
         errs.to_lowercase().contains("no longer supported") || errs.contains("'.'"),
@@ -1232,7 +1194,7 @@ fn old_style_self_double_colon_errors_with_migration_hint() {
 
 #[test]
 fn unknown_double_colon_namespace_still_gets_generic_error() {
-    let src = r#"var x: str = totallyUnknownThing::field;"#;
+    let src = r#"var x: string = totallyUnknownThing::field;"#;
     let errs = resolve_err(src);
     assert!(
         errs.contains("undefined namespace") || errs.contains("undefined function"),
@@ -1248,8 +1210,8 @@ fn undefined_interpolation_in_a_native_task_run_block_is_a_resolve_error() {
 
 #[test]
 fn defined_interpolations_and_task_params_in_shell_commands_resolve() {
-    resolve_ok("var name: str = \"a\"; task T { run { echo ${name}; }; };");
-    resolve_ok("task Greet(who: str) { run { echo ${who} | cat > out.txt; }; };");
+    resolve_ok("var name: string = \"a\"; task T { run { echo ${name}; }; };");
+    resolve_ok("task Greet(who: string) { run { echo ${who} | cat > out.txt; }; };");
 }
 
 #[test]
@@ -1259,6 +1221,6 @@ fn builtin_stream_type_requires_exactly_one_type_argument() {
     let bare = resolve_err("function consume(values: Stream) -> int { return 0; };");
     assert!(bare.contains("expects 1 type argument"), "{bare}");
 
-    let excess = resolve_err("function consume(values: Stream<int, str>) -> int { return 0; };");
+    let excess = resolve_err("function consume(values: Stream<int, string>) -> int { return 0; };");
     assert!(excess.contains("expects 1 type argument"), "{excess}");
 }

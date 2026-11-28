@@ -33,7 +33,7 @@ fn exec_passes_program_args_to_process_args() {
     std::fs::write(
         &script,
         r#"
-        import pkg { args } from "std/process";
+        use pkg std::process::{ args };
         fn main() -> int { return args().length(); };
         "#,
     )
@@ -100,12 +100,12 @@ fn map_value_preserves_insertion_order_and_replace_in_place() {
         .execute_source(
             r#"
             fn main() -> int {
-                var mut m: Map<str, int> = {};
+                var mut m: Map<string, int> = {};
                 m.insert(key: "a", value: 1);
                 m.insert(key: "b", value: 2);
                 m.insert(key: "c", value: 3);
                 m.insert(key: "b", value: 20);
-                var keys: List<str> = m.keys();
+                var keys: List<string> = m.keys();
                 if keys.get(index: 0).unwrap() != "a" { return 1; }
                 if keys.get(index: 1).unwrap() != "b" { return 2; }
                 if keys.get(index: 2).unwrap() != "c" { return 3; }
@@ -179,14 +179,63 @@ fn map_value_supports_non_string_keys_including_bool_and_float() {
 }
 
 #[test]
+fn float_map_keys_collapse_signed_zero_and_nan_payloads() {
+    let Value::Map(mut map) = Value::Map(vec![].into()) else { unreachable!() };
+    map.insert(Value::Float(0.0), Value::Int(1));
+    assert_eq!(map.get(&Value::Float(-0.0)), Some(&Value::Int(1)));
+    map.insert(Value::Float(-0.0), Value::Int(2));
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&Value::Float(0.0)), Some(&Value::Int(2)));
+
+    let first_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let second_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+    map.insert(Value::Float(first_nan), Value::Int(3));
+    assert_eq!(map.get(&Value::Float(second_nan)), Some(&Value::Int(3)));
+    assert_eq!(map.len(), 2);
+}
+
+#[test]
+fn cloned_maps_keep_independent_key_value_entries() {
+    let Value::Map(mut original) = Value::Map(vec![(Value::Int(1), Value::String("one".into()))].into()) else { unreachable!() };
+    let mut copy = original.clone();
+    copy.insert(Value::Int(1), Value::String("updated".into()));
+    copy.insert(Value::Int(2), Value::String("two".into()));
+    assert_eq!(original.get(&Value::Int(1)), Some(&Value::String("one".into())));
+    assert_eq!(original.get(&Value::Int(2)), None);
+    assert_eq!(copy.get(&Value::Int(1)), Some(&Value::String("updated".into())));
+    original.insert(Value::Int(3), Value::String("three".into()));
+    assert_eq!(copy.get(&Value::Int(3)), None);
+}
+
+#[test]
+fn spar_float_map_lookup_agrees_with_numeric_zero_equality() {
+    let outcome = Engine::new(CompileOptions::default())
+        .execute_source(
+            r#"
+            fn main() -> int {
+                var mut values: Map<float, int> = {};
+                values.insert(key: 0.0, value: 7);
+                if 0.0 != -0.0 { return 1; }
+                if values.get(key: -0.0).unwrap() != 7 { return 2; }
+                values.insert(key: -0.0, value: 9);
+                if values.length() != 1 { return 3; }
+                return values.get(key: 0.0).unwrap();
+            };
+            "#,
+        )
+        .expect("float map key identity must match published equality");
+    assert_eq!(outcome.exit_status, 9);
+}
+
+#[test]
 fn map_value_map_literal_dedupes_duplicate_keys_last_wins() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
             fn main() -> int {
-                var m: Map<str, int> = { a: 1; b: 2; };
+                var m: Map<string, int> = { a: 1; b: 2; };
                 if m.length() != 2 { return 1; }
-                var spread: Map<str, int> = { ...m; a: 9; };
+                var spread: Map<string, int> = { ...m; a: 9; };
                 if spread.get(key: "a").unwrap() != 9 { return 2; }
                 if spread.get(key: "b").unwrap() != 2 { return 3; }
                 if spread.length() != 2 { return 4; }
@@ -213,7 +262,7 @@ fn native_method_calls_on_a_local_receiver_do_not_clone_it() {
         .execute_source(
             r#"
             fn main() -> int {
-                var mut m: Map<str, int> = {};
+                var mut m: Map<string, int> = {};
                 for i in range(end: 4000) { m.insert(key: "k${i}", value: i); }
                 var mut total: int = 0;
                 for i in range(end: 4000) { total = total + m.length(); }
@@ -262,9 +311,9 @@ fn native_method_calls_survive_an_error_in_argument_evaluation() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { parse } from "std/json";
+            use pkg std::json::{ parse };
             fn main() -> int {
-                var mut m: Map<str, int> = {};
+                var mut m: Map<string, int> = {};
                 m.insert(key: "a", value: 1);
                 try {
                     var bad: int = parse<int>(text: "not json");
@@ -293,11 +342,11 @@ fn native_method_calls_survive_an_error_in_argument_evaluation() {
 fn struct_constructor_cycle_reports_cyclic_reference_not_stack_overflow() {
     // check_source only runs lex/parse/resolve/typecheck; the cycle only
     // manifests during evaluation, so this must go through emit_source
-    // (which runs the full pipeline, including eager evaluation of
-    // `#[emit]` structs) to actually exercise the constructor recursion.
+    // (which runs the full pipeline) with an explicit constructor call to
+    // exercise the recursion.
     let compilation = Engine::new(CompileOptions::default()).emit_source(
         r#"
-            #[emit] struct X {
+            struct X {
                 nested: Record = {
                     v: Y().inner.val;
                 };
@@ -307,6 +356,7 @@ fn struct_constructor_cycle_reports_cyclic_reference_not_stack_overflow() {
                     val: X().nested.v;
                 };
             };
+            var sparOutput: Record = { X: X(); };
             "#,
     );
     assert!(
@@ -424,7 +474,7 @@ fn imported_module_state_persists_across_two_calls_into_it() {
     std::fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"counter.spar\" as counter;\n",
+            "use mod counter as counter;\n",
             "async fn a() -> int { return counter::bump(); };\n",
             "async fn b() -> int { return counter::bump(); };\n",
             "async fn main() -> int {\n",
@@ -454,8 +504,8 @@ fn concurrent_async_delays_overlap_not_serialize() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { all } from "std/async";
-            import pkg { sleepMillis } from "std/time";
+            use pkg std::async::{ all };
+            use pkg std::time::{ sleepMillis };
             async fn slow() -> int {
                 sleepMillis(millis: 200);
                 return 1;
@@ -491,8 +541,8 @@ fn dropping_a_nested_runtime_does_not_cancel_sibling_tasks() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { all } from "std/async";
-            import pkg { sleepMillis } from "std/time";
+            use pkg std::async::{ all };
+            use pkg std::time::{ sleepMillis };
             async fn slow(tag: int) -> int {
                 sleepMillis(millis: 150);
                 return tag;
@@ -522,9 +572,9 @@ fn blocking_process_wait_does_not_stall_concurrent_async_work() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { all } from "std/async";
-            import pkg { run } from "std/process";
-            import pkg { nowMillis, sleepMillis } from "std/time";
+            use pkg std::async::{ all };
+            use pkg std::process::{ run };
+            use pkg std::time::{ nowMillis, sleepMillis };
             async fn slowProcess() -> int {
                 var result = run(program: "sleep", args: ["1"]);
                 return result.exitCode;
@@ -568,8 +618,8 @@ fn nested_await_fan_out_does_not_deadlock_the_pool() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { all } from "std/async";
-            import pkg { sleepMillis } from "std/time";
+            use pkg std::async::{ all };
+            use pkg std::time::{ sleepMillis };
             async fn inner() -> int {
                 sleepMillis(millis: 20);
                 return 1;
@@ -602,7 +652,7 @@ fn exit_inside_an_awaited_task_propagates_to_the_awaiting_context() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { exit } from "std/process";
+            use pkg std::process::{ exit };
             async fn quit() -> int {
                 exit(code: 7);
                 return 0;
@@ -634,7 +684,7 @@ fn spawning_a_subtask_after_shutdown_has_started_does_not_hang() {
     let start = Instant::now();
     let result = Engine::new(CompileOptions::default()).execute_source(
         r#"
-            import pkg { sleepMillis } from "std/time";
+            use pkg std::time::{ sleepMillis };
             async fn helper() -> int { return 5; };
             async fn background() -> int {
                 sleepMillis(millis: 100);
@@ -672,7 +722,7 @@ fn concurrent_global_increments_do_not_lose_updates() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { all } from "std/async";
+            use pkg std::async::{ all };
             var mut hits: int = 0;
             async fn bump() -> int {
                 for i in range(end: 2000) { hits = hits + 1; }
@@ -694,22 +744,30 @@ fn concurrent_global_increments_do_not_lose_updates() {
 fn conversion_builtins_execute_in_compiled_functions() {
     let source = r#"
         fn main() -> int {
-            if str(value: 42) != "42" { return 1; }
+            if string(value: 42) != "42" { return 1; }
             if int(value: " 41 ") != 41 { return 2; }
             if float(value: "1.5") != 1.5 { return 3; }
             if bool(value: "true") != true { return 4; }
             return 0;
         };
     "#;
-    let outcome = Engine::default().execute_source(source).expect("conversions run");
+    let outcome = Engine::default()
+        .execute_source(source)
+        .expect("conversions run");
     assert_eq!(outcome.exit_status, 0);
 }
 
 #[test]
 fn invalid_compiled_conversion_reports_the_value() {
     let source = r#"fn main() -> int { return int(value: "not a number"); };"#;
-    let error = Engine::default().execute_source(source).expect_err("invalid int");
-    let rendered = error.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let error = Engine::default()
+        .execute_source(source)
+        .expect_err("invalid int");
+    let rendered = error
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(rendered.contains("cannot convert"), "{rendered}");
 }
 
@@ -720,7 +778,9 @@ fn interpolation_accepts_nested_string_literals() {
         if "n=${int(value: "2")}" != "n=2" { return 2; }
         return 0;
     };"##;
-    let outcome = Engine::default().execute_source(source).expect("nested string interpolation");
+    let outcome = Engine::default()
+        .execute_source(source)
+        .expect("nested string interpolation");
     assert_eq!(outcome.exit_status, 0);
 }
 

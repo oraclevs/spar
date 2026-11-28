@@ -2,6 +2,7 @@ mod async_runtime;
 // Release-time precompiled-bundle identity is reserved for tooling and not wired yet.
 #[allow(dead_code)]
 mod bundle;
+mod command;
 mod core;
 mod data;
 pub(crate) use data::FUNCTION_NAMES as DATA_FUNCTIONS;
@@ -152,6 +153,7 @@ pub fn native_registry() -> crate::runtime::NativeRegistry {
     let mut registry = crate::runtime::NativeRegistry::new();
     async_runtime::register(&mut registry);
     core::register(&mut registry);
+    command::register(&mut registry);
     data::register(&mut registry);
     io::register(&mut registry);
     fs::register(&mut registry);

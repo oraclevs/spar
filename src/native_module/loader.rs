@@ -117,6 +117,8 @@ enum RetKind {
     Any,
     Void,
     Int,
+    UInt,
+    Fixed(crate::numeric::FixedKind),
     Float,
     Bool,
     Str,
@@ -126,6 +128,8 @@ fn ret_kind(ty: &SparType) -> RetKind {
     match ty {
         SparType::Void => RetKind::Void,
         SparType::Int => RetKind::Int,
+        SparType::UInt => RetKind::UInt,
+        SparType::Fixed(kind) => RetKind::Fixed(*kind),
         SparType::Float => RetKind::Float,
         SparType::Bool => RetKind::Bool,
         SparType::Str => RetKind::Str,
@@ -457,7 +461,11 @@ pub fn api_table() -> &'static SparApiV0 {
     &API
 }
 
-fn validate_descriptor(path: &Path, d: &SparModuleDescriptor, symbol_major: u16) -> Result<(), NativeLoadError> {
+fn validate_descriptor(
+    path: &Path,
+    d: &SparModuleDescriptor,
+    symbol_major: u16,
+) -> Result<(), NativeLoadError> {
     let err = |m: String| NativeLoadError::Descriptor {
         path: path.to_path_buf(),
         message: m,
@@ -477,7 +485,11 @@ fn validate_descriptor(path: &Path, d: &SparModuleDescriptor, symbol_major: u16)
             d.abi_major
         )));
     }
-    let supported_minor = if d.abi_major == 0 { 2 } else { SPAR_NATIVE_ABI_MINOR };
+    let supported_minor = if d.abi_major == 0 {
+        2
+    } else {
+        SPAR_NATIVE_ABI_MINOR
+    };
     if d.min_abi_minor > supported_minor {
         return Err(err(format!(
             "module needs ABI {}.{}, runtime provides {}.{}",
@@ -524,13 +536,18 @@ pub fn load_module(path: &Path) -> Result<Arc<LoadedModule>, NativeLoadError> {
             path: canonical.clone(),
             message: e.to_string(),
         })?;
-    let lib: &'static libloading::Library = Box::leak(Box::new(lib));
-    let (entry, symbol_major): (
-        libloading::Symbol<'static, unsafe extern "C" fn() -> *const SparModuleDescriptor>,
-        u16,
-    ) = unsafe { lib.get(SPAR_MODULE_SYMBOL) }
-        .map(|entry| (entry, SPAR_NATIVE_ABI_MAJOR))
-        .or_else(|_| unsafe { lib.get(SPAR_MODULE_SYMBOL_V0) }.map(|entry| (entry, 0)))
+    let (entry, symbol_major): (unsafe extern "C" fn() -> *const SparModuleDescriptor, u16) =
+        unsafe { lib.get(SPAR_MODULE_SYMBOL) }
+        .map(|entry: libloading::Symbol<unsafe extern "C" fn() -> *const SparModuleDescriptor>| {
+            (*entry, SPAR_NATIVE_ABI_MAJOR)
+        })
+        .or_else(|_| {
+            unsafe { lib.get(SPAR_MODULE_SYMBOL_V0) }.map(
+                |entry: libloading::Symbol<unsafe extern "C" fn() -> *const SparModuleDescriptor>| {
+                    (*entry, 0)
+                },
+            )
+        })
         .map_err(|_| NativeLoadError::MissingSymbol {
             path: canonical.clone(),
         })?;
@@ -596,6 +613,10 @@ pub fn load_module(path: &Path) -> Result<Arc<LoadedModule>, NativeLoadError> {
             message: format!("a native module named '{name}' is already loaded"),
         });
     }
+
+    // Once init runs, callbacks or module-owned state may outlive a rejected registration.
+    // Pre-init validation failures instead drop the owned library above.
+    let lib: &'static libloading::Library = Box::leak(Box::new(lib));
 
     let mut builder = ModuleBuilder {
         name: name.clone(),
@@ -931,6 +952,17 @@ fn check_ret(info: &FnInfo, value: Value) -> Result<Value, SparError> {
         (RetKind::Any, _) => true,
         (RetKind::Void, Value::Void) => true,
         (RetKind::Int, Value::Int(_)) => true,
+        (RetKind::UInt, Value::UInt(_)) => true,
+        (RetKind::UInt, Value::Int(value)) if *value >= 0 => return Ok(Value::UInt(*value as u64)),
+        (RetKind::Fixed(kind), Value::Fixed(value)) if value.kind() == kind => true,
+        (RetKind::Fixed(kind), Value::Int(value)) if kind.is_integer() => {
+            return crate::numeric::FixedValue::from_integer(kind, i128::from(*value))
+                .map(Value::Fixed)
+                .ok_or_else(|| fail(format!("native function '{}::{}' returned an integer out of range for {}", info.module, info.name, kind.name())));
+        }
+        (RetKind::Fixed(crate::numeric::FixedKind::F32), Value::Float(value)) => {
+            return Ok(Value::Fixed(crate::numeric::FixedValue::from_float(*value)));
+        }
         (RetKind::Float, Value::Float(_)) => true,
         (RetKind::Bool, Value::Bool(_)) => true,
         (RetKind::Str, Value::String(_)) => true,

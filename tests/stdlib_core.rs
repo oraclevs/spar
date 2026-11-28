@@ -36,7 +36,7 @@ fn check_mode_resolves_implicit_prelude_native_capabilities() {
     .compile(
         r#"
         struct App {
-            name: str = "Spar";
+            name: string = "Spar";
         };
 
         function main() -> int {
@@ -61,7 +61,7 @@ fn explicit_std_root_import_can_replace_implicit_binding() {
     let outcome = engine
         .execute_source(
             r#"
-            import pkg { len } from "std";
+            use pkg std::{ len };
             function main() -> int { return len(value: [1, 2, 3]); };
             "#,
         )
@@ -73,7 +73,7 @@ fn explicit_std_root_import_can_replace_implicit_binding() {
 fn reserved_prelude_name_cannot_be_redeclared() {
     let engine = Engine::new(CompileOptions::default());
     let errors = engine
-        .check_source("function println(value: str) -> void { return; };")
+        .check_source("function println(value: string) -> void { return; };")
         .expect_err("reserved prelude declaration must be rejected");
     assert!(errors
         .iter()
@@ -84,7 +84,7 @@ fn reserved_prelude_name_cannot_be_redeclared() {
 fn intrinsic_panic_name_is_reserved_by_the_prelude() {
     let engine = Engine::new(CompileOptions::default());
     let errors = engine
-        .check_source("function panic(message: str) -> void { return; };")
+        .check_source("function panic(message: string) -> void { return; };")
         .expect_err("panic must remain a reserved prelude/intrinsic binding");
     assert!(errors
         .iter()
@@ -97,16 +97,16 @@ fn text_math_json_and_regex_modules_execute() {
     let outcome = engine
         .execute_source(
             r#"
-            import pkg { upper, contains } from "std/text";
-            import pkg { absInt } from "std/math";
-            import pkg { stringify } from "std/json";
-            import pkg { isMatch } from "std/regex";
+            use pkg std::text::{ upper, contains };
+            use pkg std::math::{ absInt };
+            use pkg std::json::{ stringify };
+            use pkg std::regex::{ isMatch };
 
             function main() -> int {
-                var label: str = upper(value: "spar");
+                var label: string = upper(value: "spar");
                 if !contains(value: label, needle: "PAR") { return 1; }
                 if absInt(value: -9) != 9 { return 2; }
-                var encoded: str = stringify(value: label);
+                var encoded: string = stringify(value: label);
                 if encoded != "\"SPAR\"" { return 3; }
                 if !isMatch(pattern: "^SP", text: label) { return 4; }
                 return 0;
@@ -125,7 +125,7 @@ fn io_supports_blank_println_and_byte_oriented_runtime_io() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { readBytes, writeBytes } from "std/io";
+            use pkg std::io::{ readBytes, writeBytes };
             function main() -> int {
                 println();
                 var input: Bytes = readBytes();
@@ -180,7 +180,7 @@ fn core_builtin_length_methods_share_normal_method_syntax() {
             };
             "#,
         )
-        .expect("str.length and List<T>.length should be registered built-in methods");
+        .expect("string.length and List<T>.length should be registered built-in methods");
     assert_eq!(outcome.exit_status, 7);
 }
 
@@ -246,9 +246,9 @@ fn terminal_helpers_respect_buffered_io_and_expose_controls() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { isStdinTty, isStdoutTty, supportsColor, prompt, cyan, clearLine,
+            use pkg std::terminal::{ isStdinTty, isStdoutTty, supportsColor, prompt, cyan, clearLine,
                 hideCursor, showCursor, saveCursor, restoreCursor,
-                enterAlternateScreen, leaveAlternateScreen, clearToEnd, clearToLineEnd, bell, moveUp, moveDown, moveLeft, moveRight, redIfColor, readKey, width, height } from "std/terminal";
+                enterAlternateScreen, leaveAlternateScreen, clearToEnd, clearToLineEnd, bell, moveUp, moveDown, moveLeft, moveRight, redIfColor, readKey, width, height };
             fn main() -> int {
                 if isStdinTty() || isStdoutTty() || supportsColor() { return 1; }
                 if !readKey(timeoutMs: 0).isNone() { return 8; }

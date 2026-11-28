@@ -70,7 +70,7 @@ fn execute_never_invokes_an_imported_modules_main() {
     fs::write(
         directory.path().join("app.spar"),
         r#"
-            import "library.spar" as library;
+            use mod library as library;
             var importedValue: int = library.value;
             function main() -> int { return importedValue; };
         "#,
@@ -104,12 +104,11 @@ fn emit_keeps_public_configuration_and_hides_internal_values() {
         directory.path().join("config.spar"),
         r#"
             var internal: int = 1;
-            #[emit]
             var visible: int = 2;
             export var exportedButUnmarked: int = 3;
-            #[emit]
-            struct Public { name: str = "spar"; };
-            private struct Private { token: str = "hidden"; };
+            struct Public { name: string = "spar"; };
+            private struct Private { token: string = "hidden"; };
+            var sparOutput: Record = { visible: visible; Public: Public(); };
         "#,
     )
     .unwrap();

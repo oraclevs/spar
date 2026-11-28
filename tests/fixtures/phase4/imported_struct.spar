@@ -1,5 +1,5 @@
-import { Pair } from "types.spar";
+use mod types::{ Pair };
 fn main() -> int {
-    var imported: Pair<str, int> = Pair<str, int>(left: "imported", right: 23);
+    var imported: Pair<string, int> = Pair<string, int>(left: "imported", right: 23);
     return imported.right;
 };

@@ -2,7 +2,7 @@ fn main() -> int {
     try {
         var broken: int = 1 / 0;
     } catch err {
-        var message: str = err.message;
+        var message: string = err.message;
         if err.kind == "runtime" {
             return 7;
         }

@@ -95,6 +95,55 @@ fn run_explicit_task_runs_its_dependency_first() {
 }
 
 #[test]
+fn parameterized_dependencies_run_once_per_bound_argument_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "tasks.spar", r#"
+        task Default(name: string = "dev") { run { echo ${name}; }; };
+        task StartUp {
+            dependsOn: [Default(name: "prod"), Default(name: "prod"), Default()];
+            run { echo started; };
+        };
+    "#);
+    let output = spar(&["run", "startup", "-f", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = String::from_utf8(output.stdout).unwrap();
+    let values: Vec<&str> = lines.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    assert_eq!(values, ["prod", "dev", "started"]);
+}
+
+#[test]
+fn failing_parameterized_dependency_prevents_parent_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "failure.spar", r#"
+        task Build(name: string = "dev") { run { false; }; };
+        task StartUp {
+            dependsOn: [Build(name: "prod")];
+            run { echo SHOULD_NOT_RUN; };
+        };
+    "#);
+    let output = spar(&["run", "startup", "-f", file.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SHOULD_NOT_RUN"));
+}
+
+#[test]
+fn catalog_dump_omits_dependency_literal_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "catalog.spar", r#"
+        task Child(secret: string) { run { echo child; }; };
+        task Root {
+            dependsOn: [Child(secret: "SPAR_PRIVATE_LITERAL")];
+            run { echo root; };
+        };
+    "#);
+    let output = spar(&["dump", "-f", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let catalog = String::from_utf8(output.stdout).unwrap();
+    assert!(catalog.contains("\"arguments\""), "{catalog}");
+    assert!(!catalog.contains("SPAR_PRIVATE_LITERAL"), "{catalog}");
+}
+
+#[test]
 fn run_task_with_typed_argument_interpolates_it() {
     let output = spar(&[
         "run",
@@ -441,7 +490,7 @@ fn show_binds_only_the_requested_task() {
         "show.spar",
         r#"
 task Build { run { echo dependency; }; };
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     dependsOn: [Build];
     confirm: "Do not prompt";
     run bash { echo deploy-${environment}; };
@@ -469,7 +518,7 @@ fn dump_emits_the_complete_lowered_catalog_as_json() {
         directory.path(),
         "dump.spar",
         r#"
-task Deploy(environment: str = "staging", *extra: str) {
+task Deploy(environment: string = "staging", *extra: string) {
     description: "Deploy app";
     private: true;
     group: "release";
@@ -675,7 +724,7 @@ fn named_argument_overrides_one_default_and_leaves_the_other() {
     let file = write_fixture(
         directory.path(),
         "cpd.spar",
-        r#"task Cpd(file: str = "main.dart", out: str = "main") {
+        r#"task Cpd(file: string = "main.dart", out: string = "main") {
     default: true;
     run { echo "compiling ${file} to ${out}"; };
 };"#,
@@ -710,7 +759,7 @@ fn named_arguments_cannot_mix_with_positional_ones_end_to_end() {
     let file = write_fixture(
         directory.path(),
         "cpd.spar",
-        r#"task Cpd(file: str = "main.dart", out: str = "main") {
+        r#"task Cpd(file: string = "main.dart", out: string = "main") {
     run { echo "compiling ${file} to ${out}"; };
 };"#,
     );
@@ -737,8 +786,8 @@ fn native_run_block_executes_with_param_and_global_interpolation() {
     let file = write_fixture(
         directory.path(),
         "native.spar",
-        "export var app: str = \"demo\";\n\
-         task Greet(name: str = \"world\") {\n\
+        "export var app: string = \"demo\";\n\
+         task Greet(name: string = \"world\") {\n\
              run { echo \"hello ${name} from ${app}\"; };\n\
          };\n",
     );
@@ -834,7 +883,7 @@ fn native_block_spreads_variadic_parameters_with_ellipsis() {
     let file = write_fixture(
         directory.path(),
         "variadic.spar",
-        "task Cpd(file: str = \"main.dart\", *tags: str) {\n\
+        "task Cpd(file: string = \"main.dart\", *tags: string) {\n\
              run { echo compile ${file} ...${tags}; };\n\
          };\n",
     );
@@ -872,13 +921,13 @@ fn load_env_values_are_visible_to_stdlib_env_in_native_run_blocks() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr, has } from "std/env";
+use pkg std::env::{ getOr, has };
 
 task ShowEnv {
     run {
-        var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+        var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
         echo "${value}";
     };
 };
@@ -901,6 +950,38 @@ task ShowEnv {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn no_env_excludes_host_variables_from_native_and_bash_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "tasks.spar", r#"#![no_env]
+use pkg std::env::getOr;
+task Native {
+    run {
+        var value: string = getOr(name: "SPAR_CORE_NO_ENV_CLI", fallback: "missing");
+        echo "${value}";
+    };
+};
+task Bash {
+    run bash { printf '%s' "$SPAR_CORE_NO_ENV_CLI"; };
+};
+task Explicit {
+    env: { SPAR_CORE_NO_ENV_CLI: "configured"; };
+    run bash { printf '%s' "$SPAR_CORE_NO_ENV_CLI"; };
+};
+"#);
+    for (task, expected) in [("Native", "missing"), ("Bash", ""), ("Explicit", "configured")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_spar"))
+            .args(["run", task, "-f", "tasks.spar"])
+            .current_dir(dir.path())
+            .env("SPAR_CORE_NO_ENV_CLI", "ambient")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
 #[test]
 fn load_env_wins_over_host_environment_in_stdlib_env() {
     let dir = tempfile::tempdir().unwrap();
@@ -908,13 +989,13 @@ fn load_env_wins_over_host_environment_in_stdlib_env() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr } from "std/env";
+use pkg std::env::{ getOr };
 
 task ShowEnv {
     run {
-        var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+        var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
         echo "${value}";
     };
 };
@@ -939,12 +1020,12 @@ fn load_env_values_are_visible_to_stdlib_env_in_file_level_vars() {
     write_fixture(
         dir.path(),
         "config.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr } from "std/env";
+use pkg std::env::{ getOr };
 
-#[emit]
-var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+var sparOutput: Record = { value: value; };
 "#,
     );
     let output = Command::new(env!("CARGO_BIN_EXE_spar"))
@@ -1005,7 +1086,7 @@ fn exit_in_a_native_run_body_ends_the_task_with_that_code() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"import pkg { exit } from "std/process";
+        r#"use pkg std::process::{ exit };
 
 task Guard {
     run {
@@ -1033,7 +1114,7 @@ fn exit_zero_in_a_native_run_body_succeeds_and_skips_the_rest() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"import pkg { exit } from "std/process";
+        r#"use pkg std::process::{ exit };
 
 task Done {
     run {
@@ -1098,9 +1179,9 @@ fn exec_children_see_variables_set_with_std_env_and_loaded_from_dotenv() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { set } from "std/env";
+use pkg std::env::{ set };
 
 task Show {
     env: { SPAR_EXEC_FROM_TASK: "task"; };
@@ -1130,20 +1211,24 @@ task Show {
 // Regression: a plain `run bash { }` task command spawns its subprocess via
 // `super::environment::apply(&mut child, &bound_task.task.environment)`
 // (executor.rs) directly — no compiled Runtime/RuntimeContext in between, so
-// unlike a native `run { }` block (which gets `@LoadEnv` reapplied when its
+// unlike a native `run { }` block (which gets `#![LoadEnv]` reapplied when its
 // entry module's `ensure_module` runs) this path's precedence depends solely
 // on `task_lowering.rs`'s own environment map. That map used to filter out
 // any dotenv-loaded key the host process already had
 // (`.filter(|(key, _)| std::env::var_os(key).is_none())`), so the spawned
-// command inherited the host's value instead of the `@LoadEnv` file's.
+// command inherited the host's value instead of the `#![LoadEnv]` file's.
 #[test]
 fn bash_run_block_children_see_load_env_values_over_host_environment() {
     let dir = tempfile::tempdir().unwrap();
-    write_fixture(dir.path(), ".env", "SPAR_BASH_LOADENV_PRECEDENCE=from-dotenv\n");
+    write_fixture(
+        dir.path(),
+        ".env",
+        "SPAR_BASH_LOADENV_PRECEDENCE=from-dotenv\n",
+    );
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
 task Show {
     run bash { printenv SPAR_BASH_LOADENV_PRECEDENCE; };
@@ -1219,7 +1304,7 @@ fn env_prefix_values_interpolate_in_native_run_bodies() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"var secret: str = "sec ret";
+        r#"var secret: string = "sec ret";
 var port: int = 5432;
 
 task Show {
@@ -1257,7 +1342,7 @@ fn env_prefix_values_interpolate_in_scripts_run_by_the_compiled_runtime() {
         dir.path(),
         "script.spar",
         r#"function main() -> __shell {
-    var secret: str = "s3";
+    var secret: string = "s3";
     return __shell {
         SPAR_X="${secret}-x" printenv SPAR_X;
     };
@@ -1294,7 +1379,7 @@ fn dump_lists_environment_keys_but_never_their_values() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
 task Serve {
     env: { PORT: "8080"; TOKEN: "hunter2-from-task"; };

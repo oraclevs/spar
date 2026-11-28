@@ -105,6 +105,9 @@ fn native_block_runner<'a>(
         // prefix, e.g. `-f tasks.spar`) would otherwise leave the runtime
         // with an empty working directory.
         let mut context = spar::RuntimeContext::for_base_dir(compiled.base_dir());
+        if task.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         if let Some(cwd) = cwd {
             context.set_cwd(cwd.to_path_buf());
         }
@@ -359,10 +362,15 @@ fn parse_args(args: &[String]) -> Cmd {
 
 /// Leading `--runtime key=value` / `-R key=value` flags. Returns the settings and the
 /// index of the first argument that is not one of them.
-fn parse_runtime_flags(args: &[String]) -> Result<(spar::runtime_config::RuntimeSettings, usize), String> {
+fn parse_runtime_flags(
+    args: &[String],
+) -> Result<(spar::runtime_config::RuntimeSettings, usize), String> {
     let mut settings = spar::runtime_config::RuntimeSettings::default();
     let mut index = 0;
-    while matches!(args.get(index).map(String::as_str), Some("--runtime" | "-R")) {
+    while matches!(
+        args.get(index).map(String::as_str),
+        Some("--runtime" | "-R")
+    ) {
         let Some(pair) = args.get(index + 1) else {
             return Err("`--runtime` requires key=value".into());
         };
@@ -760,7 +768,7 @@ COMMANDS:
     new           <name> [--app|--lib|--config]
                                         Create a new spar project directory (defaults to --app)
     init          [name] [--app|--lib|--config]
-                                        Create spar.package.spar in the current directory
+                                        Create SparManifest.spar in the current directory
     add           <alias> <request>     Add/update a dependency, resolve, and lock it
     remove        <alias>               Remove a dependency and re-lock
     install       [--offline]           Materialize every locked dependency into the store
@@ -828,7 +836,7 @@ fn compile_options_for_path(path: &Path) -> Result<CompileOptions, String> {
     let Some(project_dir) = absolute.parent().and_then(|parent| {
         parent
             .ancestors()
-            .find(|directory| directory.join("spar.package.spar").is_file())
+            .find(|directory| directory.join("SparManifest.spar").is_file())
     }) else {
         return Ok(options);
     };
@@ -838,7 +846,10 @@ fn compile_options_for_path(path: &Path) -> Result<CompileOptions, String> {
         let lockfile =
             spar::package::Lockfile::read(&lock_path).map_err(|error| error.to_string())?;
         let store = spar::package::PackageStore::new(spar::package::StorePaths::from_env());
-        options.locator = Some(spar::package::ModuleLocator::for_root(lockfile.clone(), store.clone()));
+        options.locator = Some(spar::package::ModuleLocator::for_root(
+            lockfile.clone(),
+            store.clone(),
+        ));
         locked = Some((lockfile, store));
     }
     // Native extension packages (root project and locked dependencies).
@@ -863,7 +874,9 @@ fn compile_options_for_path_or_exit(path: &Path) -> CompileOptions {
 /// Developer command: print the register bytecode of every function the VM
 /// tier lowered (functions not listed run on the tree-walking runtime).
 fn cmd_dis(path: &str) {
-    match Engine::new(compile_options_for_path_or_exit(Path::new(path))).compile_path(Path::new(path)) {
+    match Engine::new(compile_options_for_path_or_exit(Path::new(path)))
+        .compile_path(Path::new(path))
+    {
         Ok(program) => print!("{}", program.disassemble()),
         Err(errors) => {
             let src = read_file(path);
@@ -1309,7 +1322,7 @@ fn cmd_exec(path: &str, program_args: Vec<String>, runtime: spar::runtime_config
             absolute.parent().and_then(|parent| {
                 parent
                     .ancestors()
-                    .map(|dir| dir.join("spar.package.spar"))
+                    .map(|dir| dir.join("SparManifest.spar"))
                     .find(|manifest| manifest.is_file())
             })
         })
@@ -1349,7 +1362,11 @@ fn cmd_exec_installed(path: &str, program_args: Vec<String>) {
     }
 }
 
-fn cmd_run_app(name: &str, program_args: Vec<String>, runtime: spar::runtime_config::RuntimeSettings) {
+fn cmd_run_app(
+    name: &str,
+    program_args: Vec<String>,
+    runtime: spar::runtime_config::RuntimeSettings,
+) {
     let cwd = std::env::current_dir().unwrap_or_else(|error| {
         eprintln!("error: cannot determine current directory: {error}");
         std::process::exit(1);
@@ -1489,7 +1506,7 @@ fn cmd_package_init(name: Option<String>, kind: spar::package::PackageKind) {
     });
     let manifest = package_exit_on_error(spar::package::commands::init(&dir, &name, kind));
     println!(
-        "created spar.package.spar for '{}' ({})",
+        "created SparManifest.spar for '{}' ({})",
         manifest.name,
         kind.as_str()
     );
@@ -1574,7 +1591,7 @@ fn task_json(task: &spar::runner::Task) -> serde_json::Value {
         .iter()
         .map(|parameter| {
             let kind = match parameter.kind {
-                spar::runner::ScalarKind::Str => "str",
+                spar::runner::ScalarKind::Str => "string",
                 spar::runner::ScalarKind::Int => "int",
                 spar::runner::ScalarKind::Float => "float",
                 spar::runner::ScalarKind::Bool => "bool",
@@ -1610,7 +1627,16 @@ fn task_json(task: &spar::runner::Task) -> serde_json::Value {
         "group": task.group,
         "private": task.private,
         "confirm": task.confirm,
-        "dependencies": task.dependencies,
+        "dependencies": task.dependencies.iter().map(|dependency| {
+            if dependency.arguments.is_empty() {
+                serde_json::json!(dependency.task)
+            } else {
+                serde_json::json!({
+                    "task": dependency.task,
+                    "arguments": dependency.arguments.iter().map(|argument| &argument.name).collect::<Vec<_>>()
+                })
+            }
+        }).collect::<Vec<_>>(),
         "parameters": parameters,
         // Keys only. Values come from `.env` files and `env:` blocks and are
         // often secrets; a catalog dump must never print them.
@@ -1817,7 +1843,7 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.name, "myapp");
         let project_dir = base.path().join("myapp");
-        assert!(project_dir.join("spar.package.spar").is_file());
+        assert!(project_dir.join("SparManifest.spar").is_file());
         assert!(project_dir.join(&manifest.entry).is_file());
     }
 
@@ -2133,7 +2159,9 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
     fn parse_args_exec_preserves_arguments_after_double_dash() {
         let args = ["spar", "exec", "app.spar", "--", "one", "two", "--flag"].map(str::to_owned);
         match parse_args(&args) {
-            Cmd::Exec { path, program_args, .. } => {
+            Cmd::Exec {
+                path, program_args, ..
+            } => {
                 assert_eq!(path, "app.spar");
                 assert_eq!(program_args, vec!["one", "two", "--flag"]);
             }
@@ -2145,7 +2173,9 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
     fn parse_args_exec_without_double_dash_still_collects_trailing_args() {
         let args = ["spar", "exec", "app.spar", "one"].map(str::to_owned);
         match parse_args(&args) {
-            Cmd::Exec { path, program_args, .. } => {
+            Cmd::Exec {
+                path, program_args, ..
+            } => {
                 assert_eq!(path, "app.spar");
                 assert_eq!(program_args, vec!["one"]);
             }
@@ -2253,8 +2283,8 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
         ));
         // A `;` inside a string must not be mistaken for the statement
         // terminator.
-        assert!(!repl_fragment_complete("var x: str = \"a;b\""));
-        assert!(repl_fragment_complete("var x: str = \"a;b\";"));
+        assert!(!repl_fragment_complete("var x: string = \"a;b\""));
+        assert!(repl_fragment_complete("var x: string = \"a;b\";"));
     }
 
     #[test]
@@ -2294,7 +2324,7 @@ mod emit_tests {
 
     #[test]
     fn plain_var_not_in_emit_output() {
-        let json = emit_src("#[emit]\nvar shown: int = 1;\nvar secret: str = \"hidden\";");
+        let json = emit_src("var shown: int = 1;\nvar secret: string = \"hidden\";\nvar sparOutput: Record = { shown: shown; };");
         assert!(
             json.get("secret").is_none(),
             "unmarked var must not appear in emit output"
@@ -2303,22 +2333,23 @@ mod emit_tests {
     }
 
     #[test]
-    fn emit_marked_var_in_emit_output() {
-        let json = emit_src("#[emit]\nvar name: str = \"keel\";");
+    fn selected_var_in_emit_output() {
+        let json = emit_src("var name: string = \"keel\";\nvar sparOutput: Record = { name: name; };");
         assert_eq!(json["name"], "keel");
     }
 
     #[test]
     fn regular_section_in_emit_output() {
-        let json = emit_src("#[emit]\nstruct Server { port: int = 8080; };");
+        let json = emit_src("struct Server { port: int = 8080; };\nvar sparOutput: Record = { Server: Server(); };");
         assert!(json.get("Server").is_some());
         assert_eq!(json["Server"]["port"], 8080);
     }
 
     #[test]
     fn unmarked_section_not_in_emit_output() {
-        let json =
-            emit_src("#[emit]\nvar keep: int = 1;\nprivate struct Defaults { timeout: int = 30; };");
+        let json = emit_src(
+            "var keep: int = 1;\nprivate struct Defaults { timeout: int = 30; };\nvar sparOutput: Record = { keep: keep; };",
+        );
         assert!(
             json.get("Defaults").is_none(),
             "unmarked section must not appear in emit"
@@ -2329,8 +2360,8 @@ mod emit_tests {
     fn private_section_still_resolvable_by_public_section() {
         let src = r#"
 private struct Defaults { timeout: int = 30; };
-#[emit]
 struct Server { timeout: int = Defaults().timeout; };
+var sparOutput: Record = { Server: Server(); };
 "#;
         let json = emit_src(src);
         assert!(json.get("Defaults").is_none());
@@ -2340,11 +2371,11 @@ struct Server { timeout: int = Defaults().timeout; };
     #[test]
     fn nested_section_embedded_in_parent() {
         let src = r#"
-#[emit]
 struct MetaData {
-    tool: str = "stackforge";
+    tool: string = "stackforge";
     manual: Record = { author: "occ"; };
 };
+var sparOutput: Record = { MetaData: MetaData(); };
 "#;
         let json = emit_src(src);
         assert!(
@@ -2367,12 +2398,10 @@ struct MetaData {
     #[test]
     fn full_example_matches_expected_output() {
         let src = r#"
-var options: [str] = ["one","two","three"];
-#[emit]
+var options: [string] = ["one","two","three"];
 struct Man { aster: int = 6; };
-#[emit]
 struct MetaData {
-    tool:    str = "stackforge";
+    tool:    string = "stackforge";
     version: int = Man().aster;
     askter:  bool = false;
     manual: Record = {
@@ -2381,6 +2410,7 @@ struct MetaData {
         options: options;
     };
 };
+var sparOutput: Record = { Man: Man(); MetaData: MetaData(); };
 "#;
         let json = emit_src(src);
 

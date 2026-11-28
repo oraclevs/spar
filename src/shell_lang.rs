@@ -795,7 +795,7 @@ impl<'a> BodyParser<'a> {
                 .map(|entry| entry.name.to_ascii_lowercase())
                 .unwrap_or_else(|| "name".to_string());
             return Err(self.error(format!(
-                "environment assignment requires a command; use `export {assignment}` or Spar `var {variable}: str = \"...\";`"
+                "environment assignment requires a command; use `export {assignment}` or Spar `var {variable}: string = \"...\";`"
             )));
         }
         let program = self.expect_word("expected an executable name")?;
@@ -805,7 +805,7 @@ impl<'a> BodyParser<'a> {
                     "'{}' looks like a Spar function call, not a shell command — function \
                      calls are not supported inside a native command chain (after ';', '&&', \
                      or '||'); capture the command's result instead: \
-                     `var ok: str = $(cmd && echo \"true\" || echo \"false\"); \
+                     `var ok: string = $(cmd && echo \"true\" || echo \"false\"); \
                      if ok == \"true\" {{ ... }} else {{ ... }}`",
                     program.text
                 ),
@@ -1251,7 +1251,8 @@ fn relocate_tokens(
         let start = real_origin + (token.span.start - synthetic_origin);
         let end = real_origin + token.span.end.saturating_sub(synthetic_origin);
         let col = word_span.col + start.saturating_sub(word_span.start) as u32;
-        token.span = Span::new(start, end.max(start), word_span.line, col).with_file(word_span.file);
+        token.span =
+            Span::new(start, end.max(start), word_span.line, col).with_file(word_span.file);
     }
 }
 
@@ -1260,7 +1261,7 @@ fn parse_word_expression(
     real_origin: usize,
     span: &Span,
 ) -> Result<crate::ast::Expr, SparError> {
-    const PREFIX: &str = "var __shell_interpolation: str = ";
+    const PREFIX: &str = "var __shell_interpolation: string = ";
     let wrapped = format!("{PREFIX}{source};");
     let mut tokens = crate::lexer::Lexer::new(&wrapped).tokenize()?;
     relocate_tokens(&mut tokens, PREFIX.len(), real_origin, span);
@@ -1469,7 +1470,9 @@ mod tests {
 
     #[test]
     fn shell_lang_rejects_a_dangling_pipeline() {
-        let tokens = Lexer::new("__shell { a |; }").tokenize().expect("lex failed");
+        let tokens = Lexer::new("__shell { a |; }")
+            .tokenize()
+            .expect("lex failed");
         let err = parse_shell_block(&tokens).expect_err("dangling pipe must fail");
         assert!(err.to_string().contains("pipe"), "got: {err}");
     }
@@ -1594,9 +1597,7 @@ mod tests {
 
     #[test]
     fn shell_lang_command_sugar_uses_the_same_segment_parser() {
-        let tokens = Lexer::new("~ echo hello;")
-            .tokenize()
-            .expect("lex failed");
+        let tokens = Lexer::new("~ echo hello;").tokenize().expect("lex failed");
         let (expression, consumed) =
             parse_command_expression(&tokens).expect("command parse failed");
         assert_eq!(consumed, tokens.len() - 1);

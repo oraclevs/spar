@@ -1,4 +1,4 @@
 schema Server {
-    host: str;
+    host: string;
     port: Option<int>;
 };

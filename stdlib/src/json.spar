@@ -1,11 +1,11 @@
-fn parse<T>(text: str) -> T {
+fn parse<T>(text: string) -> T {
     return nativeJson::parse<T>(text: text);
 };
 
-fn stringify(value: Any) -> str {
+fn stringify(value: Any) -> string {
     return nativeJson::stringify(value: value);
 };
 
-fn stringifyPretty(value: Any) -> str {
+fn stringifyPretty(value: Any) -> string {
     return nativeJson::stringifyPretty(value: value);
 };

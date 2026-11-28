@@ -8,7 +8,7 @@ fn plan3_acceptance_mixes_process_bytes_structured_values_and_back_to_bytes() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { take } from "std/data";
+            use pkg std::data::{ take };
 
             function firstOnly(rows: Stream<Record>) -> Stream<Record> {
                 return rows |> take(count: 1);
@@ -47,7 +47,7 @@ fn plan3_acceptance_process_values_preserve_stream_and_result_boundaries() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command } from "std/process";
+            use pkg std::process::{ command };
 
             function main() -> int {
                 var liveCommand: Command = command(

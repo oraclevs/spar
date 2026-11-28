@@ -1,31 +1,31 @@
-fn join(left: str, right: str) -> str {
+fn join(left: string, right: string) -> string {
     return nativePath::join(left: left, right: right);
 };
 
-fn basename(path: str) -> str {
+fn basename(path: string) -> string {
     return nativePath::basename(path: path);
 };
 
-fn dirname(path: str) -> str {
+fn dirname(path: string) -> string {
     return nativePath::dirname(path: path);
 };
 
-fn extension(path: str) -> str {
+fn extension(path: string) -> string {
     return nativePath::extension(path: path);
 };
 
-fn normalize(path: str) -> str {
+fn normalize(path: string) -> string {
     return nativePath::normalize(path: path);
 };
 
-fn isAbsolute(path: str) -> bool {
+fn isAbsolute(path: string) -> bool {
     return nativePath::isAbsolute(path: path);
 };
 
-fn absolute(path: str) -> str {
+fn absolute(path: string) -> string {
     return nativePath::absolute(path: path);
 };
 
-fn relative(from: str, to: str) -> str {
+fn relative(from: string, to: string) -> string {
     return nativePath::relative(from: from, to: to);
 };

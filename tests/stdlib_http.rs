@@ -24,7 +24,7 @@ fn http_get_works_against_loopback_server() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, HttpResponse }};
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/health");
             if response.status != 200 {{ return 1; }}
@@ -53,7 +53,7 @@ fn http_response_methods_expose_text_json_and_success_status() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, HttpResponse }};
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/user");
             if response.text() != "{{\"name\":\"Ada\",\"active\":true}}" {{ return 1; }}
@@ -96,7 +96,7 @@ fn http_response_status_helpers_classify_client_and_server_errors() {
         let address = listener.local_addr().unwrap();
         let source = format!(
             r#"
-            import pkg {{ get, HttpResponse }} from "std/http";
+            use pkg std::http::{{ get, HttpResponse }};
             async fn main() -> int {{
                 var response: HttpResponse = await get(url: "http://{address}/status");
                 if response.{expected_method}() != true {{ return 1; }}
@@ -129,7 +129,7 @@ fn http_response_json_rejects_invalid_or_non_object_json() {
         let address = listener.local_addr().unwrap();
         let source = format!(
             r#"
-            import pkg {{ get, HttpResponse }} from "std/http";
+            use pkg std::http::{{ get, HttpResponse }};
             async fn main() -> int {{
                 var response: HttpResponse = await get(url: "http://{address}/json");
                 var payload: Record = response.json<Record>();
@@ -152,7 +152,9 @@ fn http_response_json_rejects_invalid_or_non_object_json() {
         server.join().unwrap();
         let rendered = format!("{errors:?}");
         assert!(
-            rendered.contains("invalid JSON") || rendered.contains("JSON object") || rendered.contains("expected Record, found array"),
+            rendered.contains("invalid JSON")
+                || rendered.contains("JSON object")
+                || rendered.contains("expected Record, found array"),
             "unexpected error: {rendered}"
         );
     }
@@ -164,7 +166,7 @@ fn http_response_reports_the_content_type() {
     let address = listener.local_addr().unwrap();
     let source = format!(
         r#"
-        import pkg {{ get, HttpResponse }} from "std/http";
+        use pkg std::http::{{ get, HttpResponse }};
         async fn main() -> int {{
             var response: HttpResponse = await get(url: "http://{address}/page");
             if response.contentType.unwrap() != "text/html; charset=utf-8" {{ return 1; }}

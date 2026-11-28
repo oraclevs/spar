@@ -59,6 +59,14 @@ pub fn from_str<T: serde::de::DeserializeOwned>(src: &str) -> Result<T, SparDese
 }
 
 pub fn from_eval<T: serde::de::DeserializeOwned>(result: &EvalResult) -> Result<T, SparDeserError> {
+    if let Some(output) = result.globals.get("sparOutput") {
+        if !matches!(output, ConfigValue::Object(_)) {
+            return Err(SparDeserError::Serde(
+                "`sparOutput` must be a Record".into(),
+            ));
+        }
+        return T::deserialize(ValueDeserializer { value: output });
+    }
     T::deserialize(SparDeserializer {
         globals: &result.globals,
         structs: &result.structs,
@@ -147,6 +155,14 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
         match self.value {
             ConfigValue::Str(s) => visitor.visit_str(s),
             ConfigValue::Int(n) => visitor.visit_i64(*n),
+            ConfigValue::UInt(n) => visitor.visit_u64(*n),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I8(value)) => visitor.visit_i8(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I16(value)) => visitor.visit_i16(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I32(value)) => visitor.visit_i32(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U8(value)) => visitor.visit_u8(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U16(value)) => visitor.visit_u16(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U32(value)) => visitor.visit_u32(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::F32(value)) => visitor.visit_f32(*value),
             ConfigValue::Float(f) => visitor.visit_f64(*f),
             ConfigValue::Bool(b) => visitor.visit_bool(*b),
             ConfigValue::List(vs) => visitor.visit_seq(ListSeqAccess { iter: vs.iter() }),
@@ -158,7 +174,9 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
                 iter: entries.iter(),
                 next_value: None,
             }),
-            ConfigValue::Option(Some(value)) => ValueDeserializer { value }.deserialize_any(visitor),
+            ConfigValue::Option(Some(value)) => {
+                ValueDeserializer { value }.deserialize_any(visitor)
+            }
             ConfigValue::Option(None) => visitor.visit_unit(),
             ConfigValue::Result(_) => Err(<SparDeserError as de::Error>::custom(
                 "Result values are runtime values and cannot be deserialized as configuration",
@@ -520,7 +538,7 @@ mod tests {
     fn test_simple_struct() {
         let src = r#"
             var port: int   = 3000;
-            var name: str   = "keel";
+            var name: string   = "keel";
             var active: bool = true;
         "#;
         let cfg: Full = from_str(src).expect("should deserialize");
@@ -543,7 +561,7 @@ mod tests {
 
     #[test]
     fn test_str_list() {
-        let cfg: WithStrList = from_str(r#"var names: [str] = ["alice", "bob"];"#).unwrap();
+        let cfg: WithStrList = from_str(r#"var names: [string] = ["alice", "bob"];"#).unwrap();
         assert_eq!(cfg.names, vec!["alice", "bob"]);
     }
 
@@ -551,7 +569,8 @@ mod tests {
     fn test_nested_section() {
         let src = r#"
             var port: int = 8080;
-            #[emit] struct Database { host: str = "localhost"; pool: int = 5; };
+            struct Database { host: string = "localhost"; pool: int = 5; };
+            var sparOutput: Record = { port: port; Database: Database(); };
         "#;
         let cfg: WithSection = from_str(src).unwrap();
         assert_eq!(cfg.port, 8080);
@@ -560,8 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_output_root_excludes_other_globals_from_deserialization() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selected {
+            version: i64,
+        }
+
+        let cfg: Selected =
+            from_str("var secret: string = \"hidden\"; var sparOutput: Record = { version: 2; };")
+                .unwrap();
+        assert_eq!(cfg.version, 2);
+    }
+
+    #[test]
     fn test_optional_field_present() {
-        let src = r#"var required: str = "hello"; var maybe: int = 42;"#;
+        let src = r#"var required: string = "hello"; var maybe: int = 42;"#;
         let cfg: WithOpt = from_str(src).unwrap();
         assert_eq!(cfg.required, "hello");
         assert_eq!(cfg.maybe, Some(42));
@@ -569,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_optional_field_absent() {
-        let src = r#"var required: str = "hello";"#;
+        let src = r#"var required: string = "hello";"#;
         let cfg: WithOpt = from_str(src).unwrap();
         assert_eq!(cfg.required, "hello");
         assert_eq!(cfg.maybe, None);
@@ -584,7 +617,7 @@ mod tests {
     #[test]
     fn test_env_fallback() {
         std::env::remove_var("SPAR_DE_MISSING");
-        let src = r#"var mode: str = env(name: "SPAR_DE_MISSING") ?? "production";"#;
+        let src = r#"var mode: string = env(name: "SPAR_DE_MISSING") ?? "production";"#;
         let cfg: ModeField = from_str(src).unwrap();
         assert_eq!(cfg.mode, "production");
     }
@@ -654,8 +687,8 @@ mod tests {
     #[test]
     fn test_interpolated_string() {
         let src = r#"
-            var host: str = "localhost";
-            var url: str  = "http://${global.host}";
+            var host: string = "localhost";
+            var url: string  = "http://${global.host}";
         "#;
         #[derive(Deserialize)]
         struct U {

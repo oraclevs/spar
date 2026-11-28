@@ -39,7 +39,11 @@ pub fn split_statements(source: &str, names: &HashSet<String>) -> Vec<ReplStatem
                         spar_insertions(original, scope, 0, &mut ins);
                     }
                     let (text, inserted) = apply_insertions(original, ins);
-                    ReplStatement { text, kind: ReplKind::Spar, inserted }
+                    ReplStatement {
+                        text,
+                        kind: ReplKind::Spar,
+                        inserted,
+                    }
                 }
             }
         })
@@ -84,7 +88,11 @@ fn split_inner(source: &str, names: &HashSet<String>) -> Vec<Item> {
         let start = seg.start + (raw.len() - raw.trim_start().len());
         let end = start + text.len();
         let code_end = start + source[start..seg.code_end.max(start)].trim_end().len();
-        let info = SegInfo { start, code_end, semi: seg.ended_by_semicolon };
+        let info = SegInfo {
+            start,
+            code_end,
+            semi: seg.ended_by_semicolon,
+        };
         if classify(text, &names) == ReplKind::Command {
             match run.as_mut() {
                 Some(item) if joinable => {
@@ -108,7 +116,13 @@ fn split_inner(source: &str, names: &HashSet<String>) -> Vec<Item> {
             joinable = false;
             record_declaration(text, &mut names);
             let scope = is_control(text).then(|| names.clone());
-            out.push(Item { kind: ReplKind::Spar, start, end, segs: vec![info], scope });
+            out.push(Item {
+                kind: ReplKind::Spar,
+                start,
+                end,
+                segs: vec![info],
+                scope,
+            });
         }
     }
     out.extend(run.take());
@@ -116,7 +130,15 @@ fn split_inner(source: &str, names: &HashSet<String>) -> Vec<Item> {
 }
 
 const DECLARATIONS: &[&str] = &[
-    "var", "const", "fn", "function", "functionGroup", "struct", "impl", "type", "enum",
+    "var",
+    "const",
+    "fn",
+    "function",
+    "functionGroup",
+    "struct",
+    "impl",
+    "type",
+    "enum",
 ];
 const MODIFIERS: &[&str] = &["export", "private", "dynamic", "async"];
 
@@ -199,8 +221,8 @@ fn is_spar(text: &str, names: &HashSet<String>) -> bool {
                 return true;
             }
         }
-        "import" => {
-            if rest.starts_with('"') || rest.starts_with("schema") {
+        "use" => {
+            if rest.starts_with("pkg ") || rest.starts_with("mod ") {
                 return true;
             }
         }
@@ -226,7 +248,9 @@ fn is_spar(text: &str, names: &HashSet<String>) -> bool {
         let next = digits.chars().next();
         let numeric_suffix = match next {
             Some('x' | 'b' | 'o') => text.starts_with('0'),
-            Some('e' | 'E') => digits[1..].starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-'),
+            Some('e' | 'E') => {
+                digits[1..].starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-')
+            }
             Some(c) => !(c.is_ascii_alphabetic() || c == '_'),
             None => true,
         };
@@ -370,8 +394,16 @@ fn ends_with_block_statement(code: &str) -> bool {
         }
         return matches!(
             word,
-            "if" | "for" | "while" | "loop" | "try" | "fn" | "function" | "functionGroup"
-                | "struct" | "impl" | "enum"
+            "if" | "for"
+                | "while"
+                | "loop"
+                | "try"
+                | "fn"
+                | "function"
+                | "functionGroup"
+                | "struct"
+                | "impl"
+                | "enum"
         );
     }
 }
@@ -415,7 +447,10 @@ enum Ctx {
 
 fn continues_on_next_line(src: &str, seg_start: usize, newline: usize) -> bool {
     let before = src[seg_start..newline].trim_end();
-    if ["&&", "||", "|", "|>", ","].iter().any(|op| before.ends_with(op)) {
+    if ["&&", "||", "|", "|>", ","]
+        .iter()
+        .any(|op| before.ends_with(op))
+    {
         return true;
     }
     let after = src[newline + 1..].trim_start();
@@ -437,7 +472,9 @@ fn scan(src: &str) -> Scan {
     let mut i = 0;
     // Skips the char after a backslash; `\r\n` goes as a unit.
     let skip_escaped = |i: &mut usize| {
-        if chars.get(*i + 1).map(|c| c.1) == Some('\r') && chars.get(*i + 2).map(|c| c.1) == Some('\n') {
+        if chars.get(*i + 1).map(|c| c.1) == Some('\r')
+            && chars.get(*i + 2).map(|c| c.1) == Some('\n')
+        {
             *i += 2;
         } else {
             *i += 1;
@@ -559,9 +596,14 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn names(list: &[&str]) -> HashSet<String> { list.iter().map(|s| s.to_string()).collect() }
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
     fn kinds(src: &str, n: &[&str]) -> Vec<(ReplKind, String)> {
-        split_statements(src, &names(n)).into_iter().map(|s| (s.kind, s.text)).collect()
+        split_statements(src, &names(n))
+            .into_iter()
+            .map(|s| (s.kind, s.text))
+            .collect()
     }
 
     #[test]
@@ -601,7 +643,11 @@ mod tests {
     #[test]
     fn blocks_keep_spar_statements_and_mark_only_commands() {
         let out = kinds("for i in [1, 2] { echo ${i}\n var x: int = i }", &[]);
-        assert!(out[0].1.contains("~ echo ${i};") && out[0].1.contains("var x: int = i"), "{}", out[0].1);
+        assert!(
+            out[0].1.contains("~ echo ${i};") && out[0].1.contains("var x: int = i"),
+            "{}",
+            out[0].1
+        );
     }
 
     #[test]
@@ -621,7 +667,10 @@ mod tests {
     fn declarations_earlier_in_the_submission_shadow_commands() {
         assert_eq!(
             kinds("var ls = [1]; ls", &[]),
-            vec![(ReplKind::Spar, "var ls = [1]".into()), (ReplKind::Spar, "ls".into())]
+            vec![
+                (ReplKind::Spar, "var ls = [1]".into()),
+                (ReplKind::Spar, "ls".into())
+            ]
         );
     }
 
@@ -638,8 +687,14 @@ mod tests {
 
     #[test]
     fn interpolation_and_quoted_semicolons_do_not_split() {
-        assert_eq!(kinds("echo \"a ${m[\"k;\"]} b\"; var y: int = 1", &[]).len(), 2);
-        assert_eq!(kinds("echo 'a;b'", &[]), vec![(ReplKind::Command, "echo 'a;b'".into())]);
+        assert_eq!(
+            kinds("echo \"a ${m[\"k;\"]} b\"; var y: int = 1", &[]).len(),
+            2
+        );
+        assert_eq!(
+            kinds("echo 'a;b'", &[]),
+            vec![(ReplKind::Command, "echo 'a;b'".into())]
+        );
         assert_eq!(kinds("echo ${x;y}", &[]).len(), 1);
     }
 
@@ -672,7 +727,11 @@ mod tests {
     fn else_branch_stays_with_its_if_and_nested_blocks_are_marked() {
         let out = kinds("if a {\n echo x\n} else {\n echo y\n}", &["a"]);
         assert_eq!(out.len(), 1, "{out:?}");
-        assert!(out[0].1.contains("~ echo x;") && out[0].1.contains("~ echo y;"), "{}", out[0].1);
+        assert!(
+            out[0].1.contains("~ echo x;") && out[0].1.contains("~ echo y;"),
+            "{}",
+            out[0].1
+        );
         let out = kinds("if a { if b { echo z } }", &["a", "b"]);
         assert!(out[0].1.contains("~ echo z;"), "{}", out[0].1);
     }
@@ -680,7 +739,10 @@ mod tests {
     #[test]
     fn function_bodies_are_not_rewritten() {
         let out = kinds("function f() -> int { return 1; }", &[]);
-        assert_eq!(out, vec![(ReplKind::Spar, "function f() -> int { return 1; }".into())]);
+        assert_eq!(
+            out,
+            vec![(ReplKind::Spar, "function f() -> int { return 1; }".into())]
+        );
     }
 
     #[test]
@@ -693,10 +755,18 @@ mod tests {
     fn a_literal_in_a_block_header_is_not_the_statement_block() {
         let st = first("for k in {\"a\": 1} { echo x }", &[]);
         assert!(st.text.contains("{\"a\": 1}"), "{}", st.text);
-        assert!(!st.text.contains("{~ ") && !st.text.contains("{ ~ \"a"), "{}", st.text);
+        assert!(
+            !st.text.contains("{~ ") && !st.text.contains("{ ~ \"a"),
+            "{}",
+            st.text
+        );
         assert!(st.text.contains("~ echo x;"), "{}", st.text);
         let st = first("for k in { a: 1; } { echo x }", &[]);
-        assert!(!st.text.contains("{ ~ a") && !st.text.contains("{~ a"), "{}", st.text);
+        assert!(
+            !st.text.contains("{ ~ a") && !st.text.contains("{~ a"),
+            "{}",
+            st.text
+        );
         assert!(st.text.contains("~ echo x;"), "{}", st.text);
     }
 
@@ -704,7 +774,9 @@ mod tests {
     fn rewritten_blocks_run_through_a_session() {
         let mut session = crate::Engine::default().session();
         let out = kinds("if true { echo yes }", &[]);
-        session.eval(&out[0].1).expect("block with marker evaluates");
+        session
+            .eval(&out[0].1)
+            .expect("block with marker evaluates");
         let out = kinds("for i in [1, 2] { echo n${i} }", &[]);
         session.eval(&out[0].1).expect("loop with marker evaluates");
     }
@@ -740,14 +812,19 @@ mod tests {
 
     #[test]
     fn rewrite_is_insert_only() {
-        let src = "for i in [1, 2] {\n  echo ${i} // c\n  var x: int = i\n  if i > 1 { ls -l; pwd }\n}";
+        let src =
+            "for i in [1, 2] {\n  echo ${i} // c\n  var x: int = i\n  if i > 1 { ls -l; pwd }\n}";
         let st = first(src, &[]);
         assert!(!st.inserted.is_empty());
         assert_eq!(strip_inserted(&st), src);
         for &(a, b) in &st.inserted {
             assert!(matches!(&st.text[a..b], "~ " | ";"), "{:?}", &st.text[a..b]);
         }
-        assert!(st.text.contains("~ ls -l;") && st.text.contains("~ pwd;"), "{}", st.text);
+        assert!(
+            st.text.contains("~ ls -l;") && st.text.contains("~ pwd;"),
+            "{}",
+            st.text
+        );
     }
 
     #[test]
@@ -772,7 +849,13 @@ mod tests {
 
     #[test]
     fn declarations_with_modifiers_shadow_commands() {
-        for decl in ["var mut ls = 1", "export var ls = 1", "private const ls = 1", "async fn ls() {}", "export function ls() {}"] {
+        for decl in [
+            "var mut ls = 1",
+            "export var ls = 1",
+            "private const ls = 1",
+            "async fn ls() {}",
+            "export function ls() {}",
+        ] {
             let out = kinds(&format!("{decl}; ls"), &[]);
             assert_eq!(out.last().unwrap().0, ReplKind::Spar, "{decl}");
             assert_eq!(out.len(), 2, "{decl}");
@@ -808,7 +891,10 @@ mod tests {
 
     #[test]
     fn classification_edge_cases() {
-        assert_eq!(kinds("docker-compose up", &["docker"])[0].0, ReplKind::Command);
+        assert_eq!(
+            kinds("docker-compose up", &["docker"])[0].0,
+            ReplKind::Command
+        );
         assert_eq!(kinds("ls/foo", &["ls"])[0].0, ReplKind::Command);
         assert_eq!(
             kinds("echo \"a |> b\"", &[]),
@@ -829,9 +915,18 @@ mod tests {
         assert_eq!(st.kind, ReplKind::Spar);
         assert_eq!(strip_inserted(&st), src, "{}", st.text);
         for &(a, b) in &st.inserted {
-            assert!(matches!(&st.text[a..b], "~ " | ";"), "{:?} in {}", &st.text[a..b], st.text);
+            assert!(
+                matches!(&st.text[a..b], "~ " | ";"),
+                "{:?} in {}",
+                &st.text[a..b],
+                st.text
+            );
         }
-        assert!(!st.text.contains(";;") && !st.text.contains("; ;"), "{}", st.text);
+        assert!(
+            !st.text.contains(";;") && !st.text.contains("; ;"),
+            "{}",
+            st.text
+        );
         st
     }
 
@@ -843,22 +938,34 @@ mod tests {
         assert_eq!(st.text.matches(';').count(), 1, "{}", st.text);
         let mut session = crate::Engine::default().session();
         session.eval("var a: bool = true;").unwrap();
-        session.eval(&st.text).expect("rewritten text parses and runs");
+        session
+            .eval(&st.text)
+            .expect("rewritten text parses and runs");
 
         let src = "for i in [1] {\n var l: int = (\n 1 // c\n + 2\n )\n echo y\n}";
         let st = assert_insert_only(src, &[]);
         assert_eq!(st.text.matches(';').count(), 2, "{}", st.text);
-        session.eval(&st.text).expect("paren variant parses and runs");
+        session
+            .eval(&st.text)
+            .expect("paren variant parses and runs");
     }
 
     #[test]
     fn else_chains_and_catch_are_insert_only() {
         let st = assert_insert_only("if a {\n echo x\n} else {\n echo y\n}", &["a"]);
-        assert!(st.text.contains("~ echo x;") && st.text.contains("~ echo y;"), "{}", st.text);
+        assert!(
+            st.text.contains("~ echo x;") && st.text.contains("~ echo y;"),
+            "{}",
+            st.text
+        );
         let st = assert_insert_only("if a { echo x } else { echo y }", &["a"]);
         assert!(st.text.contains("~ echo y;"), "{}", st.text);
         let st = assert_insert_only("try {\n echo x\n} catch e {\n echo y // c\n e\n}", &[]);
-        assert!(st.text.contains("~ echo x;") && st.text.contains("~ echo y; // c"), "{}", st.text);
+        assert!(
+            st.text.contains("~ echo x;") && st.text.contains("~ echo y; // c"),
+            "{}",
+            st.text
+        );
         let mut session = crate::Engine::default().session();
         session.eval("var a: bool = true;").unwrap();
         let st = first("if a {\n echo x\n} else {\n echo y\n}", &["a"]);

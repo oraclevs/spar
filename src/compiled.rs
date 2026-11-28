@@ -6,18 +6,19 @@ use crate::compiler::Compiler;
 use crate::compiler::{Compilation, CompileOptions};
 use crate::error::{Span, SparError};
 use crate::loader::LoadedImport;
-use crate::lowerer::{allocate_local_layout, lower_function, LoweringContext};
+use crate::lowerer::{allocate_local_layout, lower_default, lower_function, LoweringContext};
 use crate::resolver::SymbolTable;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ModuleId(pub(crate) u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FunctionId(pub(crate) u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct LocalSlot(pub(crate) u32);
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalLayout {
     pub parameter_slots: Vec<LocalSlot>,
     pub names: Vec<String>,
@@ -25,8 +26,11 @@ pub(crate) struct LocalLayout {
     pub types: Vec<crate::ast::SparType>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum TypedOperation {
+    UInt(crate::ast::BinOp),
+    Fixed(crate::numeric::FixedKind, crate::ast::BinOp),
+    FixedNeg(crate::numeric::FixedKind),
     IntAdd,
     FloatAdd,
     StringConcat,
@@ -70,13 +74,14 @@ pub(crate) enum TypedOperation {
     Fallback,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledMethodTarget {
     Function(FunctionId),
     Native(crate::runtime::NativeMethodId),
+    Bound { parameter: String, trait_name: String, method: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledLValue {
     Local(LocalSlot),
     Global(String),
@@ -86,9 +91,17 @@ pub(crate) enum CompiledLValue {
     },
 }
 
+/// One `match` arm. `variant` is `None` for the `_` wildcard.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompiledMatchArm {
+    pub variant: Option<String>,
+    pub bindings: Vec<(String, LocalSlot)>,
+    pub body: CompiledExpression,
+}
+
 // Spans are retained on every node so later diagnostics can point at them.
 #[allow(dead_code)]
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledExpression {
     Constant(crate::ConfigValue, Span),
     Local(LocalSlot, Span),
@@ -100,6 +113,7 @@ pub(crate) enum CompiledExpression {
     DirectCall {
         function: FunctionId,
         arguments: Vec<CompiledExpression>,
+        type_bindings: Vec<(String, SparType)>,
         /// Static return type instantiated at this call site. Runtime-native
         /// reflection (for example typed JSON decoding) uses this to preserve
         /// generic type information across an otherwise-erased function call.
@@ -190,6 +204,18 @@ pub(crate) enum CompiledExpression {
         span: Span,
     },
     Interpolation(Vec<CompiledStringPart>, Span),
+    Match {
+        scrutinee: Box<CompiledExpression>,
+        arms: Vec<CompiledMatchArm>,
+        span: Span,
+    },
+    /// Constructs a payload-enum variant; `fields` follow the declaration order.
+    Variant {
+        enum_name: String,
+        variant: String,
+        fields: Vec<(String, CompiledExpression)>,
+        span: Span,
+    },
     Comprehension {
         binding: LocalSlot,
         source: Box<CompiledExpression>,
@@ -216,14 +242,14 @@ impl CompiledExpression {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellExpr {
     pub steps: Vec<(ShellJoin, CompiledShellStep)>,
     pub span: Span,
     pub run_now: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledShellStep {
     Command(Box<CompiledShellCommand>),
     Pipeline(Vec<CompiledShellCommand>),
@@ -231,14 +257,14 @@ pub(crate) enum CompiledShellStep {
 }
 
 #[allow(dead_code)]
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledDecoderArg {
     pub name: String,
     pub value: CompiledExpression,
     pub span: Span,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellDecodeStage {
     pub namespace: Option<DecoderNamespace>,
     pub name: String,
@@ -246,7 +272,7 @@ pub(crate) struct CompiledShellDecodeStage {
     pub span: Span,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellMixedPipeline {
     pub input: Vec<CompiledShellCommand>,
     pub decoder: CompiledShellDecodeStage,
@@ -259,14 +285,14 @@ pub(crate) struct CompiledShellMixedPipeline {
     pub span: Span,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellStructuredStage {
     pub input_slot: LocalSlot,
     pub expression: CompiledExpression,
     pub span: Span,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellCommand {
     pub environment: Vec<(String, CompiledShellWord)>,
     pub program: CompiledShellWord,
@@ -278,32 +304,33 @@ pub(crate) struct CompiledShellCommand {
     pub background: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellFdRedirect {
     pub fd: u32,
     pub target: CompiledShellFdRedirectTarget,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledShellFdRedirectTarget {
     File(CompiledShellRedirect),
     Duplicate(u32),
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellRedirect {
     pub target: CompiledShellWord,
+    #[serde(with = "crate::compiled::redirect_mode_serde")]
     pub mode: spar_command::RedirectMode,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledShellWord {
     pub parts: Vec<CompiledShellWordPart>,
     pub span: Span,
     pub glob: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledShellWordPart {
     Literal(String),
     Expression(CompiledExpression),
@@ -312,7 +339,7 @@ pub(crate) enum CompiledShellWordPart {
 }
 
 #[allow(dead_code)] // Fully consumed by the compiled runtime in Task 5.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledObjectItem {
     Field {
         name: String,
@@ -322,14 +349,14 @@ pub(crate) enum CompiledObjectItem {
 }
 
 #[allow(dead_code)] // Fully consumed by the compiled runtime in Task 5.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledStringPart {
     Literal(String),
     Expression(CompiledExpression),
 }
 
 #[allow(dead_code)] // Fully consumed by the compiled runtime in Task 5.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CompiledStatement {
     TupleBinding {
         slots: Vec<LocalSlot>,
@@ -389,7 +416,7 @@ pub(crate) enum CompiledStatement {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FunctionKey {
     pub module: ModuleId,
     pub group: Option<String>,
@@ -397,6 +424,7 @@ pub(crate) struct FunctionKey {
 }
 
 #[allow(dead_code)] // Read by lowering/runtime tasks added in this phase.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CheckedProgram {
     pub program: Program,
     pub symbols: SymbolTable,
@@ -404,6 +432,7 @@ pub(crate) struct CheckedProgram {
 }
 
 #[allow(dead_code)] // Expanded and executed by subsequent phase tasks.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledFunction {
     pub id: FunctionId,
     pub key: FunctionKey,
@@ -426,13 +455,36 @@ impl CompiledFunction {
 }
 
 #[allow(dead_code)] // Graph fields become active when imports are lowered.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompiledModule {
     pub id: ModuleId,
     pub identity: PathBuf,
     pub checked: CheckedProgram,
     pub import_modules: HashMap<String, ModuleId>,
     pub functions: Vec<CompiledFunction>,
+    pub runtime_initializers: Vec<CompiledInitializer>,
 }
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompiledInitializer {
+    pub name: String,
+    pub value: CompiledExpression,
+    pub slot_count: usize,
+    pub span: Span,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompiledCachePayload {
+    format: u32,
+    compiler_version: String,
+    entry: ModuleId,
+    modules: Vec<CompiledModule>,
+    entry_main: Option<FunctionId>,
+}
+
+const COMPILED_CACHE_FORMAT: u32 = 5;
+const COMPILED_CACHE_MAGIC: &[u8] = b"SPARBC2\0";
+const MAX_COMPILED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct CompiledProgram {
     #[allow(dead_code)] // Used by entry dispatch once Runtime is installed.
@@ -449,6 +501,71 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    /// Portable checked and lowered program. The caller must validate all source,
+    /// package, runtime, and executable inputs before reusing these bytes.
+    pub fn to_cache_bytes(&self) -> Result<Vec<u8>, String> {
+        let payload = CompiledCachePayload {
+            format: COMPILED_CACHE_FORMAT,
+            compiler_version: env!("CARGO_PKG_VERSION").into(),
+            entry: self.entry,
+            modules: self.modules.clone(),
+            entry_main: self.entry_main,
+        };
+        let mut bytes = COMPILED_CACHE_MAGIC.to_vec();
+        bytes.extend(bitcode::serialize(&payload).map_err(|error| format!("cannot serialize compiled program: {error}"))?);
+        Ok(bytes)
+    }
+
+    /// Restores checked modules and lowered functions without parsing or
+    /// resolving source. VM tiers are rebuilt from those lowered functions.
+    pub fn from_cache_bytes(bytes: &[u8], options: CompileOptions) -> Result<std::sync::Arc<Self>, String> {
+        if bytes.len() > MAX_COMPILED_CACHE_BYTES || !bytes.starts_with(COMPILED_CACHE_MAGIC) {
+            return Err("invalid compiled program cache header or size".into());
+        }
+        let payload: CompiledCachePayload = bitcode::deserialize(&bytes[COMPILED_CACHE_MAGIC.len()..])
+            .map_err(|error| format!("invalid compiled program: {error}"))?;
+        if payload.format != COMPILED_CACHE_FORMAT || payload.compiler_version != env!("CARGO_PKG_VERSION") {
+            return Err("compiled program format or compiler version changed".into());
+        }
+        if payload.modules.is_empty() || payload.entry.0 as usize >= payload.modules.len() {
+            return Err("compiled program has no valid entry module".into());
+        }
+        let count = payload.modules.iter().map(|module| module.functions.len()).sum::<usize>();
+        let mut locations = vec![None; count];
+        for module in &payload.modules {
+            if module.id.0 as usize >= payload.modules.len() {
+                return Err("compiled program contains invalid module ID".into());
+            }
+            for (index, function) in module.functions.iter().enumerate() {
+                let Some(slot) = locations.get_mut(function.id.0 as usize) else {
+                    return Err("compiled program contains invalid function ID".into());
+                };
+                if slot.replace((module.id, index)).is_some() {
+                    return Err("compiled program contains duplicate function ID".into());
+                }
+            }
+        }
+        let function_locations = locations.into_iter().collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "compiled program has a missing function ID".to_string())?;
+        let vm = crate::vm::VmProgram::build(
+            payload.modules.iter().flat_map(|module| module.functions.iter()),
+            function_locations.len(),
+        );
+        let bc = crate::runtime::bytecode::BcProgram::build(
+            payload.modules.iter().flat_map(|module| module.functions.iter()),
+            function_locations.len(),
+        );
+        Ok(std::sync::Arc::new(Self {
+            entry: payload.entry,
+            modules: payload.modules,
+            function_locations,
+            vm,
+            bc,
+            entry_main: payload.entry_main,
+            options,
+        }))
+    }
+
     pub fn from_compilation(
         compilation: Compilation,
         options: CompileOptions,
@@ -460,6 +577,7 @@ impl CompiledProgram {
         let mut builder = ModuleGraphBuilder::new(options.clone());
         builder.add_entry(entry_checked)?;
         builder.lower_functions().map_err(|error| vec![error])?;
+        builder.lower_callable_initializers().map_err(|error| vec![error])?;
         let entry_main = builder
             .modules
             .first()
@@ -518,6 +636,26 @@ impl CompiledProgram {
         self.modules.get(module.0 as usize)?.functions.get(index)
     }
 
+    /// Source and environment files whose content affects this compiled graph.
+    /// The embedding application also tracks its package lock and runtime inputs.
+    pub fn source_dependencies(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for module in &self.modules {
+            if module.identity != Path::new("<source>")
+                && !crate::stdlib::is_bundled_std_path(&module.identity) {
+                paths.push(module.identity.clone());
+            }
+            if module.id == self.entry {
+                if let Some(load_env) = &module.checked.program.load_env {
+                    paths.push(self.options.base_dir.join(load_env));
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// Base directory captured when this program was compiled.
     ///
     /// Embedders can use this to construct a matching `RuntimeContext`
@@ -539,6 +677,40 @@ impl CompiledProgram {
             (function.key.group.as_deref() == Some(crate::task_lowering::TASK_FUNCTION_GROUP)
                 && function.name == task_name)
                 .then_some(function.id)
+        })
+    }
+
+    /// Resolve a top-level callable in the entry module. Imported callables
+    /// use their source-visible `alias::name` spelling.
+    pub fn function_entry(&self, name: &str) -> Option<FunctionId> {
+        let entry = self.modules.get(self.entry.0 as usize)?;
+        let parts: Vec<_> = name.split("::").collect();
+        let (module, group, function) = match parts.as_slice() {
+            [function] => (entry, None, *function),
+            [namespace, function] => {
+                if entry.functions.iter().any(|item| {
+                    item.key.group.as_deref() == Some(*namespace) && item.name == *function
+                }) {
+                    (entry, Some(*namespace), *function)
+                } else {
+                    (
+                        self.modules
+                            .get(entry.import_modules.get(*namespace)?.0 as usize)?,
+                        None,
+                        *function,
+                    )
+                }
+            }
+            [alias, group, function] => (
+                self.modules
+                    .get(entry.import_modules.get(*alias)?.0 as usize)?,
+                Some(*group),
+                *function,
+            ),
+            _ => return None,
+        };
+        module.functions.iter().find_map(|item| {
+            (item.key.group.as_deref() == group && item.name == function).then_some(item.id)
         })
     }
 
@@ -764,6 +936,17 @@ fn visit_expression(expression: &CompiledExpression, visit: &mut impl FnMut(&Com
             visit_expression(source, visit);
             visit_expression(body, visit);
         }
+        CompiledExpression::Match { scrutinee, arms, .. } => {
+            visit_expression(scrutinee, visit);
+            for arm in arms {
+                visit_expression(&arm.body, visit);
+            }
+        }
+        CompiledExpression::Variant { fields, .. } => {
+            for (_, value) in fields {
+                visit_expression(value, visit);
+            }
+        }
         CompiledExpression::ShellProgram { body, .. } => visit_statements(body, visit),
         CompiledExpression::MixedShell(shell) => {
             for (_, step) in &shell.steps {
@@ -848,13 +1031,14 @@ impl ModuleGraphBuilder {
         let id = ModuleId(self.modules.len() as u32);
         self.identities.insert(cache_identity, id);
         let functions = self.compile_function_headers(id, &checked.program, &checked.symbols);
-        let mut imports: Vec<(String, PathBuf, Option<crate::package::ModuleLocator>)> = checked
+        let mut imports: Vec<(String, PathBuf, PathBuf, Option<crate::package::ModuleLocator>)> = checked
             .imports
             .iter()
             .map(|(alias, import)| {
                 (
                     alias.clone(),
                     import.resolved_path.clone(),
+                    import.module_root.clone(),
                     import.locator.clone(),
                 )
             })
@@ -867,9 +1051,10 @@ impl ModuleGraphBuilder {
             checked,
             import_modules: HashMap::new(),
             functions,
+            runtime_initializers: Vec::new(),
         });
 
-        for (alias, path, scoped_locator) in imports {
+        for (alias, path, module_root, scoped_locator) in imports {
             let module_id = if let Some(existing) = self
                 .identities
                 .get(&path.canonicalize().unwrap_or_else(|_| path.clone()))
@@ -883,14 +1068,14 @@ impl ModuleGraphBuilder {
                         span: Span::dummy(),
                     }]
                 })?;
-                let file_id =
-                    crate::source_map::register(&path.display().to_string(), &source);
+                let file_id = crate::source_map::register(&path.display().to_string(), &source);
                 let import_options = CompileOptions {
                     file_id,
                     base_dir: path
                         .parent()
                         .unwrap_or_else(|| Path::new("."))
                         .to_path_buf(),
+                    module_root: Some(module_root),
                     source_path: Some(path.clone()),
                     evaluate: false,
                     locator: scoped_locator,
@@ -973,6 +1158,33 @@ impl ModuleGraphBuilder {
                 function.local_layout = lowered.layout;
                 function.default_values = lowered.defaults;
                 function.body = lowered.body;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_callable_initializers(&mut self) -> Result<(), SparError> {
+        let function_ids: HashMap<FunctionKey, FunctionId> = self.modules.iter().flat_map(|module| {
+            module.functions.iter().map(|function| (function.key.clone(), function.id))
+        }).collect();
+        let parameters: HashMap<FunctionId, Vec<(String, SparType)>> = self.modules.iter().flat_map(|module| {
+            function_declarations(&module.checked.program).into_iter().zip(module.functions.iter()).map(|(declaration, function)| {
+                (function.id, declaration.params.iter().map(|parameter| (parameter.name.clone(), parameter.ty.clone())).collect())
+            }).collect::<Vec<_>>()
+        }).collect();
+        for module in &mut self.modules {
+            for item in &module.checked.program.items {
+                let TopLevelItem::Var(declaration) = item else { continue };
+                let (SparType::Function { .. }, Some(value)) = (&declaration.ty, &declaration.value) else { continue };
+                let (value, slot_count) = lower_default(value, &declaration.ty, &module.checked.symbols, LoweringContext {
+                    module: module.id,
+                    imports: &module.import_modules,
+                    functions: &function_ids,
+                    parameters: &parameters,
+                })?;
+                module.runtime_initializers.push(CompiledInitializer {
+                    name: declaration.name.clone(), value, slot_count, span: declaration.span.clone(),
+                });
             }
         }
         Ok(())
@@ -1066,4 +1278,73 @@ pub(crate) fn function_declarations(program: &Program) -> Vec<&crate::ast::Funct
             _ => Vec::new(),
         })
         .collect()
+}
+
+pub(crate) mod redirect_mode_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use spar_command::RedirectMode;
+
+    pub fn serialize<S: Serializer>(mode: &RedirectMode, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(matches!(mode, RedirectMode::Append))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RedirectMode, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            RedirectMode::Append
+        } else {
+            RedirectMode::Truncate
+        })
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::runtime::{PreparedRuntime, RuntimeContext, Value};
+
+    #[test]
+    fn compiled_cache_roundtrip_preserves_callable() {
+        let options = CompileOptions { evaluate: false, ..CompileOptions::default() };
+        let source = "fn configuration() -> int { return 42; };";
+        let compiled = CompiledProgram::from_compilation(
+            Compiler::new(options.clone()).compile(source), options.clone(),
+        ).unwrap();
+        let bytes = compiled.to_cache_bytes().unwrap();
+        let restored = CompiledProgram::from_cache_bytes(&bytes, options).unwrap();
+        let function = restored.function_entry("configuration").unwrap();
+        let runtime = PreparedRuntime::new(
+            std::sync::Arc::clone(&restored),
+            RuntimeContext::for_base_dir(restored.base_dir()),
+        ).unwrap();
+        let value = runtime.call(
+            Value::Function(function), vec![],
+            RuntimeContext::for_base_dir(restored.base_dir()),
+        ).unwrap();
+        assert_eq!(value, Value::Int(42));
+        assert!(CompiledProgram::from_cache_bytes(b"not a snapshot", CompileOptions::default()).is_err());
+        assert!(CompiledProgram::from_cache_bytes(b"{}", CompileOptions::default()).is_err());
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 0xff;
+        assert!(CompiledProgram::from_cache_bytes(&corrupt, CompileOptions::default()).is_err());
+        assert!(CompiledProgram::from_cache_bytes(&bytes[..COMPILED_CACHE_MAGIC.len() + 1], CompileOptions::default()).is_err());
+        let oversized = vec![0; MAX_COMPILED_CACHE_BYTES + 1];
+        assert!(CompiledProgram::from_cache_bytes(&oversized, CompileOptions::default()).is_err());
+    }
+}
+
+
+pub(crate) mod map_as_pairs {
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K, V, S>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where K: Serialize + Eq + Hash, V: Serialize, S: Serializer {
+        map.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+    where K: Deserialize<'de> + Eq + Hash, V: Deserialize<'de>, D: Deserializer<'de> {
+        Vec::<(K, V)>::deserialize(deserializer).map(IntoIterator::into_iter).map(Iterator::collect)
+    }
 }

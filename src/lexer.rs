@@ -58,7 +58,10 @@ fn normalize_shell_body(body: &str) -> String {
 /// Like `normalize_shell_body`, also returning the byte ranges of the
 /// `~ ` prefixes it inserted (needed to map a lex error in the
 /// normalized text back onto the original when no tokens exist to show them).
-fn normalize_shell_body_tracked(body: &str, optional_semicolons: bool) -> (String, Vec<(usize, usize)>) {
+fn normalize_shell_body_tracked(
+    body: &str,
+    optional_semicolons: bool,
+) -> (String, Vec<(usize, usize)>) {
     let mut inserted: Vec<(usize, usize)> = Vec::new();
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum PendingKind {
@@ -406,7 +409,9 @@ fn trailing_unquoted_backslash(text: &str) -> Option<&str> {
 }
 
 fn is_marker_segment(segment: &str) -> bool {
-    segment.strip_prefix('~').is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    segment
+        .strip_prefix('~')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 fn prefix_native_command_segments(
@@ -557,8 +562,7 @@ fn has_open_nesting(source: &str) -> bool {
 /// and it does not end in a pipe or `&&`/`||` that wants a right-hand side.
 fn native_command_ends_at_line_end(source: &str) -> bool {
     let text = source.trim_end();
-    !has_open_nesting(text)
-        && !(text.ends_with('|') || text.ends_with("&&"))
+    !has_open_nesting(text) && !(text.ends_with('|') || text.ends_with("&&"))
 }
 
 /// Same for a Spar statement line that lacks its `;`.
@@ -940,9 +944,7 @@ fn is_spar_control_header(line: &str) -> bool {
 }
 
 pub(crate) fn is_spar_shell_statement_start(line: &str) -> bool {
-    const SIMPLE_KEYWORDS: &[&str] = &[
-        "var", "const", "return", "break", "continue", "__shell",
-    ];
+    const SIMPLE_KEYWORDS: &[&str] = &["var", "const", "return", "break", "continue", "__shell"];
     if SIMPLE_KEYWORDS
         .iter()
         .any(|keyword| starts_with_keyword(line, keyword))
@@ -1023,7 +1025,7 @@ fn looks_like_spar_assignment(line: &str) -> bool {
 
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a str) -> Self {
-        let shebang = if source.starts_with("#!") {
+        let shebang = if source.starts_with("#!") && !source.starts_with("#![") {
             let end = source.find('\n').unwrap_or(source.len());
             Some(source[..end].trim_end_matches('\r').to_string())
         } else {
@@ -1515,6 +1517,13 @@ impl<'a> Lexer<'a> {
 
             b'0'..=b'9' => self.read_number(start, line, col)?,
 
+            b'#' if self.peek_at(1) == Some(b'!') && self.peek_at(2) == Some(b'[') => {
+                self.advance();
+                self.advance();
+                self.advance();
+                Token::HashBangBracket
+            }
+
             b'#' if self.peek_at(1) == Some(b'[') => {
                 self.advance();
                 self.advance();
@@ -1526,8 +1535,7 @@ impl<'a> Lexer<'a> {
                 Token::At
             }
 
-            b'~' if marker_ok
-                && matches!(self.peek_at(1), Some(b' ' | b'\t' | b'\r' | b'\n')) => {
+            b'~' if marker_ok && matches!(self.peek_at(1), Some(b' ' | b'\t' | b'\r' | b'\n')) => {
                 self.advance();
                 Token::ShellMarker
             }
@@ -1579,20 +1587,69 @@ impl<'a> Lexer<'a> {
                 }
             }
             let s = &self.source[num_start..self.pos];
-            s.parse::<f64>()
-                .map(Token::FloatLit)
-                .map_err(|_| SparError::LexError {
+            let value = s.parse::<f64>().map_err(|_| SparError::LexError {
                     message: "invalid number literal".to_string(),
                     span: Span::new(start, self.pos, line, col),
-                })
+                })?;
+            if self.peek() == Some(b'f') {
+                let suffix = self.read_ident();
+                return match suffix.as_str() {
+                    "f32" => Ok(Token::FixedFloatLit(value as f32)),
+                    "f64" => Ok(Token::FloatLit(value)),
+                    _ => Err(SparError::LexError {
+                        message: format!("unsupported numeric suffix `{suffix}`"),
+                        span: Span::new(start, self.pos, line, col),
+                    }),
+                };
+            }
+            Ok(Token::FloatLit(value))
         } else {
-            let s = &self.source[num_start..self.pos];
-            s.parse::<i64>()
-                .map(Token::IntLit)
-                .map_err(|_| SparError::LexError {
-                    message: "invalid number literal".to_string(),
+            let s = self.source[num_start..self.pos].to_string();
+            if matches!(self.peek(), Some(b'i' | b'u' | b'f')) {
+                let suffix = self.read_ident();
+                return match suffix.as_str() {
+                    "u64" => s.parse::<u64>().map(Token::UIntLit).map_err(|_| SparError::LexError {
+                        message: "integer literal is out of range for u64".to_string(),
+                        span: Span::new(start, self.pos, line, col),
+                    }),
+                    "i64" => match s.parse::<u64>() {
+                        Ok(value) if value <= i64::MAX as u64 => Ok(Token::IntLit(value as i64)),
+                        Ok(0x8000_0000_0000_0000) => Ok(Token::I64MinMagnitude),
+                        _ => Err(SparError::LexError {
+                            message: "integer literal is out of range for i64".to_string(),
+                            span: Span::new(start, self.pos, line, col),
+                        }),
+                    },
+                    "f32" => s.parse::<f64>().map(|value| Token::FixedFloatLit(value as f32)).map_err(|_| SparError::LexError {
+                        message: "invalid f32 literal".to_string(),
+                        span: Span::new(start, self.pos, line, col),
+                    }),
+                    "f64" => s.parse::<f64>().map(Token::FloatLit).map_err(|_| SparError::LexError {
+                        message: "invalid f64 literal".to_string(),
+                        span: Span::new(start, self.pos, line, col),
+                    }),
+                    _ => {
+                        let Some(kind) = crate::numeric::FixedKind::from_name(&suffix) else {
+                            return Err(SparError::LexError {
+                                message: format!("unsupported numeric suffix `{suffix}`"),
+                                span: Span::new(start, self.pos, line, col),
+                            });
+                        };
+                        s.parse::<i64>().map(|value| Token::FixedIntLit(kind, value)).map_err(|_| SparError::LexError {
+                            message: format!("integer literal is out of range for {suffix}"),
+                            span: Span::new(start, self.pos, line, col),
+                        })
+                    }
+                };
+            }
+            if let Ok(value) = s.parse::<i64>() {
+                Ok(Token::IntLit(value))
+            } else {
+                s.parse::<u64>().map(Token::UIntLit).map_err(|_| SparError::LexError {
+                    message: "integer literal is out of range for u64".to_string(),
                     span: Span::new(start, self.pos, line, col),
                 })
+            }
         }
     }
 
@@ -1892,7 +1949,11 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn lex_shell_block(&mut self, tokens: &mut Vec<SpannedToken>, function_body: bool) -> Result<(), SparError> {
+    fn lex_shell_block(
+        &mut self,
+        tokens: &mut Vec<SpannedToken>,
+        function_body: bool,
+    ) -> Result<(), SparError> {
         let body_start = self.pos;
         let body_line = self.line;
         let body_col = self.col;
@@ -1961,7 +2022,8 @@ impl<'a> Lexer<'a> {
                             .collect();
                         let offsets = NormalizedOffsets::new(original, &normalized, &inserted);
                         for mut token in nested.into_iter().filter(|token| {
-                            token.token != Token::Eof && (function_body || token.token != Token::ShellMarker)
+                            token.token != Token::Eof
+                                && (function_body || token.token != Token::ShellMarker)
                         }) {
                             let (start, end) =
                                 offsets.original_range(original, token.span.start, token.span.end);
@@ -1987,7 +2049,11 @@ impl<'a> Lexer<'a> {
                             });
                         }
                         tokens.push(SpannedToken::new(
-                            if function_body { Token::RBrace } else { Token::ShellBlockEnd },
+                            if function_body {
+                                Token::RBrace
+                            } else {
+                                Token::ShellBlockEnd
+                            },
                             Span::new(body_end, self.pos, close_line, close_col),
                         ));
                         return Ok(());
@@ -2639,7 +2705,9 @@ impl<'a> Lexer<'a> {
                 _ => {
                     let marker_ok = matches!(
                         tokens.last().map(|token| &token.token),
-                        None | Some(Token::Semicolon | Token::LBrace | Token::RBrace | Token::ShellBlockEnd)
+                        None | Some(
+                            Token::Semicolon | Token::LBrace | Token::RBrace | Token::ShellBlockEnd
+                        )
                     );
                     if let Some(t) = self.lex_single_token(c, start, line, col, marker_ok)? {
                         self.last_token_line = line;
@@ -2809,7 +2877,7 @@ mod tests {
 
     #[test]
     fn command_substitution_words_keep_their_own_spans() {
-        let src = "var d: str = $(ffprobe -v error \"${input}\");\n";
+        let src = "var d: string = $(ffprobe -v error \"${input}\");\n";
         let tokens = Lexer::new(src).tokenize().expect("lex failed");
         let words: Vec<(String, usize, usize)> = tokens
             .iter()
@@ -2818,13 +2886,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(words[0], ("ffprobe".to_string(), 15, 22));
-        assert_eq!(words[1], ("-v".to_string(), 23, 25));
-        assert_eq!(words[2], ("error".to_string(), 26, 31));
+        assert_eq!(words[0], ("ffprobe".to_string(), src.find("ffprobe").unwrap(), src.find("ffprobe").unwrap() + 7));
+        assert_eq!(words[1], ("-v".to_string(), src.find("-v").unwrap(), src.find("-v").unwrap() + 2));
+        assert_eq!(words[2], ("error".to_string(), src.find("error").unwrap(), src.find("error").unwrap() + 5));
         // The quoted interpolation word sits after `error` and inside the parens.
         let (_, start, end) = &words[3];
         assert!(
-            *start >= 32 && *end <= 42,
+            *start >= src.find("\"${input}\"").unwrap() && *end <= src.find("\"${input}\"").unwrap() + 10,
             "quoted word span was {start}..{end}"
         );
         // No word may span the whole substitution body any more.
@@ -2872,7 +2940,7 @@ mod tests {
 
     #[test]
     fn test_export_var() {
-        let tokens = lex(r#"export var version: str = "1.0.0";"#);
+        let tokens = lex(r#"export var version: string = "1.0.0";"#);
         assert_eq!(tokens[0], Token::Export);
         assert_eq!(tokens[1], Token::Var);
         assert_eq!(tokens[2], Token::Ident("version".into()));
@@ -3022,7 +3090,7 @@ mod tests {
     #[test]
     fn test_all_keywords() {
         assert_eq!(
-            lex("var export import as dynamic str int float bool true false section"),
+            lex("var export import as dynamic string int float bool true false section"),
             vec![
                 Token::Var,
                 Token::Export,
@@ -3102,7 +3170,7 @@ mod tests {
     #[test]
     fn test_optional_field() {
         assert_eq!(
-            lex("log_level?: str"),
+            lex("log_level?: string"),
             vec![
                 Token::Ident("log_level".into()),
                 Token::Question,
@@ -3441,19 +3509,25 @@ mod tests {
 
     #[test]
     fn command_is_an_ordinary_identifier() {
-        let tokens: Vec<Token> = Lexer::new("var command: int = 1;").tokenize().unwrap().into_iter().map(|t| t.token).collect();
+        let tokens: Vec<Token> = Lexer::new("var command: int = 1;")
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect();
         assert!(!tokens.contains(&Token::ShellMarker));
         assert!(tokens.contains(&Token::Ident("command".into())));
     }
 
     #[test]
     fn tilde_marker_lexes_as_command_start() {
-        let tokens: Vec<Token> = Lexer::new("function f() -> int {\n    ~ echo hi;\n    return 0;\n};")
-            .tokenize()
-            .unwrap()
-            .into_iter()
-            .map(|t| t.token)
-            .collect();
+        let tokens: Vec<Token> =
+            Lexer::new("function f() -> int {\n    ~ echo hi;\n    return 0;\n};")
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
         assert!(tokens.contains(&Token::ShellMarker));
     }
 
@@ -3462,7 +3536,10 @@ mod tests {
         let tokens = Lexer::new("function f() -> int {\n    ~ echo hi;\n    return 0;\n};")
             .tokenize()
             .unwrap();
-        let marker = tokens.iter().find(|t| t.token == Token::ShellMarker).unwrap();
+        let marker = tokens
+            .iter()
+            .find(|t| t.token == Token::ShellMarker)
+            .unwrap();
         assert_eq!(marker.span.end - marker.span.start, 1);
     }
 
@@ -3476,7 +3553,10 @@ mod tests {
             "function f() -> int { if true { ~ echo yes; }; return 0; };",
         ] {
             let tokens = Lexer::new(src).tokenize().unwrap();
-            assert!(tokens.iter().any(|t| t.token == Token::ShellMarker), "{src}");
+            assert!(
+                tokens.iter().any(|t| t.token == Token::ShellMarker),
+                "{src}"
+            );
         }
     }
 
@@ -3489,22 +3569,36 @@ mod tests {
             .map(|t| t.token)
             .collect();
         assert!(!tokens.contains(&Token::ShellMarker));
-        let tokens: Vec<Token> = Lexer::new("function f() -> ShellResult<int, str> {\n    ls ~user;\n    return ok(value: 0);\n};")
-            .tokenize()
-            .unwrap()
-            .into_iter()
-            .map(|t| t.token)
-            .collect();
-        assert_eq!(tokens.iter().filter(|t| **t == Token::ShellMarker).count(), 1);
+        let tokens: Vec<Token> = Lexer::new(
+            "function f() -> ShellResult<int, string> {\n    ls ~user;\n    return ok(value: 0);\n};",
+        )
+        .tokenize()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.token)
+        .collect();
+        assert_eq!(
+            tokens.iter().filter(|t| **t == Token::ShellMarker).count(),
+            1
+        );
         assert!(Lexer::new("var s = \"${ ~ }\";").tokenize().is_err());
     }
 
     #[test]
     fn tilde_in_words_is_not_a_marker() {
         for src in ["cd ~;", "ls ~/projects;", "echo \"~ x\";"] {
-            let wrapped = format!("function f() -> ShellResult<int, str> {{\n    {src}\n    return ok(value: 0);\n}};");
-            let tokens: Vec<Token> = Lexer::new(&wrapped).tokenize().unwrap().into_iter().map(|t| t.token).collect();
-            assert_eq!(tokens.iter().filter(|t| **t == Token::ShellMarker).count(), 1, "{src}: only the inserted ~ prefix");
+            let wrapped = format!("function f() -> ShellResult<int, string> {{\n    {src}\n    return ok(value: 0);\n}};");
+            let tokens: Vec<Token> = Lexer::new(&wrapped)
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+            assert_eq!(
+                tokens.iter().filter(|t| **t == Token::ShellMarker).count(),
+                1,
+                "{src}: only the inserted ~ prefix"
+            );
         }
     }
 
@@ -3579,7 +3673,7 @@ mod optional_semicolon_tests {
 
     #[test]
     fn error_on_a_line_with_an_inserted_semicolon_points_at_the_users_text() {
-        let source = "function f() -> ShellResult<int, str> {\n    var n: int = 2\n    var m: int = `\n    return ok(value: 0)\n}\n";
+        let source = "function f() -> ShellResult<int, string> {\n    var n: int = 2\n    var m: int = `\n    return ok(value: 0)\n}\n";
         let error = Lexer::new(source).tokenize().expect_err("must fail");
         let SparError::LexError { span, .. } = error else {
             panic!("expected a lex error");
@@ -3600,7 +3694,7 @@ mod optional_semicolon_tests {
 
     #[test]
     fn tokens_after_an_inserted_semicolon_keep_their_source_spans() {
-        let source = "function f() -> ShellResult<int, str> {\n    var n: int = 2\n    var m: int = 3 // c\n    echo hi\n    return ok(value: m)\n}\n";
+        let source = "function f() -> ShellResult<int, string> {\n    var n: int = 2\n    var m: int = 3 // c\n    echo hi\n    return ok(value: m)\n}\n";
         let tokens = Lexer::new(source).tokenize().expect("lex");
         let mut checked = 0;
         for token in &tokens {
@@ -3634,14 +3728,23 @@ mod optional_semicolon_tests {
 
     #[test]
     fn trailing_pipe_and_and_continue_a_command() {
-        assert_eq!(normalized("\n    echo a |\n        grep a\n"), "\n    ~ echo a | grep a;\n");
-        assert_eq!(normalized("\n    echo a &&\n        echo b\n"), "\n    ~ echo a && echo b;\n");
+        assert_eq!(
+            normalized("\n    echo a |\n        grep a\n"),
+            "\n    ~ echo a | grep a;\n"
+        );
+        assert_eq!(
+            normalized("\n    echo a &&\n        echo b\n"),
+            "\n    ~ echo a && echo b;\n"
+        );
     }
 
     #[test]
     fn trailing_operator_or_comma_continues_a_spar_statement() {
         let out = normalized("\n    var x: int = 1 +\n    2\n    return ok(value: x)\n");
-        assert_eq!(out, "\n    var x: int = 1 +\n    2;\n    return ok(value: x);\n");
+        assert_eq!(
+            out,
+            "\n    var x: int = 1 +\n    2;\n    return ok(value: x);\n"
+        );
         let out = normalized("\n    var y: int = f(1,\n    2)\n");
         assert_eq!(out, "\n    var y: int = f(1,\n    2);\n");
     }

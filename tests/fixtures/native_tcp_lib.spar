@@ -1,11 +1,11 @@
 // TCP transport primitives. HTTP request parsing and routing belong in a separate Spar library.
-import nativeTcp;
+use mod nativeTcp;
 
-fn listen(address: str) -> TcpListenerHandle {
+fn listen(address: string) -> TcpListenerHandle {
     return nativeTcp.listen(address: address);
 };
 
-fn localAddress(listener: TcpListenerHandle) -> str {
+fn localAddress(listener: TcpListenerHandle) -> string {
     return nativeTcp.localAddress(listener: listener);
 };
 
@@ -13,7 +13,7 @@ fn accept(listener: TcpListenerHandle) -> TcpConnectionHandle {
     return nativeTcp.accept(listener: listener);
 };
 
-fn peerAddress(connection: TcpConnectionHandle) -> str {
+fn peerAddress(connection: TcpConnectionHandle) -> string {
     return nativeTcp.peerAddress(connection: connection);
 };
 
@@ -31,7 +31,7 @@ fn writeBytes(connection: TcpConnectionHandle, data: Bytes) -> void {
     return;
 };
 
-fn writeText(connection: TcpConnectionHandle, text: str) -> void {
+fn writeText(connection: TcpConnectionHandle, text: string) -> void {
     nativeTcp.writeText(connection: connection, text: text);
     return;
 };

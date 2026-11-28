@@ -21,10 +21,10 @@ fn error(source: &str) -> String {
 }
 
 const PRELUDE: &str = r#"
-    import pkg { map, filter, where, take, skip, first, last, collect, collectTable,
+    use pkg std::data::{ map, filter, where, take, skip, first, last, collect, collectTable,
                  count, sortBy, groupBy, unique, uniqueBy, flatten, get, select, schema,
-                 inspect } from "std/data";
-    struct User { name: str = ""; age: int = 0; team: str = "none"; };
+                 inspect };
+    struct User { name: string = ""; age: int = 0; team: string = "none"; };
 "#;
 
 fn users() -> &'static str {
@@ -75,7 +75,7 @@ fn table_unique_by_group_by_and_get() {
                 var table: Table<User> = people |> collectTable();
                 var byName: Table<User> = table |> uniqueBy(key: |value: User| value.name);
                 if (byName |> count()) != 3 {{ return 1; }}
-                var groups: Map<str, Table<User>> = table |> groupBy(key: |value: User| value.team);
+                var groups: Map<string, Table<User>> = table |> groupBy(key: |value: User| value.team);
                 var core: Table<User> = get(source: groups, key: "core");
                 var labs: Table<User> = get(source: groups, key: "labs");
                 return (core |> count()) * 10 + (labs |> count());
@@ -198,7 +198,7 @@ fn untyped_closure_parameters_are_inferred_from_the_piped_input() {
                 {users}
                 var table: Table<User> = people |> collectTable();
                 var adults: Table<User> = table |> where(predicate: |value: User| value.age > 20);
-                var names: [str] = adults |> map(transform: |value: User| value.name) |> collect();
+                var names: [string] = adults |> map(transform: |value: User| value.name) |> collect();
                 var total: [int] = people |> map(transform: |value: User| value.age * 2) |> collect();
                 if names.length() != 3 {{ return 1; }}
                 return total[0];

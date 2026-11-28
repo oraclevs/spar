@@ -67,20 +67,23 @@ pub fn format_program_with_comments(
         out.push_str(shebang);
         out.push('\n');
     }
+    if program.no_env {
+        out.push_str("#![no_env]\n");
+    }
     if let Some(path) = &program.load_env {
         if path == ".env" {
-            out.push_str("@LoadEnv\n");
+            out.push_str("#![LoadEnv]\n");
         } else {
-            out.push_str("@LoadEnv(\"");
+            out.push_str("#![LoadEnv(path:\"");
             out.push_str(&escape_string_content(path));
-            out.push_str("\")\n");
+            out.push_str("\")]\n");
         }
     }
 
     for (i, item) in program.items.iter().enumerate() {
         let item_line = item_span_line(item);
         let needs_separator = if i == 0 {
-            program.shebang.is_some() || program.load_env.is_some()
+            program.shebang.is_some() || program.load_env.is_some() || program.no_env
         } else {
             top_level_items_need_blank_line(&program.items[i - 1], item)
         };
@@ -241,6 +244,7 @@ impl CommentCursor {
 fn item_end_line(item: &TopLevelItem) -> u32 {
     match item {
         TopLevelItem::Struct(d) => d.end_line,
+        TopLevelItem::Trait(d) => d.end_line,
         TopLevelItem::Var(d) => d.span.line,
         TopLevelItem::Impl(d) => d.end_line,
         TopLevelItem::Function(d) => d.body.span.line,
@@ -255,6 +259,22 @@ fn format_attributes(attributes: &[crate::ast::Attribute], out: &mut String) {
     for attribute in attributes {
         out.push_str("#[");
         out.push_str(&attribute.name);
+        if !attribute.args.is_empty() || !attribute.positional.is_empty() {
+            out.push('(');
+            for (index, item) in attribute.positional.iter().enumerate() {
+                if index > 0 { out.push_str(", "); }
+                out.push_str(&format_expression(item));
+            }
+            for (index, arg) in attribute.args.iter().enumerate() {
+                if index > 0 || !attribute.positional.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str(&arg.param_name);
+                out.push_str(": ");
+                out.push_str(&format_expression(&arg.value));
+            }
+            out.push(')');
+        }
         out.push_str("]\n");
     }
 }
@@ -265,8 +285,9 @@ fn item_span_line(item: &TopLevelItem) -> u32 {
         TopLevelItem::Var(d) => d.attributes.first().map_or(d.span.line, |a| a.span.line),
         TopLevelItem::Dynamic(d) => d.span.line,
         TopLevelItem::Struct(d) => d.attributes.first().map_or(d.span.line, |a| a.span.line),
+        TopLevelItem::Trait(d) => d.span.line,
         TopLevelItem::Impl(d) => d.span.line,
-        TopLevelItem::Function(d) => d.span.line,
+        TopLevelItem::Function(d) => d.attributes.first().map_or(d.span.line, |a| a.span.line),
         TopLevelItem::Schema(d) => d.span.line,
         TopLevelItem::Type(d) => d.span.line,
         TopLevelItem::Enum(d) => d.span.line,
@@ -350,10 +371,45 @@ fn format_top_level_item(
             out.push_str("};\n");
         }
 
+        TopLevelItem::Trait(decl) => {
+            if decl.exported {
+                out.push_str("export ");
+            }
+            out.push_str("trait ");
+            out.push_str(&decl.name);
+            out.push_str(" {\n");
+            for method in &decl.methods {
+                let fd = &method.function;
+                out.push_str(&indent(1, config));
+                if fd.is_async {
+                    out.push_str("async ");
+                }
+                out.push_str("fn ");
+                out.push_str(&fd.name);
+                format_type_parameters(&fd.type_parameters, out);
+                out.push('(');
+                for (index, parameter) in fd.params.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    format_parameter(parameter, if index == 0 { method.receiver.as_ref() } else { None }, 1, config, out);
+                }
+                out.push_str(") -> ");
+                out.push_str(&format_type(&fd.ret));
+                out.push_str(";\n");
+            }
+            cx.emit_before_line(decl.end_line, 1, config, out);
+            out.push_str("};\n");
+        }
+
         TopLevelItem::Impl(implementation) => {
             out.push_str("impl");
             format_type_parameters(&implementation.type_parameters, out);
             out.push(' ');
+            if let Some(trait_name) = &implementation.trait_name {
+                out.push_str(trait_name);
+                out.push_str(" for ");
+            }
             out.push_str(&format_type(&implementation.target));
             out.push_str(" {\n");
             for method in &implementation.methods {
@@ -389,7 +445,14 @@ fn format_top_level_item(
                     config,
                     out,
                 );
-                format_func_stmts(&fd.body.stmts, 2, config, cx, out, is_shell_result_return(&fd.ret));
+                format_func_stmts(
+                    &fd.body.stmts,
+                    2,
+                    config,
+                    cx,
+                    out,
+                    is_shell_result_return(&fd.ret),
+                );
                 out.push_str(&indent(1, config));
                 out.push_str("};\n");
             }
@@ -398,6 +461,7 @@ fn format_top_level_item(
         }
 
         TopLevelItem::Function(fd) => {
+            format_attributes(&fd.attributes, out);
             if fd.is_private {
                 out.push_str("private ");
             }
@@ -408,7 +472,14 @@ fn format_top_level_item(
             out.push_str(&fd.name);
             format_type_parameters(&fd.type_parameters, out);
             format_parameters(&fd.params, None, &fd.ret, 0, config, out);
-            format_func_stmts(&fd.body.stmts, 1, config, cx, out, is_shell_result_return(&fd.ret));
+            format_func_stmts(
+                &fd.body.stmts,
+                1,
+                config,
+                cx,
+                out,
+                is_shell_result_return(&fd.ret),
+            );
             cx.emit_before_line(fd.body.span.line, 1, config, out);
             out.push_str("};\n");
         }
@@ -449,7 +520,17 @@ fn format_top_level_item(
                 let line = ed.variant_lines.get(i).copied().unwrap_or(0);
                 cx.emit_before_line(line, 1, config, out);
                 out.push_str("    ");
-                out.push_str(v);
+                out.push_str(&v.name);
+                if !v.fields.is_empty() {
+                    let fields: Vec<String> = v
+                        .fields
+                        .iter()
+                        .map(|(name, ty)| format!("{name}: {}", format_type(ty)))
+                        .collect();
+                    out.push('(');
+                    out.push_str(&fields.join(", "));
+                    out.push(')');
+                }
                 if i + 1 < ed.variants.len() {
                     out.push(',');
                 }
@@ -479,7 +560,14 @@ fn format_top_level_item(
                 out.push_str(&f.name);
                 format_type_parameters(&f.type_parameters, out);
                 format_parameters(&f.params, None, &f.ret, 1, config, out);
-                format_func_stmts(&f.body.stmts, 2, config, cx, out, is_shell_result_return(&f.ret));
+                format_func_stmts(
+                    &f.body.stmts,
+                    2,
+                    config,
+                    cx,
+                    out,
+                    is_shell_result_return(&f.ret),
+                );
                 cx.emit_before_line(f.body.span.line, 2, config, out);
                 out.push_str("    }\n");
             }
@@ -625,6 +713,18 @@ fn format_task_decl_cx(
                     out.push_str(", ");
                 }
                 out.push_str(&dep.name);
+                if !dep.args.is_empty() {
+                    out.push('(');
+                    for (index, arg) in dep.args.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&arg.param_name);
+                        out.push_str(": ");
+                        format_expr(&arg.value, 0, 1, config, out);
+                    }
+                    out.push(')');
+                }
             }
             out.push_str("];\n");
         });
@@ -715,9 +815,16 @@ fn format_import_decl(imp: &ImportDecl, out: &mut String) {
             out.push_str("\";\n");
         }
         ImportKind::Bare(alias) => {
-            out.push_str(if imp.package { "import pkg " } else { "import " });
-            out.push_str(&imp.path);
-            if let Some(alias) = alias { out.push_str(" as "); out.push_str(alias); }
+            out.push_str(if imp.package {
+                "use pkg "
+            } else {
+                "use mod "
+            });
+            out.push_str(&imp.path.replace('/', "::"));
+            if let Some(alias) = alias {
+                out.push_str(" as ");
+                out.push_str(alias);
+            }
             out.push_str(";\n");
         }
         ImportKind::Aliased(alias) => {
@@ -740,6 +847,11 @@ fn format_import_decl(imp: &ImportDecl, out: &mut String) {
         ImportKind::TypeSelective(items) => {
             format_selective_import(imp.package, true, items, &imp.path, out)
         }
+        ImportKind::Wildcard => {
+            out.push_str(if imp.package { "use pkg " } else { "use mod " });
+            out.push_str(&imp.path.replace('/', "::"));
+            out.push_str("::*;\n");
+        }
     }
 }
 
@@ -760,17 +872,25 @@ fn format_selective_import(
 ) {
     let prefix = match (package, type_only) {
         (true, true) => "import pkg type ",
-        (true, false) => "import pkg ",
+        (true, false) => "use pkg ",
         (false, true) => "import type ",
-        (false, false) => "import ",
+        (false, false) => "use mod ",
     };
+    if !type_only && items.len() == 1 && items[0].alias.is_none() {
+        out.push_str(prefix);
+        out.push_str(&path.replace('/', "::"));
+        out.push_str("::");
+        out.push_str(&items[0].name);
+        out.push_str(";\n");
+        return;
+    }
 
     let mut flat = String::new();
     flat.push_str(prefix);
+    flat.push_str(&path.replace('/', "::"));
+    flat.push_str("::");
     format_import_items(items, &mut flat);
-    flat.push_str(" from \"");
-    flat.push_str(&escape_string_content(path));
-    flat.push_str("\";");
+    flat.push(';');
 
     // A selective import is much easier to scan vertically once it has a
     // handful of names, even when the raw character count would technically
@@ -783,7 +903,8 @@ fn format_selective_import(
     }
 
     out.push_str(prefix);
-    out.push_str("{\n");
+    out.push_str(&path.replace('/', "::"));
+    out.push_str("::{\n");
     for (index, item) in items.iter().enumerate() {
         out.push_str("    ");
         format_import_item(item, out);
@@ -792,9 +913,7 @@ fn format_selective_import(
         }
         out.push('\n');
     }
-    out.push_str("} from \"");
-    out.push_str(&escape_string_content(path));
-    out.push_str("\";\n");
+    out.push_str("};\n");
 }
 
 fn format_import_items(items: &[ImportItem], out: &mut String) {
@@ -832,11 +951,13 @@ fn format_section_items(
     }
 }
 
-fn format_type(ty: &SparType) -> String {
+pub fn format_type(ty: &SparType) -> String {
     match ty {
         SparType::Any => "Any".to_string(),
-        SparType::Str => "str".to_string(),
+        SparType::Str => "string".to_string(),
         SparType::Int => "int".to_string(),
+        SparType::UInt => "u64".to_string(),
+        SparType::Fixed(kind) => kind.name().to_string(),
         SparType::Float => "float".to_string(),
         SparType::Bool => "bool".to_string(),
         SparType::InlineRecord => "Record".to_string(),
@@ -882,7 +1003,13 @@ fn format_type_parameters(parameters: &[TypeParameter], out: &mut String) {
     out.push_str(
         &parameters
             .iter()
-            .map(|parameter| parameter.name.as_str())
+            .map(|parameter| {
+                if parameter.bounds.is_empty() {
+                    parameter.name.clone()
+                } else {
+                    format!("{}: {}", parameter.name, parameter.bounds.join(" + "))
+                }
+            })
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -1189,6 +1316,38 @@ pub(crate) fn format_expr(
     out: &mut String,
 ) {
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            out.push_str("match ");
+            format_expr(scrutinee, 0, depth, config, out);
+            out.push_str(" {\n");
+            for arm in arms {
+                out.push_str(&indent(depth + 1, config));
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => out.push('_'),
+                    Pattern::Variant { enum_name, variant, bindings, .. } => {
+                        out.push_str(&format!("{enum_name}::{variant}"));
+                        if !bindings.is_empty() {
+                            let items: Vec<String> = bindings
+                                .iter()
+                                .map(|b| {
+                                    if b.field == b.local {
+                                        b.field.clone()
+                                    } else {
+                                        format!("{}: {}", b.field, b.local)
+                                    }
+                                })
+                                .collect();
+                            out.push_str(&format!("({})", items.join(", ")));
+                        }
+                    }
+                }
+                out.push_str(" => ");
+                format_expr(&arm.body, 0, depth + 1, config, out);
+                out.push_str(",\n");
+            }
+            out.push_str(&indent(depth, config));
+            out.push('}');
+        }
         Expr::Object(items, object_span) => {
             let has_comments = config
                 .comments
@@ -1225,6 +1384,14 @@ pub(crate) fn format_expr(
         }
         Expr::Literal(lit) => match lit {
             Literal::Int(n) => out.push_str(&n.to_string()),
+            Literal::UInt(n) => out.push_str(&format!("{n}u64")),
+            Literal::FixedInt(kind, n) => out.push_str(&format!("{n}{}", kind.name())),
+            Literal::FixedFloat(value) => {
+                let printed = value.to_string();
+                out.push_str(&printed);
+                if !printed.contains('.') { out.push_str(".0"); }
+                out.push_str("f32");
+            }
             Literal::Float(f) => {
                 let s = format!("{}", f);
                 // ensure at least one decimal point for round floats
@@ -1322,7 +1489,13 @@ pub(crate) fn format_expr(
                 candidate.push_str(method);
                 if !type_arguments.is_empty() {
                     candidate.push('<');
-                    candidate.push_str(&type_arguments.iter().map(format_type).collect::<Vec<_>>().join(", "));
+                    candidate.push_str(
+                        &type_arguments
+                            .iter()
+                            .map(format_type)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                     candidate.push('>');
                 }
                 format_arguments(args, span, depth, config, &mut candidate);
@@ -1340,7 +1513,13 @@ pub(crate) fn format_expr(
                 out.push_str(method);
                 if !type_arguments.is_empty() {
                     out.push('<');
-                    out.push_str(&type_arguments.iter().map(format_type).collect::<Vec<_>>().join(", "));
+                    out.push_str(
+                        &type_arguments
+                            .iter()
+                            .map(format_type)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                     out.push('>');
                 }
                 format_arguments(
@@ -2481,7 +2660,8 @@ mod tests {
 
     #[test]
     fn formats_generic_method_calls_without_erasing_type_arguments() {
-        let source = "fn read(response: HttpResponse) -> Record { return response.json<Record>(); };";
+        let source =
+            "fn read(response: HttpResponse) -> Record { return response.json<Record>(); };";
         let formatted = format_source(source).unwrap();
         assert!(formatted.contains("response.json<Record>()"), "{formatted}");
         assert_eq!(format_source(&formatted).unwrap(), formatted);
@@ -2489,12 +2669,12 @@ mod tests {
 
     #[test]
     fn formats_impl_methods_and_mutable_receivers_canonically() {
-        let source = r#"struct User{name:str="Obi";active:bool=true;};impl User{function name(self)->str{return self.name;};private function normalized(self)->str{return self.name;};function deactivate(mut self)->void{self.active=false;};};"#;
+        let source = r#"struct User{name:string="Obi";active:bool=true;};impl User{function name(self)->string{return self.name;};private function normalized(self)->string{return self.name;};function deactivate(mut self)->void{self.active=false;};};"#;
         let formatted = format_source(source).expect("format should succeed");
         assert!(formatted.contains("impl User {"), "{formatted}");
-        assert!(formatted.contains("fn name(self) -> str"), "{formatted}");
+        assert!(formatted.contains("fn name(self) -> string"), "{formatted}");
         assert!(
-            formatted.contains("private fn normalized(self) -> str"),
+            formatted.contains("private fn normalized(self) -> string"),
             "{formatted}"
         );
         assert!(
@@ -2577,7 +2757,7 @@ mod tests {
 
     #[test]
     fn command_substitution_preserves_every_control_chain_step() {
-        let source = "var branch: str = $(git symbolic-ref --short HEAD || echo detached);\n";
+        let source = "var branch: string = $(git symbolic-ref --short HEAD || echo detached);\n";
         let formatted = fmt(source);
 
         assert!(
@@ -2590,7 +2770,7 @@ mod tests {
     #[test]
     fn format_mixed_shell_loop_preserves_native_command_syntax() {
         let source = r#"function main() -> __shell {
-    var files: [str] = ["one", "two"];
+    var files: [string] = ["one", "two"];
     return __shell {
         var mut count: int = 0;
         for file in files {
@@ -2620,7 +2800,8 @@ mod tests {
         // actually use `${...}` (see format_shell_literal_fragment).
         let source =
             "var x: __shell = __shell {\n    cat \"my file.txt\" | grep error > test.log;\n};\n";
-        let expected = "var x: __shell = __shell {\n    cat 'my file.txt' | grep error > test.log;\n};";
+        let expected =
+            "var x: __shell = __shell {\n    cat 'my file.txt' | grep error > test.log;\n};";
         let formatted = fmt(source);
         assert_eq!(formatted.trim(), expected);
         assert_eq!(fmt(&formatted), formatted);
@@ -2667,16 +2848,22 @@ mod tests {
 
     #[test]
     fn quoted_map_key_survives_formatting_and_evaluation() {
-        let source = r#"var headers: Map<str, str> = { "content-type": "text/plain"; };"#;
+        let source = r#"var headers: Map<string, string> = { "content-type": "text/plain"; };"#;
         let formatted = fmt(source);
         assert!(formatted.contains("\"content-type\":"), "{formatted}");
         assert_eq!(fmt(&formatted), formatted);
         let mut session = crate::Engine::default().session();
         session.eval(&formatted).unwrap();
         let Some(crate::ConfigValue::Object(fields)) = session.value("headers") else {
-            panic!("expected object-backed map, got {:?}", session.value("headers"));
+            panic!(
+                "expected object-backed map, got {:?}",
+                session.value("headers")
+            );
         };
-        assert_eq!(fields.get("content-type"), Some(&crate::ConfigValue::Str("text/plain".into())));
+        assert_eq!(
+            fields.get("content-type"),
+            Some(&crate::ConfigValue::Str("text/plain".into()))
+        );
     }
 
     #[test]
@@ -2711,7 +2898,10 @@ mod tests {
         for stmt in ["~ a && b;", "~ cmd &;", "~ echo hi > f;", "~ a || b;"] {
             let src = format!("function f() -> int {{\n    {stmt}\n    return 0;\n}};\n");
             let formatted = fmt(&src);
-            assert!(formatted.contains(&format!("    {stmt}\n")), "{stmt}: {formatted}");
+            assert!(
+                formatted.contains(&format!("    {stmt}\n")),
+                "{stmt}: {formatted}"
+            );
             assert!(!formatted.contains("__shell {"), "{stmt}: {formatted}");
             assert_eq!(fmt(&formatted), formatted, "{stmt}");
         }
@@ -2721,14 +2911,17 @@ mod tests {
     fn marker_inside_nested_blocks_of_a_plain_function_round_trips() {
         let src = "function f() -> int {\n    if true {\n        ~ echo a;\n    }\n    for x in [1, 2] {\n        ~ echo b;\n    }\n    return 0;\n};\n";
         let formatted = fmt(src);
-        assert!(formatted.contains("~ echo a;") && formatted.contains("~ echo b;"), "{formatted}");
+        assert!(
+            formatted.contains("~ echo a;") && formatted.contains("~ echo b;"),
+            "{formatted}"
+        );
         assert!(!formatted.contains("__shell {"), "{formatted}");
         assert_eq!(fmt(&formatted), formatted);
     }
 
     #[test]
     fn shell_result_body_keeps_bare_commands() {
-        let src = "fn profile() -> ShellResult<str, str> {\n echo hello;\n return ok(value: \"OCC\");\n};\n";
+        let src = "fn profile() -> ShellResult<string, string> {\n echo hello;\n return ok(value: \"OCC\");\n};\n";
         let formatted = fmt(src);
         assert!(formatted.contains("echo hello;"), "{formatted}");
         assert!(!formatted.contains("__shell {"), "{formatted}");
@@ -2843,7 +3036,7 @@ mod tests {
     #[test]
     fn long_list_literal_wraps_one_item_per_line() {
         let src = concat!(
-            "export var names: [str] = [\"alpha-service\", \"beta-service\", ",
+            "export var names: [string] = [\"alpha-service\", \"beta-service\", ",
             "\"gamma-service\", \"delta-service\", \"epsilon-service\", \"zeta-service\"];\n",
         );
         let formatted = fmt(src);
@@ -2898,14 +3091,14 @@ mod tests {
 
     #[test]
     fn import_without_alias() {
-        assert_eq!(fmt(r#"import "a.spar";"#).trim(), r#"import "a.spar";"#);
+        assert_eq!(fmt(r#"use mod a;"#).trim(), r#"use mod a;"#);
     }
 
     #[test]
     fn import_with_alias() {
         assert_eq!(
-            fmt(r#"import "a.spar" as a;"#).trim(),
-            r#"import "a.spar" as a;"#
+            fmt(r#"use mod a as a;"#).trim(),
+            r#"use mod a as a;"#
         );
     }
 
@@ -2920,15 +3113,15 @@ mod tests {
     #[test]
     fn formats_canonical_struct_generic_type_list_and_catch() {
         let out = fmt(
-            r#"struct Pair<T, V> { left: T; right: V; }; var example: Pair<str, int> = Pair<str, int>(left: "hello", right: 42); function main() -> void { var values: List<str> = ["a", "b"]; try { return; } catch err { return; } };"#,
+            r#"struct Pair<T, V> { left: T; right: V; }; var example: Pair<string, int> = Pair<string, int>(left: "hello", right: 42); function main() -> void { var values: List<string> = ["a", "b"]; try { return; } catch err { return; } };"#,
         );
         assert!(out.contains("struct Pair<T, V> {"), "{out}");
         assert!(
-            out.contains("var example: Pair<str, int> = Pair<str, int>("),
+            out.contains("var example: Pair<string, int> = Pair<string, int>("),
             "{out}"
         );
         assert!(out.contains("left: \"hello\""), "{out}");
-        assert!(out.contains("List<str>"), "{out}");
+        assert!(out.contains("List<string>"), "{out}");
         assert!(out.contains("catch err {"), "{out}");
         assert_eq!(fmt(&out), out);
     }
@@ -3000,10 +3193,10 @@ mod tests {
 
     #[test]
     fn function_parameter_default_round_trips() {
-        let src = r#"function greet(name: str = "world") -> str { return name; };"#;
+        let src = r#"function greet(name: string = "world") -> string { return name; };"#;
         let formatted = fmt(src);
         assert!(
-            formatted.contains(r#"fn greet(name: str = "world") -> str {"#),
+            formatted.contains(r#"fn greet(name: string = "world") -> string {"#),
             "{formatted}"
         );
         assert_eq!(fmt(&formatted), formatted);
@@ -3088,16 +3281,16 @@ mod tests {
     #[test]
     fn builtin_call_named_argument_formatted() {
         assert_eq!(
-            fmt("var x: str = env(name: \"PORT\");").trim(),
-            "var x: str = env(name: \"PORT\");"
+            fmt("var x: string = env(name: \"PORT\");").trim(),
+            "var x: string = env(name: \"PORT\");"
         );
     }
 
     #[test]
     fn call_named_args_formatted() {
         assert_eq!(
-            fmt("var x: str = greet(name: \"world\");").trim(),
-            "var x: str = greet(name: \"world\");"
+            fmt("var x: string = greet(name: \"world\");").trim(),
+            "var x: string = greet(name: \"world\");"
         );
     }
 
@@ -3154,16 +3347,16 @@ mod tests {
     #[test]
     fn formatting_is_idempotent() {
         let src = r#"
-import "a.spar" as a;
+use mod a as a;
 
-export var name: str = "keel";
+export var name: string = "keel";
 
 var opt: Option<int> = none();
 
 dynamic var tags = [1, 2, 3];
 
 struct Server {
-    host: str = "0.0.0.0";
+    host: string = "0.0.0.0";
     port: int = 8080;
     nested: Record = {
         debug: false;
@@ -3192,7 +3385,7 @@ function pick(flag: bool) -> int {
     #[test]
     fn formats_despite_unresolved_import() {
         // parse-only: import file doesn't exist, but formatting should still work
-        let src = r#"import "does_not_exist.spar" as x; var a: int = 1;"#;
+        let src = r#"use mod does_not_exist as x; var a: int = 1;"#;
         assert!(format_source(src).is_ok());
     }
 
@@ -3214,7 +3407,7 @@ function pick(flag: bool) -> int {
     #[test]
     fn string_with_escapes_roundtrips() {
         // Quoted chars must survive format → parse → format unchanged.
-        let src = r#"var x: str = "say \"hi\"";"#;
+        let src = r#"var x: string = "say \"hi\"";"#;
         let once = format_source(src).unwrap();
         let twice = format_source(&once).unwrap();
         assert_eq!(once, twice, "idempotency broken on escape sequences");
@@ -3226,7 +3419,7 @@ function pick(flag: bool) -> int {
 
     #[test]
     fn string_with_newline_escape_roundtrips() {
-        let src = "var x: str = \"line1\\nline2\";";
+        let src = "var x: string = \"line1\\nline2\";";
         let once = format_source(src).unwrap();
         let twice = format_source(&once).unwrap();
         assert_eq!(once, twice);
@@ -3235,7 +3428,7 @@ function pick(flag: bool) -> int {
 
     #[test]
     fn carriage_return_escape_roundtrips_for_http_headers() {
-        let source = r#"var response: str = "HTTP/1.1 200 OK\r\n\r\n";"#;
+        let source = r#"var response: string = "HTTP/1.1 200 OK\r\n\r\n";"#;
         let once = format_source(source).unwrap();
         let twice = format_source(&once).unwrap();
         assert_eq!(once, twice);
@@ -3253,10 +3446,12 @@ function pick(flag: bool) -> int {
         let program = Program {
             is_schema_file: false,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![TopLevelItem::Import(ImportDecl {
                 path: "dir\\file.spar".to_string(), // stored with literal backslash
                 package: false,
+                path_or_symbol: false,
                 kind: ImportKind::Aliased(Some("x".to_string())),
                 span: crate::error::Span::dummy(),
             })],
@@ -3275,10 +3470,12 @@ function pick(flag: bool) -> int {
         let program = Program {
             is_schema_file: false,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![TopLevelItem::Struct(StructDecl {
                 origin_private: false,
                 origin: None,
+                origin_package: false,
                 type_parameters: Vec::new(),
                 exported: false,
                 private: false,
@@ -3319,7 +3516,7 @@ function pick(flag: bool) -> int {
     fn formats_spread_inside_nested_field_body() {
         let src = concat!(
             "struct Postgres {\n",
-            "    image: str = \"postgres:16\";\n",
+            "    image: string = \"postgres:16\";\n",
             "    environment: Record = { ...ProductionEnvironment; };\n",
             "};\n",
         );
@@ -3332,16 +3529,16 @@ function pick(flag: bool) -> int {
     #[test]
     fn formats_selective_imports() {
         let src = concat!(
-            "import { A, B as C } from \"shared.spar\";\n",
-            "import { PostgresType } from \"types.spar\";\n",
+            "use mod shared::{A, B as C};\n",
+            "use mod types::PostgresType;\n",
         );
         let once = format_source(src).expect("format");
         assert!(
-            once.contains("import { A, B as C } from \"shared.spar\";"),
+            once.contains("use mod shared::{ A, B as C };"),
             "got: {once}"
         );
         assert!(
-            once.contains("import { PostgresType } from \"types.spar\";"),
+            once.contains("use mod types::PostgresType;"),
             "got: {once}"
         );
         let twice = format_source(&once).expect("format again");
@@ -3351,8 +3548,8 @@ function pick(flag: bool) -> int {
     #[test]
     fn formats_sparsh_config_with_readable_multiline_layout() {
         let src = r#"// Sparsh startup/config entry point.
-import { SparshAlias, SparshEnvironmentVariable, SparshPrompt, SparshHistory, SparshCompletion } from "sparsh-types.spar";
-import { greet, build, showFile, rsBinInstall, zipOccLang } from "functions.spar";
+use mod sparshTypes::{SparshAlias, SparshEnvironmentVariable, SparshPrompt, SparshHistory, SparshCompletion};
+use mod functions::{greet, build, showFile, rsBinInstall, zipOccLang};
 
 struct Config {
     aliases: List<SparshAlias> = [
@@ -3386,25 +3583,25 @@ function startup() -> __shell {
 
         assert!(
             formatted.contains(
-                r#"import {
+                r#"use mod sparshTypes::{
     SparshAlias,
     SparshEnvironmentVariable,
     SparshPrompt,
     SparshHistory,
     SparshCompletion
-} from "sparsh-types.spar";"#
+};"#
             ),
             "type import should wrap cleanly: {formatted}"
         );
         assert!(
             formatted.contains(
-                r#"import {
+                r#"use mod functions::{
     greet,
     build,
     showFile,
     rsBinInstall,
     zipOccLang
-} from "functions.spar";
+};
 
 struct Config"#
             ),
@@ -3467,13 +3664,13 @@ struct Config"#
     #[test]
     fn formats_explicit_package_imports() {
         let src = concat!(
-            "import pkg \"http\" as http;\n",
-            "import pkg { get, post as send } from \"http/client\";\n",
+            "use pkg http as http;\n",
+            "use pkg http::client::{get, post as send};\n",
         );
         let once = format_source(src).expect("format");
-        assert!(once.contains("import pkg \"http\" as http;"), "got: {once}");
+        assert!(once.contains("use pkg http as http;"), "got: {once}");
         assert!(
-            once.contains("import pkg { get, post as send } from \"http/client\";"),
+            once.contains("use pkg http::client::{ get, post as send };"),
             "got: {once}"
         );
         let twice = format_source(&once).expect("format again");
@@ -3497,14 +3694,14 @@ struct Config"#
 
     #[test]
     fn formatter_rejects_legacy_optional_schema_marker() {
-        let error = format_source("schema? Y {\n    b: str;\n};\n")
+        let error = format_source("schema? Y {\n    b: string;\n};\n")
             .expect_err("schema ? optionality was removed");
         assert!(error.to_string().contains("Option<T>"), "{error}");
     }
 
     #[test]
     fn formats_schema_option_field() {
-        let src = "schema X {\n    a: int;\n    b: Option<str>;\n};\n";
+        let src = "schema X {\n    a: int;\n    b: Option<string>;\n};\n";
         let formatted = format_source(src).unwrap();
         assert!(
             formatted.contains("    a: int;"),
@@ -3512,7 +3709,7 @@ struct Config"#
             formatted
         );
         assert!(
-            formatted.contains("    b: Option<str>;"),
+            formatted.contains("    b: Option<string>;"),
             "optional value field: {}",
             formatted
         );
@@ -3520,16 +3717,16 @@ struct Config"#
 
     #[test]
     fn formatter_rejects_legacy_optional_schema_field_marker() {
-        let error = format_source("schema X { b?: str; };")
+        let error = format_source("schema X { b?: string; };")
             .expect_err("schema field ? optionality was removed");
         assert!(error.to_string().contains("Option<T>"), "{error}");
     }
 
     #[test]
     fn formats_import_schema() {
-        let src = r#"import schema "s.spar";"#;
+        let src = r#"use mod s;"#;
         let formatted = format_source(src).unwrap();
-        assert_eq!(formatted.trim(), r#"import schema "s.spar";"#);
+        assert_eq!(formatted.trim(), r#"use mod s;"#);
     }
 
     #[test]
@@ -3578,7 +3775,7 @@ struct Config"#
 
     #[test]
     fn formats_canonical_struct_type_binding_round_trip() {
-        let src = "struct PostgresType{\n    image: str;\n};\nstruct Postgres {\n    image: str = \"postgres:16\";\n};\n";
+        let src = "struct PostgresType{\n    image: string;\n};\nstruct Postgres {\n    image: string = \"postgres:16\";\n};\n";
         let formatted = format_source(src).unwrap();
         assert!(
             formatted.contains("struct Postgres {"),
@@ -3735,14 +3932,14 @@ struct Config"#
 
     #[test]
     fn format_dot_field_access() {
-        let src = "var x: str = person.name;\n";
-        assert_eq!(fmt(src).trim(), "var x: str = person.name;");
+        let src = "var x: string = person.name;\n";
+        assert_eq!(fmt(src).trim(), "var x: string = person.name;");
     }
 
     #[test]
     fn format_dot_chain_after_index() {
-        let src = "var x: str = people[0].name;\n";
-        assert_eq!(fmt(src).trim(), "var x: str = people[0].name;");
+        let src = "var x: string = people[0].name;\n";
+        assert_eq!(fmt(src).trim(), "var x: string = people[0].name;");
     }
 
     #[test]
@@ -3757,7 +3954,7 @@ struct Config"#
     #[test]
     fn task_with_all_fields_round_trips_and_is_idempotent() {
         let src = concat!(
-            "task Deploy(environment: str) {\n",
+            "task Deploy(environment: string) {\n",
             "    description: \"Deploy the app\";\n",
             "    default: true;\n",
             "    quiet: true;\n",
@@ -3781,7 +3978,7 @@ struct Config"#
     #[test]
     fn task_v2_metadata_and_parameters_format_in_stable_order() {
         let src = concat!(
-            "task Deploy(environment: str = \"staging\", *extra: str) {\n",
+            "task Deploy(environment: string = \"staging\", *extra: string) {\n",
             "    description: \"Deploy the app\";\n",
             "    default: true;\n",
             "    quiet: true;\n",
@@ -3875,19 +4072,19 @@ struct Config"#
 
     #[test]
     fn load_env_pragma_formats_first() {
-        let src = "@LoadEnv\ntask Build { run { echo build; }; };\n";
+        let src = "#![LoadEnv]\ntask Build { run { echo build; }; };\n";
         assert_eq!(
             fmt(src),
-            "@LoadEnv\n\ntask Build {\n    run {\n        echo build;\n    };\n};\n"
+            "#![LoadEnv]\n\ntask Build {\n    run {\n        echo build;\n    };\n};\n"
         );
     }
 
     #[test]
     fn load_env_pragma_formats_a_custom_path() {
-        let src = "@LoadEnv(\".env.production\")\ntask Build { run { echo build; }; };\n";
+        let src = "#![LoadEnv(path:\".env.production\")]\ntask Build { run { echo build; }; };\n";
         assert_eq!(
             fmt(src),
-            "@LoadEnv(\".env.production\")\n\ntask Build {\n    run {\n        echo build;\n    };\n};\n"
+            "#![LoadEnv(path:\".env.production\")]\n\ntask Build {\n    run {\n        echo build;\n    };\n};\n"
         );
     }
 
@@ -3921,7 +4118,7 @@ struct Config"#
     #[test]
     fn comments_stay_inside_native_task_run_bodies() {
         assert_comments_stay_put(
-            "task Deploy {\n    run {\n        // head\n        var n: str = \"a\"; // t1\n        echo ${n};\n        // tail\n    };\n};\n",
+            "task Deploy {\n    run {\n        // head\n        var n: string = \"a\"; // t1\n        echo ${n};\n        // tail\n    };\n};\n",
         );
         assert_comments_stay_put(
             "task Cmds {\n    run {\n        // first\n        echo a; // ta\n        // second\n        echo b && echo c; // tb\n        // last\n    };\n};\n",
@@ -3931,7 +4128,7 @@ struct Config"#
     #[test]
     fn comments_stay_inside_shell_values() {
         assert_comments_stay_put(
-            "fn g() -> __shell {\n    return __shell {\n        // head\n        var n: str = \"a\"; // t1\n        echo hi;\n        // tail\n    };\n};\n",
+            "fn g() -> __shell {\n    return __shell {\n        // head\n        var n: string = \"a\"; // t1\n        echo hi;\n        // tail\n    };\n};\n",
         );
     }
 
@@ -3961,7 +4158,7 @@ struct Config"#
     #[test]
     fn comments_stay_inside_type_declarations() {
         assert_comments_stay_put(
-            "struct Config {\n    // name\n    name: str; // the name\n    // port\n    port: int = 80;\n    // tail\n};\n",
+            "struct Config {\n    // name\n    name: string; // the name\n    // port\n    port: int = 80;\n    // tail\n};\n",
         );
     }
 
@@ -4026,25 +4223,19 @@ struct Config"#
     }
 
     #[test]
-    fn formatter_keeps_attributes_on_their_own_line_above_the_declaration() {
-        let src = "#[emit]   export var  a:int=1;\n#[emit]\nstruct S { x: int = 1; };\n";
+    fn formatter_keeps_explicit_output_root() {
+        let src = "export var  a:int=1;\nstruct S { x: int = 1; };\nvar sparOutput:Record={a:a;S:S();};\n";
         let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.starts_with("#[emit]\nexport var a: int = 1;\n"),
-            "{formatted}"
-        );
-        assert!(formatted.contains("\n#[emit]\nstruct S {"), "{formatted}");
+        assert!(formatted.starts_with("export var a: int = 1;\n"), "{formatted}");
+        assert!(formatted.contains("var sparOutput: Record ="), "{formatted}");
         assert_eq!(format_source(&formatted).unwrap(), formatted, "idempotent");
     }
 
     #[test]
-    fn formatter_places_leading_comment_before_the_attribute() {
-        let src = "// the server\n#[emit]\nstruct S { x: int = 1; };\n";
+    fn formatter_places_leading_comment_before_the_struct() {
+        let src = "// the server\nstruct S { x: int = 1; };\n";
         let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.starts_with("// the server\n#[emit]\nstruct S"),
-            "{formatted}"
-        );
+        assert!(formatted.starts_with("// the server\nstruct S"), "{formatted}");
     }
 
     #[test]

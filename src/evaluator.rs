@@ -29,10 +29,12 @@ impl std::fmt::Debug for PromiseHandle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConfigValue {
     Str(String),
     Int(i64),
+    UInt(u64),
+    Fixed(crate::numeric::FixedValue),
     Float(f64),
     Bool(bool),
     List(Vec<ConfigValue>),
@@ -42,8 +44,11 @@ pub enum ConfigValue {
     Map(Vec<(ConfigValue, ConfigValue)>),
     Option(Option<Box<ConfigValue>>),
     Result(Result<Box<ConfigValue>, Box<ConfigValue>>),
+    #[serde(skip)]
     Shell(spar_command::ShellPlan),
+    #[serde(skip)]
     ShellProgram(crate::runtime::ShellProgramValue),
+    #[serde(skip)]
     Promise(PromiseHandle),
     Error {
         message: String,
@@ -58,6 +63,8 @@ impl ConfigValue {
         match self {
             ConfigValue::Str(s) => s.clone(),
             ConfigValue::Int(n) => n.to_string(),
+            ConfigValue::UInt(n) => n.to_string(),
+            ConfigValue::Fixed(n) => n.display(),
             ConfigValue::Float(f) => f.to_string(),
             ConfigValue::Bool(b) => b.to_string(),
             ConfigValue::List(_) => unreachable!("lists cannot appear in string interpolation"),
@@ -84,8 +91,10 @@ impl ConfigValue {
 
     pub fn type_name(&self) -> &'static str {
         match self {
-            ConfigValue::Str(_) => "str",
+            ConfigValue::Str(_) => "string",
             ConfigValue::Int(_) => "int",
+            ConfigValue::UInt(_) => "u64",
+            ConfigValue::Fixed(n) => n.kind().name(),
             ConfigValue::Float(_) => "float",
             ConfigValue::Bool(_) => "bool",
             ConfigValue::List(_) => "list",
@@ -334,6 +343,7 @@ fn build_imported_programs(
             load_imported_program(
                 &import.resolved_path,
                 import.locator.as_ref(),
+                &import.module_root,
                 &mut visiting,
                 &mut cache,
                 hosts,
@@ -347,6 +357,7 @@ fn build_imported_programs(
 fn load_imported_program(
     path: &std::path::Path,
     locator: Option<&crate::package::ModuleLocator>,
+    module_root: &std::path::Path,
     visiting: &mut Vec<std::path::PathBuf>,
     cache: &mut HashMap<std::path::PathBuf, ImportedProgram>,
     hosts: &crate::host::HostRegistry,
@@ -407,8 +418,8 @@ fn load_imported_program(
     // imported modules that mention them resolve on their own.
     crate::compiler::inject_exec_result_type(&mut program);
     let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let mut expand_loader = crate::loader::ImportLoader::new(base_dir);
-    let mut import_loader = crate::loader::ImportLoader::new(base_dir);
+    let mut expand_loader = crate::loader::ImportLoader::new(base_dir).with_module_root(module_root);
+    let mut import_loader = crate::loader::ImportLoader::new(base_dir).with_module_root(module_root);
     if let Some(locator) = locator {
         expand_loader = expand_loader.with_locator(locator.clone());
         import_loader = import_loader.with_locator(locator.clone());
@@ -423,6 +434,7 @@ fn load_imported_program(
             load_imported_program(
                 &import.resolved_path,
                 import.locator.as_ref(),
+                &import.module_root,
                 visiting,
                 cache,
                 hosts,
@@ -565,7 +577,7 @@ impl Evaluator {
     }
 
     /// Runtime context for the main program: starts from the host
-    /// environment and overlays the file's `@LoadEnv` dotenv values. A
+    /// environment and overlays the file's `#![LoadEnv]` dotenv values. A
     /// variable the dotenv file declares wins over the host environment;
     /// the host environment only fills in keys the file doesn't mention.
     fn runtime_context_for_program(
@@ -573,8 +585,11 @@ impl Evaluator {
         base_dir: &std::path::Path,
     ) -> Result<crate::runtime::RuntimeContext, Vec<SparError>> {
         let mut context = crate::runtime::RuntimeContext::for_base_dir(base_dir);
+        if program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         if let Some(path) = &program.load_env {
-            let values = crate::dotenv::load(&base_dir.join(path)).map_err(|error| vec![error])?;
+            let values = crate::dotenv::load_relative(base_dir, path).map_err(|error| vec![error])?;
             for (key, value) in values {
                 context.env_set(key, value);
             }
@@ -683,7 +698,7 @@ impl Evaluator {
     }
 
     /// Like `eval_standalone`, but overlays `environment` (a task's
-    /// `@LoadEnv` values and `env:` entries) on the host environment the
+    /// `#![LoadEnv]` values and `env:` entries) on the host environment the
     /// evaluator's runtime context starts with, so `std/env` functions and
     /// `$NAME` expansion see the same variables the task's commands do.
     pub fn eval_standalone_with_environment(
@@ -712,6 +727,9 @@ impl Evaluator {
         let mut ev = Evaluator::new(symbols.clone(), program.clone());
         ev.global_cache = result.globals.clone();
         ev.struct_cache = result.structs.clone();
+        if program.no_env {
+            ev.runtime_context.replace_environment(std::iter::empty());
+        }
         for (key, value) in environment {
             ev.runtime_context.env_set(key.clone(), value.clone());
         }
@@ -741,11 +759,7 @@ impl Evaluator {
                 DeclId::Global(name) => {
                     self.eval_global(name);
                 }
-                DeclId::Struct(name) => {
-                    if self.program.items.iter().any(|item| matches!(item, TopLevelItem::Struct(decl) if decl.name == *name && decl.is_emit())) {
-                        self.eval_struct_by_top_name(name);
-                    }
-                }
+                DeclId::Struct(_) => {}
             }
         }
 
@@ -887,6 +901,24 @@ impl Evaluator {
 // ── Dependency graph ──────────────────────────────────────────────────────────
 
 impl Evaluator {
+    pub(crate) fn check_dependency_cycles(program: &Program, symbols: &SymbolTable) -> Result<(), SparError> {
+        let graph = Self::new(symbols.clone(), program.clone()).build_dep_graph();
+        crate::depgraph::topological_sort(&graph).map(|_| ()).map_err(|cycle| {
+            let mut names: Vec<_> = cycle.into_iter().map(|id| match id {
+                DeclId::Global(name) | DeclId::Struct(name) => name,
+            }).collect();
+            names.sort();
+            let span = program.items.iter().find_map(|item| match item {
+                TopLevelItem::Var(declaration) if names.contains(&declaration.name) => Some(declaration.span.clone()),
+                _ => None,
+            }).unwrap_or_else(Span::dummy);
+            SparError::EvalError {
+                message: format!("cyclic dependency detected: {}", names.join(", ")),
+                span,
+            }
+        })
+    }
+
     fn build_dep_graph(&self) -> crate::depgraph::DepGraph {
         use crate::depgraph::DepGraph;
         let mut graph: DepGraph = HashMap::new();
@@ -945,28 +977,15 @@ impl Evaluator {
 
     fn collect_expr_deps(&self, expr: &Expr, deps: &mut HashSet<DeclId>) {
         match expr {
-            Expr::Object(items, _) => self.collect_items_deps(items, deps),
-            Expr::Closure { body, .. } => match body {
-                ClosureBody::Expr(value) => self.collect_expr_deps(value, deps),
-                ClosureBody::Block(body) => {
-                    for stmt in &body.stmts {
-                        match stmt {
-                            Statement::LocalVar(local) => {
-                                self.collect_expr_deps(&local.value, deps)
-                            }
-                            Statement::Assignment { value, .. }
-                            | Statement::FieldAssignment { value, .. }
-                            | Statement::Expression(value, _) => {
-                                self.collect_expr_deps(value, deps)
-                            }
-                            Statement::Return(ReturnValue::Expr(value), _) => {
-                                self.collect_expr_deps(value, deps)
-                            }
-                            _ => {}
-                        }
-                    }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.collect_expr_deps(scrutinee, deps);
+                for arm in arms {
+                    self.collect_expr_deps(&arm.body, deps);
                 }
-            },
+            }
+            Expr::Object(items, _) => self.collect_items_deps(items, deps),
+            // A closure body runs when invoked, not while the global is initialized.
+            Expr::Closure { .. } => {}
             Expr::NamespaceRef(nr) => {
                 if let Some(top) = nr.segments.first() {
                     if self.symbols.globals.contains_key(top.as_str()) {
@@ -1081,13 +1100,17 @@ impl Evaluator {
             return None;
         }
 
-        let value_expr = self.program.items.iter().find_map(|item| match item {
-            TopLevelItem::Var(d) if d.name == name => d.value.clone(),
-            TopLevelItem::Dynamic(d) if d.name == name => d.value.clone(),
+        let (expr, declared_type) = self.program.items.iter().find_map(|item| match item {
+            TopLevelItem::Var(d) if d.name == name => d.value.clone().map(|expr| (expr, Some(d.ty.clone()))),
+            TopLevelItem::Dynamic(d) if d.name == name => d.value.clone().map(|expr| (expr, None)),
             _ => None,
-        });
+        })?;
 
-        let expr = value_expr?;
+        // Callable globals are initialized by the compiled runtime. ConfigValue
+        // cannot represent captures, functions, or other runtime-only values.
+        if matches!(declared_type, Some(SparType::Function { .. })) {
+            return None;
+        }
 
         self.evaluating.insert(name.to_string());
         let result = self.eval_expr(&expr, &HashMap::new());
@@ -1095,6 +1118,24 @@ impl Evaluator {
 
         match result {
             Ok(val) => {
+                let val = match (declared_type, val) {
+                    (Some(SparType::UInt), ConfigValue::Int(value)) if value >= 0 => {
+                        ConfigValue::UInt(value as u64)
+                    }
+                    (Some(SparType::Fixed(kind)), ConfigValue::Int(value)) if kind.is_integer() => {
+                        match crate::numeric::FixedValue::from_integer(kind, i128::from(value)) {
+                            Some(value) => ConfigValue::Fixed(value),
+                            None => {
+                                self.errors.push(SparError::EvalError { message: format!("integer literal is out of range for {}", kind.name()), span: Span::dummy() });
+                                return None;
+                            }
+                        }
+                    }
+                    (Some(SparType::Fixed(crate::numeric::FixedKind::F32)), ConfigValue::Float(value)) => {
+                        ConfigValue::Fixed(crate::numeric::FixedValue::from_float(value))
+                    }
+                    (_, val) => val,
+                };
                 self.global_cache.insert(name.to_string(), val.clone());
                 Some(val)
             }
@@ -1109,26 +1150,6 @@ impl Evaluator {
 // ── Struct evaluation ─────────────────────────────────────────────────────────
 
 impl Evaluator {
-    fn eval_struct_by_top_name(&mut self, top_name: &str) {
-        // Collect all struct paths with this top name first (avoid borrow conflicts)
-        let paths: Vec<Vec<String>> = self
-            .program
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let TopLevelItem::Struct(s) = item {
-                    if s.name == top_name {
-                        return Some(vec![s.name.clone()]);
-                    }
-                }
-                None
-            })
-            .collect();
-        for path in paths {
-            self.eval_struct_by_path(&path);
-        }
-    }
-
     fn eval_struct_by_path(
         &mut self,
         path: &[String],
@@ -1389,7 +1410,15 @@ impl Evaluator {
         local_scope: &HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         match expr {
+            Expr::Match { span, .. } => Err(EvalErr::Fatal {
+                message: "`match` is not supported by the configuration evaluator".into(),
+                span: span.clone(),
+            }),
             Expr::Literal(Literal::Int(n)) => Ok(ConfigValue::Int(*n)),
+            Expr::Literal(Literal::UInt(n)) => Ok(ConfigValue::UInt(*n)),
+            Expr::Literal(Literal::FixedInt(kind, n)) => crate::numeric::FixedValue::from_integer(*kind, i128::from(*n))
+                .map(ConfigValue::Fixed).ok_or_else(|| EvalErr::Fatal { message: format!("integer literal is out of range for {}", kind.name()), span: Span::dummy() }),
+            Expr::Literal(Literal::FixedFloat(n)) => Ok(ConfigValue::Fixed(crate::numeric::FixedValue::F32(*n))),
             Expr::Literal(Literal::Float(f)) => Ok(ConfigValue::Float(*f)),
             Expr::Literal(Literal::Bool(b)) => Ok(ConfigValue::Bool(*b)),
             Expr::String(s) => self.eval_interp_string(s, local_scope),
@@ -1476,6 +1505,10 @@ impl Evaluator {
                             span: unary_span.clone(),
                         }),
                     (UnOp::Neg, ConfigValue::Float(f)) => Ok(ConfigValue::Float(-f)),
+                    (UnOp::Neg, ConfigValue::UInt(value)) if value == (1u64 << 63) => Ok(ConfigValue::Int(i64::MIN)),
+                    (UnOp::Neg, ConfigValue::Fixed(value)) => value.checked_neg()
+                        .map(ConfigValue::Fixed)
+                        .ok_or_else(|| EvalErr::Fatal { message: "fixed-width integer overflow in negation".into(), span: unary_span.clone() }),
                     (UnOp::Neg, v) => Err(EvalErr::TypeMismatch {
                         expected: "int or float",
                         got: v.type_name(),
@@ -1945,8 +1978,17 @@ impl Evaluator {
                 ShellWordPart::Literal(value) => output.push_str(value),
                 ShellWordPart::Expr(expression) => {
                     let value = self.eval_expr(expression, local_scope)?;
-                    if display && !matches!(value, ConfigValue::Str(_) | ConfigValue::Int(_) | ConfigValue::Float(_) | ConfigValue::Bool(_)) {
-                        output.push_str(&crate::runtime::Value::from_config(value).render_display());
+                    if display
+                        && !matches!(
+                            value,
+                            ConfigValue::Str(_)
+                                | ConfigValue::Int(_)
+                                | ConfigValue::Float(_)
+                                | ConfigValue::Bool(_)
+                        )
+                    {
+                        output
+                            .push_str(&crate::runtime::Value::from_config(value).render_display());
                     } else {
                         output.push_str(&shell_scalar_to_string(value)?);
                     }
@@ -2547,44 +2589,21 @@ impl Evaluator {
                 let val = self.eval_expr(&fc.args[0], local_scope)?;
                 Ok(ConfigValue::Str(val.coerce_to_str()))
             }
-            "int" => {
-                let val = self.eval_expr(&fc.args[0], local_scope)?;
-                match val {
-                    ConfigValue::Int(i) => Ok(ConfigValue::Int(i)),
-                    ConfigValue::Float(f) => Ok(ConfigValue::Int(f as i64)),
-                    ConfigValue::Str(s) => {
-                        s.trim().parse::<i64>().map(ConfigValue::Int).map_err(|_| {
-                            EvalErr::CyclicRef {
-                                name: format!("cannot convert {:?} to int", s),
-                                span: fc.span.clone(),
-                            }
-                        })
-                    }
-                    v => Err(EvalErr::TypeMismatch {
-                        expected: "int, float, or str",
-                        got: v.type_name(),
-                    }),
-                }
-            }
-            "float" => {
-                let val = self.eval_expr(&fc.args[0], local_scope)?;
-                match val {
-                    ConfigValue::Int(i) => Ok(ConfigValue::Float(i as f64)),
-                    ConfigValue::Float(f) => Ok(ConfigValue::Float(f)),
-                    ConfigValue::Str(s) => {
-                        s.trim()
-                            .parse::<f64>()
-                            .map(ConfigValue::Float)
-                            .map_err(|_| EvalErr::CyclicRef {
-                                name: format!("cannot convert {:?} to float", s),
-                                span: fc.span.clone(),
-                            })
-                    }
-                    v => Err(EvalErr::TypeMismatch {
-                        expected: "int, float, or str",
-                        got: v.type_name(),
-                    }),
-                }
+            name if matches!(name, "int" | "float" | "u64")
+                || crate::numeric::FixedKind::from_name(name).is_some() => {
+                let input = self.eval_expr(&fc.args[0], local_scope)?;
+                let value = crate::runtime::convert_builtin(
+                    name,
+                    crate::Value::from_config(input),
+                    &fc.span,
+                ).map_err(|error| EvalErr::Fatal {
+                    message: error.to_string(),
+                    span: fc.span.clone(),
+                })?;
+                value.try_into_config(&fc.span).map_err(|error| EvalErr::Fatal {
+                    message: error.to_string(),
+                    span: fc.span.clone(),
+                })
             }
             "bool" => {
                 let val = self.eval_expr(&fc.args[0], local_scope)?;
@@ -2647,6 +2666,31 @@ impl Evaluator {
         let rhs = self.eval_expr(&op.rhs, local_scope)?;
 
         match (&op.op, &lhs, &rhs) {
+            (operation, ConfigValue::Fixed(a), ConfigValue::Fixed(b)) => {
+                match a.checked_binary(*operation, *b) {
+                    Some(crate::numeric::FixedOutcome::Number(value)) => Ok(ConfigValue::Fixed(value)),
+                    Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(ConfigValue::Bool(value)),
+                    None if matches!(operation, BinOp::Div | BinOp::Rem)
+                        && (b.integer() == Some(0) || matches!(b, crate::numeric::FixedValue::F32(0.0))) => Err(EvalErr::DivisionByZero(op.span.clone())),
+                    None => Err(EvalErr::Fatal { message: "fixed-width arithmetic overflow".into(), span: op.span.clone() }),
+                }
+            }
+            (operation, ConfigValue::UInt(a), ConfigValue::UInt(b)) => {
+                let (value, name) = match operation {
+                    BinOp::Add => (a.checked_add(*b), "addition"),
+                    BinOp::Sub => (a.checked_sub(*b), "subtraction"),
+                    BinOp::Mul => (a.checked_mul(*b), "multiplication"),
+                    BinOp::Div if *b == 0 => return Err(EvalErr::DivisionByZero(op.span.clone())),
+                    BinOp::Div => (a.checked_div(*b), "division"),
+                    BinOp::Rem if *b == 0 => return Err(EvalErr::DivisionByZero(op.span.clone())),
+                    BinOp::Rem => (a.checked_rem(*b), "remainder"),
+                    _ => unreachable!("typechecker ensures a u64 arithmetic operator"),
+                };
+                value.map(ConfigValue::UInt).ok_or_else(|| EvalErr::Fatal {
+                    message: format!("integer overflow in {name}"),
+                    span: op.span.clone(),
+                })
+            }
             (BinOp::Add, ConfigValue::Int(a), ConfigValue::Int(b)) => a
                 .checked_add(*b)
                 .map(ConfigValue::Int)
@@ -2765,10 +2809,10 @@ impl Evaluator {
                 let rhs = self.eval_expr(&b.rhs, local_scope)?;
                 Ok(ConfigValue::Bool(lhs != rhs))
             }
-            BinOp::Lt => self.eval_numeric_cmp(b, local_scope, |a, b| a < b, |a, b| a < b),
-            BinOp::Gt => self.eval_numeric_cmp(b, local_scope, |a, b| a > b, |a, b| a > b),
-            BinOp::LtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a <= b, |a, b| a <= b),
-            BinOp::GtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a >= b, |a, b| a >= b),
+            BinOp::Lt => self.eval_numeric_cmp(b, local_scope, |a, b| a < b, |a, b| a < b, |a, b| a < b),
+            BinOp::Gt => self.eval_numeric_cmp(b, local_scope, |a, b| a > b, |a, b| a > b, |a, b| a > b),
+            BinOp::LtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a <= b, |a, b| a <= b, |a, b| a <= b),
+            BinOp::GtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a >= b, |a, b| a >= b, |a, b| a >= b),
             _ => unreachable!(),
         }
     }
@@ -2779,11 +2823,17 @@ impl Evaluator {
         local_scope: &HashMap<String, ConfigValue>,
         int_cmp: impl Fn(i64, i64) -> bool,
         float_cmp: impl Fn(f64, f64) -> bool,
+        uint_cmp: impl Fn(u64, u64) -> bool,
     ) -> EvalResult_ {
         let lhs = self.eval_expr(&b.lhs, local_scope)?;
         let rhs = self.eval_expr(&b.rhs, local_scope)?;
         match (lhs, rhs) {
             (ConfigValue::Int(l), ConfigValue::Int(r)) => Ok(ConfigValue::Bool(int_cmp(l, r))),
+            (ConfigValue::UInt(l), ConfigValue::UInt(r)) => Ok(ConfigValue::Bool(uint_cmp(l, r))),
+            (ConfigValue::Fixed(l), ConfigValue::Fixed(r)) => match l.checked_binary(b.op, r) {
+                Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(ConfigValue::Bool(value)),
+                _ => unreachable!("typechecker ensures fixed-width comparison"),
+            },
             (ConfigValue::Float(l), ConfigValue::Float(r)) => {
                 Ok(ConfigValue::Bool(float_cmp(l, r)))
             }
@@ -2796,6 +2846,8 @@ fn shell_scalar_to_string(value: ConfigValue) -> Result<String, EvalErr> {
     match value {
         ConfigValue::Str(value) => Ok(value),
         ConfigValue::Int(value) => Ok(value.to_string()),
+        ConfigValue::UInt(value) => Ok(value.to_string()),
+        ConfigValue::Fixed(value) => Ok(value.display()),
         ConfigValue::Float(value) => Ok(value.to_string()),
         ConfigValue::Bool(value) => Ok(value.to_string()),
         other => Err(EvalErr::TypeMismatch {
@@ -3486,7 +3538,8 @@ impl Evaluator {
         local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<StatementFlow, EvalErr> {
         let shell_result = matches!(&function.ret, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2);
-        let previous_depth = std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result));
+        let previous_depth =
+            std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result));
         let result = self.eval_func_stmts(&function.body.stmts, local_scope);
         self.shell_result_depth = previous_depth;
         result
@@ -3540,15 +3593,21 @@ impl Evaluator {
                     let value = self.eval_expr(expr, local_scope)?;
                     if self.shell_result_depth > 0 || matches!(expr, Expr::Shell(s) if s.run_now) {
                         if let ConfigValue::Shell(mut plan) = value {
-                            let cwd = spar_command::WorkingDirectory::Path(self.runtime_context.cwd().to_string_lossy().into_owned());
+                            let cwd = spar_command::WorkingDirectory::Path(
+                                self.runtime_context.cwd().to_string_lossy().into_owned(),
+                            );
                             for (_, step) in &mut plan.steps {
                                 match step {
                                     spar_command::Step::Command(command) => {
-                                        if command.cwd.is_none() { command.cwd = Some(cwd.clone()); }
+                                        if command.cwd.is_none() {
+                                            command.cwd = Some(cwd.clone());
+                                        }
                                     }
                                     spar_command::Step::Pipeline(pipeline) => {
                                         for command in &mut pipeline.commands {
-                                            if command.cwd.is_none() { command.cwd = Some(cwd.clone()); }
+                                            if command.cwd.is_none() {
+                                                command.cwd = Some(cwd.clone());
+                                            }
                                         }
                                     }
                                 }
@@ -3558,7 +3617,15 @@ impl Evaluator {
                                 ..spar_process::ExecutionOptions::default()
                             };
                             let outcome = execute_shell_plan_with_options(&plan, &options)
-                                .map_err(|error| EvalErr::Fatal { message: crate::error::shell_spawn_message(plan_first_program(&plan), &error), span: first_command_span.clone().unwrap_or_else(|| span.clone()) })?;
+                                .map_err(|error| EvalErr::Fatal {
+                                    message: crate::error::shell_spawn_message(
+                                        plan_first_program(&plan),
+                                        &error,
+                                    ),
+                                    span: first_command_span
+                                        .clone()
+                                        .unwrap_or_else(|| span.clone()),
+                                })?;
                             self.runtime_context.set_last_exit_code(outcome.exit_code);
                         }
                     }
@@ -3854,21 +3921,34 @@ mod tests {
         result.globals[name].clone()
     }
 
+    fn output_struct<'a>(
+        result: &'a EvalResult,
+        name: &str,
+    ) -> &'a indexmap::IndexMap<String, ConfigValue> {
+        let ConfigValue::Object(root) = &result.globals["sparOutput"] else {
+            panic!("expected output root")
+        };
+        let ConfigValue::Object(fields) = &root[name] else {
+            panic!("expected struct value")
+        };
+        fields
+    }
+
     fn struct_field(result: &EvalResult, path: &[&str], field: &str) -> ConfigValue {
-        let key: Vec<String> = path.iter().map(|s| s.to_string()).collect();
-        result.structs[&key][field].clone()
+        output_struct(result, path[0])[field].clone()
     }
 
     #[test]
     fn section_complete_when_var_references_its_field() {
         let src = r#"
-#[emit] struct Man { aster: int = 6; };
-#[emit] struct MetaData {
-    tool:    str = "stackforge";
+struct Man { aster: int = 6; };
+struct MetaData {
+    tool:    string = "stackforge";
     version: int = Man().aster;
     flag:    bool = false;
 };
-var x: str = MetaData().tool;
+var x: string = MetaData().tool;
+var sparOutput: Record = { Man: Man(); MetaData: MetaData(); };
 "#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
@@ -3877,10 +3957,7 @@ var x: str = MetaData().tool;
             .unwrap();
         let result = Evaluator::evaluate(&program, &symbols).unwrap();
 
-        let metadata = result
-            .structs
-            .get(&vec!["MetaData".to_string()])
-            .expect("MetaData struct must exist in EvalResult");
+        let metadata = output_struct(&result, "MetaData");
 
         assert!(
             metadata.contains_key("tool"),
@@ -3899,8 +3976,8 @@ var x: str = MetaData().tool;
     #[test]
     fn variable_can_reference_struct_field_correctly() {
         let src = r#"
-#[emit] struct Config { host: str = "localhost"; };
-var endpoint: str = Config().host;
+struct Config { host: string = "localhost"; };
+var endpoint: string = Config().host;
 "#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
@@ -3913,11 +3990,6 @@ var endpoint: str = Config().host;
             result.globals.get("endpoint"),
             Some(&ConfigValue::Str("localhost".to_string()))
         );
-        assert!(result
-            .structs
-            .get(&vec!["Config".to_string()])
-            .unwrap()
-            .contains_key("host"));
     }
 
     #[test]
@@ -3947,7 +4019,7 @@ var endpoint: str = Config().host;
 
     #[test]
     fn test_string_literal() {
-        let r = eval_ok(r#"var x: str = "keel";"#);
+        let r = eval_ok(r#"var x: string = "keel";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("keel".into()));
     }
 
@@ -3992,7 +4064,7 @@ var endpoint: str = Config().host;
 
     #[test]
     fn test_string_concatenation() {
-        let r = eval_ok(r#"var x: str = "hel" + "lo";"#);
+        let r = eval_ok(r#"var x: string = "hel" + "lo";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("hello".into()));
     }
 
@@ -4000,8 +4072,8 @@ var endpoint: str = Config().host;
     fn test_string_interpolation_str_ref() {
         let r = eval_ok(
             r#"
-            var name: str = "world";
-            var msg: str = "hello ${global.name}";
+            var name: string = "world";
+            var msg: string = "hello ${global.name}";
         "#,
         );
         assert_eq!(global(&r, "msg"), ConfigValue::Str("hello world".into()));
@@ -4012,7 +4084,7 @@ var endpoint: str = Config().host;
         let r = eval_ok(
             r#"
             var port: int = 3000;
-            var bind: str = "0.0.0.0:${global.port}";
+            var bind: string = "0.0.0.0:${global.port}";
         "#,
         );
         assert_eq!(global(&r, "bind"), ConfigValue::Str("0.0.0.0:3000".into()));
@@ -4020,20 +4092,20 @@ var endpoint: str = Config().host;
 
     #[test]
     fn test_str_coercion_of_int() {
-        let r = eval_ok("var x: str = str(value: 42);");
+        let r = eval_ok("var x: string = string(value: 42);");
         assert_eq!(global(&r, "x"), ConfigValue::Str("42".into()));
     }
 
     #[test]
     fn test_str_coercion_of_bool() {
-        let r = eval_ok("var x: str = str(value: true);");
+        let r = eval_ok("var x: string = string(value: true);");
         assert_eq!(global(&r, "x"), ConfigValue::Str("true".into()));
     }
 
     #[test]
     fn test_env_var_set() {
         std::env::set_var("SPAR_TEST_VAR", "hello");
-        let r = eval_ok(r#"var x: str = env(name: "SPAR_TEST_VAR");"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_VAR");"#);
         std::env::remove_var("SPAR_TEST_VAR");
         assert_eq!(global(&r, "x"), ConfigValue::Str("hello".into()));
     }
@@ -4041,7 +4113,7 @@ var endpoint: str = Config().host;
     #[test]
     fn test_env_var_missing_error() {
         std::env::remove_var("SPAR_TEST_MISSING_XYZ");
-        let errs = eval_err(r#"var x: str = env(name: "SPAR_TEST_MISSING_XYZ");"#);
+        let errs = eval_err(r#"var x: string = env(name: "SPAR_TEST_MISSING_XYZ");"#);
         assert!(
             errs.iter()
                 .any(|e| e.contains("not set") || e.contains("EnvVar")),
@@ -4052,7 +4124,7 @@ var endpoint: str = Config().host;
     #[test]
     fn test_env_fallback_var_set() {
         std::env::set_var("SPAR_TEST_VAR2", "set");
-        let r = eval_ok(r#"var x: str = env(name: "SPAR_TEST_VAR2") ?? "default";"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_VAR2") ?? "default";"#);
         std::env::remove_var("SPAR_TEST_VAR2");
         assert_eq!(global(&r, "x"), ConfigValue::Str("set".into()));
     }
@@ -4060,7 +4132,7 @@ var endpoint: str = Config().host;
     #[test]
     fn test_env_fallback_var_missing() {
         std::env::remove_var("SPAR_TEST_MISSING_XYZ");
-        let r = eval_ok(r#"var x: str = env(name: "SPAR_TEST_MISSING_XYZ") ?? "default";"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_MISSING_XYZ") ?? "default";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("default".into()));
     }
 
@@ -4078,7 +4150,7 @@ var endpoint: str = Config().host;
 
     #[test]
     fn test_namespace_ref_struct_field() {
-        let r = eval_ok("#[emit] struct Db { pool: int = 5; }; var p: int = Db().pool;");
+        let r = eval_ok("struct Db { pool: int = 5; }; var p: int = Db().pool;");
         assert_eq!(global(&r, "p"), ConfigValue::Int(5));
     }
 
@@ -4107,7 +4179,7 @@ var endpoint: str = Config().host;
     fn test_forward_reference() {
         let r = eval_ok(
             r#"
-            var bind: str = "host:${global.port}";
+            var bind: string = "host:${global.port}";
             var port: int = 9000;
         "#,
         );
@@ -4116,13 +4188,15 @@ var endpoint: str = Config().host;
 
     #[test]
     fn test_cycle_detection_error() {
-        let errs = eval_err("var a: str = global.b; var b: str = global.a;");
+        let errs = eval_err("var a: string = global.b; var b: string = global.a;");
         assert!(errs.iter().any(|e| e.contains("cyclic")), "got: {errs:?}");
     }
 
     #[test]
     fn test_simple_struct_evaluation() {
-        let r = eval_ok(r#"#[emit] struct Server { port: int = 8080; host: str = "localhost"; };"#);
+        let r = eval_ok(
+            r#"struct Server { port: int = 8080; host: string = "localhost"; }; var sparOutput: Record = { Server: Server(); };"#,
+        );
         assert_eq!(
             struct_field(&r, &["Server"], "port"),
             ConfigValue::Int(8080)
@@ -4136,7 +4210,7 @@ var endpoint: str = Config().host;
     #[test]
     fn test_struct_field_references_global() {
         let r =
-            eval_ok("var timeout: int = 30; #[emit] struct Db { timeout: int = global.timeout; };");
+            eval_ok("var timeout: int = 30; struct Db { timeout: int = global.timeout; }; var sparOutput: Record = { Db: Db(); };");
         assert_eq!(struct_field(&r, &["Db"], "timeout"), ConfigValue::Int(30));
     }
 
@@ -4175,8 +4249,10 @@ var endpoint: str = Config().host;
 
     #[test]
     fn record_field_stays_nested_value_without_hidden_struct_identity() {
-        let r = eval_ok(r#"#[emit] struct Outer { inner: Record = { key: "v"; }; };"#);
-        let outer = &r.structs[&vec!["Outer".to_string()]];
+        let r = eval_ok(
+            r#"struct Outer { inner: Record = { key: "v"; }; }; var sparOutput: Record = { Outer: Outer(); };"#,
+        );
+        let outer = output_struct(&r, "Outer");
         let ConfigValue::Object(inner) = &outer["inner"] else {
             panic!("inner must be a dynamic object value");
         };
@@ -4188,8 +4264,10 @@ var endpoint: str = Config().host;
 
     #[test]
     fn deeply_nested_records_stay_inline_values() {
-        let r = eval_ok("#[emit] struct A { b: Record = { c: { val: 1; }; }; };");
-        let top = &r.structs[&vec!["A".to_string()]];
+        let r = eval_ok(
+            "struct A { b: Record = { c: { val: 1; }; }; }; var sparOutput: Record = { A: A(); };",
+        );
+        let top = output_struct(&r, "A");
         let ConfigValue::Object(b) = &top["b"] else {
             panic!("b must be object")
         };
@@ -4199,7 +4277,7 @@ var endpoint: str = Config().host;
         assert_eq!(c["val"], ConfigValue::Int(1));
         assert_eq!(
             r.structs.len(),
-            1,
+            0,
             "nested records must not create named struct cache entries"
         );
     }
@@ -4254,14 +4332,15 @@ var endpoint: str = Config().host;
     fn named_struct_return_stays_a_normal_field_value() {
         let r = eval_ok(
             r#"
-            #[emit] struct Db { host: str = "localhost"; port: int = 5432; };
+            struct Db { host: string = "localhost"; port: int = 5432; };
             fn makeDb() -> Db {
                 return Db();
             };
-            #[emit] struct App { db: Db = makeDb(); };
+            struct App { db: Db = makeDb(); };
+            var sparOutput: Record = { App: App(); };
         "#,
         );
-        let app = &r.structs[&vec!["App".to_string()]];
+        let app = output_struct(&r, "App");
         let ConfigValue::Object(db) = &app["db"] else {
             panic!("db must be a Db value")
         };
@@ -4290,12 +4369,12 @@ var endpoint: str = Config().host;
     fn compatibility_evaluator_catches_and_exposes_error_fields() {
         let r = eval_ok(
             r#"
-            function recover() -> str {
+            function recover() -> string {
                 try { var impossible: int = 1 / 0; }
                 catch err { return err.kind; }
                 return "missed";
             };
-            var kind: str = recover();
+            var kind: string = recover();
         "#,
         );
         assert_eq!(global(&r, "kind"), ConfigValue::Str("runtime".into()));

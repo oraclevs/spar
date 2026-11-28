@@ -24,15 +24,16 @@
 //!   (`brk`/`cont` targets) or propagated unchanged, matching the walker.
 
 use crate::compiled::{
-    CompiledExpression, CompiledMethodTarget, CompiledFunction, CompiledStatement, FunctionId, LocalSlot, ModuleId,
-    TypedOperation,
+    CompiledExpression, CompiledFunction, CompiledMethodTarget, CompiledStatement, FunctionId,
+    LocalSlot, ModuleId, TypedOperation,
 };
 use crate::error::Span;
 use crate::evaluator::ConfigValue;
 
 use super::{
-    eval_int_binary_value, eval_operation, field_of_value, module_state_error, resolve_runtime_type,
-    runtime_error, type_error, Frame, Runtime, RuntimeFault, RuntimeFlow, Value,
+    eval_int_binary_value, eval_operation, field_of_value, module_state_error,
+    resolve_runtime_type, runtime_error, type_error, Frame, Runtime, RuntimeFault, RuntimeFlow,
+    Value,
 };
 
 const NONE: u32 = u32::MAX;
@@ -41,19 +42,62 @@ type Reg = u32;
 
 #[derive(Clone, Debug)]
 pub(crate) enum BOp {
-    ConstI { dst: Reg, value: i64 },
-    ConstF { dst: Reg, value: f64 },
-    ConstB { dst: Reg, value: bool },
+    ConstI {
+        dst: Reg,
+        value: i64,
+    },
+    ConstF {
+        dst: Reg,
+        value: f64,
+    },
+    ConstB {
+        dst: Reg,
+        value: bool,
+    },
     /// Non-scalar constant (`consts[k]`), converted on each use.
-    ConstK { dst: Reg, k: u32 },
+    ConstK {
+        dst: Reg,
+        k: u32,
+    },
     /// `dst = clone(local src)`.
-    Move { dst: Reg, src: Reg, at: u32 },
-    Bin { op: TypedOperation, dst: Reg, a: Reg, b: Reg, a_tmp: bool, b_tmp: bool, at: u32 },
-    Un { op: TypedOperation, dst: Reg, a: Reg, a_tmp: bool, at: u32 },
+    Move {
+        dst: Reg,
+        src: Reg,
+        at: u32,
+    },
+    Bin {
+        op: TypedOperation,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        a_tmp: bool,
+        b_tmp: bool,
+        at: u32,
+    },
+    Un {
+        op: TypedOperation,
+        dst: Reg,
+        a: Reg,
+        a_tmp: bool,
+        at: u32,
+    },
     /// `dst = base.field` (`names[name]`), reading an object base in place.
-    Field { dst: Reg, base: Reg, base_tmp: bool, name: u32, at: u32 },
+    Field {
+        dst: Reg,
+        base: Reg,
+        base_tmp: bool,
+        name: u32,
+        at: u32,
+    },
     /// Native function call with arguments in `first..first+n`.
-    Native { dst: Reg, function: u32, first: Reg, n: u32, ret: u32, at: u32 },
+    Native {
+        dst: Reg,
+        function: u32,
+        first: Reg,
+        n: u32,
+        ret: u32,
+        at: u32,
+    },
     /// Native method call. `recv` is a local receiver's register (moved out
     /// and back, as the tree walker does) or `NONE` when the receiver is the
     /// first register of the argument window.
@@ -68,31 +112,86 @@ pub(crate) enum BOp {
     },
     /// String interpolation: `templates[t]` with expression parts read from
     /// consecutive registers starting at `first`.
-    Interp { dst: Reg, t: u32, first: Reg, at: u32 },
+    Interp {
+        dst: Reg,
+        t: u32,
+        first: Reg,
+        at: u32,
+    },
     /// `dst = [regs first..first+n]`.
-    ListNew { dst: Reg, first: Reg, n: u32 },
+    ListNew {
+        dst: Reg,
+        first: Reg,
+        n: u32,
+    },
     /// Evaluate `exprs[e]` with the tree walker into `dst`.
-    Tree { dst: Reg, e: u32 },
+    Tree {
+        dst: Reg,
+        e: u32,
+    },
     /// Evaluate `exprs[e]` with the tree walker and discard the result.
-    Eval { e: u32 },
+    Eval {
+        e: u32,
+    },
     /// Execute `stmts[s]` with the tree walker.
-    TreeStmt { s: u32, brk: u32, cont: u32 },
-    Jmp { target: u32 },
-    JmpIfFalse { cond: Reg, target: u32, at: u32 },
-    Call { dst: Reg, function: u32, first: Reg, n: u32 },
-    Ret { src: Reg, is_tmp: bool, at: u32 },
+    TreeStmt {
+        s: u32,
+        brk: u32,
+        cont: u32,
+    },
+    Jmp {
+        target: u32,
+    },
+    JmpIfFalse {
+        cond: Reg,
+        target: u32,
+        at: u32,
+    },
+    Call {
+        dst: Reg,
+        function: u32,
+        first: Reg,
+        n: u32,
+    },
+    Ret {
+        src: Reg,
+        is_tmp: bool,
+        at: u32,
+    },
     RetVoid,
     /// Post-statement check the tree walker performs: a pending `exit()` ends
     /// the function with the exit code; a shell-level exit stops the block.
     CheckExit,
     /// Counting loop head: exit if `cur >= stop`, else bind loop variables.
-    ForRange { cur: Reg, stop: Reg, idx: Reg, value: Reg, index: u32, exit: u32 },
+    ForRange {
+        cur: Reg,
+        stop: Reg,
+        idx: Reg,
+        value: Reg,
+        index: u32,
+        exit: u32,
+    },
     /// Advance a counting loop.
-    ForRangeStep { cur: Reg, idx: Reg, top: u32 },
+    ForRangeStep {
+        cur: Reg,
+        idx: Reg,
+        top: u32,
+    },
     /// Check that `list` holds a list and reset `idx`.
-    ForListInit { list: Reg, idx: Reg, at: u32 },
+    ForListInit {
+        list: Reg,
+        idx: Reg,
+        at: u32,
+    },
     /// List loop head: exit when exhausted, else bind loop variables.
-    ForListNext { list: Reg, idx: Reg, value: Reg, index: u32, exit: u32, at: u32 },
+    ForListNext {
+        list: Reg,
+        idx: Reg,
+        value: Reg,
+        index: u32,
+        exit: u32,
+        at: u32,
+    },
 }
 
 pub(crate) struct BcFunction {
@@ -120,7 +219,9 @@ pub(crate) struct BcProgram {
 
 impl BcProgram {
     pub(crate) fn empty() -> Self {
-        Self { functions: Vec::new() }
+        Self {
+            functions: Vec::new(),
+        }
     }
 
     #[inline]
@@ -152,7 +253,11 @@ impl BcProgram {
         let mut out = String::new();
         for (index, f) in self.functions.iter().enumerate() {
             let Some(f) = f else { continue };
-            out.push_str(&format!("fn {} (id {index}) slots={}\n", names(index), f.nslots));
+            out.push_str(&format!(
+                "fn {} (id {index}) slots={}\n",
+                names(index),
+                f.nslots
+            ));
             for (ip, op) in f.code.iter().enumerate() {
                 out.push_str(&format!("  {ip:04} {op:?}\n"));
             }
@@ -185,7 +290,10 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn lower(function: &'a CompiledFunction, by_id: &'a [Option<&'a CompiledFunction>]) -> BcFunction {
+    fn lower(
+        function: &'a CompiledFunction,
+        by_id: &'a [Option<&'a CompiledFunction>],
+    ) -> BcFunction {
         let slot_count = function.slot_count as u32;
         let mut l = Lowerer {
             function,
@@ -287,7 +395,14 @@ impl<'a> Lowerer<'a> {
     fn tree_stmt(&mut self, statement: &CompiledStatement) {
         let s = self.stmts.len() as u32;
         self.stmts.push(statement.clone());
-        let at = self.emit(BOp::TreeStmt { s, brk: NONE, cont: NONE }, None);
+        let at = self.emit(
+            BOp::TreeStmt {
+                s,
+                brk: NONE,
+                cont: NONE,
+            },
+            None,
+        );
         // Break/continue escaping a fallback statement target the innermost
         // bytecode loop, if any; recorded here and patched when it closes.
         if let Some(l) = self.loops.last_mut() {
@@ -320,7 +435,14 @@ impl<'a> Lowerer<'a> {
             } => {
                 let (cond, _) = self.operand(condition);
                 let at = self.at();
-                let jump_else = self.emit(BOp::JmpIfFalse { cond, target: 0, at }, Some(span));
+                let jump_else = self.emit(
+                    BOp::JmpIfFalse {
+                        cond,
+                        target: 0,
+                        at,
+                    },
+                    Some(span),
+                );
                 self.statements(then_body);
                 if else_body.is_empty() {
                     let end = self.here();
@@ -401,7 +523,14 @@ impl<'a> Lowerer<'a> {
                 self.emit(BOp::ConstI { dst: c, value: 0 }, None);
                 let top = self.here();
                 let exit_jump = self.emit(
-                    BOp::ForRange { cur: a, stop: b, idx: c, value: value_slot.0, index, exit: 0 },
+                    BOp::ForRange {
+                        cur: a,
+                        stop: b,
+                        idx: c,
+                        value: value_slot.0,
+                        index,
+                        exit: 0,
+                    },
                     None,
                 );
                 (top, exit_jump)
@@ -409,17 +538,34 @@ impl<'a> Lowerer<'a> {
             None => {
                 self.expr_into(iterable, a);
                 let at = self.at();
-                self.emit(BOp::ForListInit { list: a, idx: b, at }, Some(span));
+                self.emit(
+                    BOp::ForListInit {
+                        list: a,
+                        idx: b,
+                        at,
+                    },
+                    Some(span),
+                );
                 let top = self.here();
                 let at = self.at();
                 let exit_jump = self.emit(
-                    BOp::ForListNext { list: a, idx: b, value: value_slot.0, index, exit: 0, at },
+                    BOp::ForListNext {
+                        list: a,
+                        idx: b,
+                        value: value_slot.0,
+                        index,
+                        exit: 0,
+                        at,
+                    },
                     Some(span),
                 );
                 (top, exit_jump)
             }
         };
-        self.loops.push(LoopPatches { breaks: Vec::new(), continues: Vec::new() });
+        self.loops.push(LoopPatches {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
         self.statements(body);
         let patches = self.loops.pop().expect("loop stack");
         let cont = self.here();
@@ -427,7 +573,14 @@ impl<'a> Lowerer<'a> {
             self.patch_cont(at, cont);
         }
         if range.is_some() {
-            self.emit(BOp::ForRangeStep { cur: a, idx: c, top }, None);
+            self.emit(
+                BOp::ForRangeStep {
+                    cur: a,
+                    idx: c,
+                    top,
+                },
+                None,
+            );
         } else {
             self.emit(BOp::Jmp { target: top }, None);
         }
@@ -449,9 +602,19 @@ impl<'a> Lowerer<'a> {
         let exit_jump = condition.map(|condition| {
             let (cond, _) = self.operand(condition);
             let at = self.at();
-            self.emit(BOp::JmpIfFalse { cond, target: 0, at }, Some(span))
+            self.emit(
+                BOp::JmpIfFalse {
+                    cond,
+                    target: 0,
+                    at,
+                },
+                Some(span),
+            )
         });
-        self.loops.push(LoopPatches { breaks: Vec::new(), continues: Vec::new() });
+        self.loops.push(LoopPatches {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
         self.statements(body);
         let patches = self.loops.pop().expect("loop stack");
         for at in patches.continues {
@@ -479,7 +642,12 @@ impl<'a> Lowerer<'a> {
         &self,
         iterable: &'e CompiledExpression,
     ) -> Option<(Option<&'e CompiledExpression>, &'e CompiledExpression)> {
-        let CompiledExpression::DirectCall { function, arguments, .. } = iterable else {
+        let CompiledExpression::DirectCall {
+            function,
+            arguments,
+            ..
+        } = iterable
+        else {
             return None;
         };
         let callee = self.by_id.get(function.0 as usize).copied().flatten()?;
@@ -509,13 +677,20 @@ impl<'a> Lowerer<'a> {
     }
 
     fn call_is_lowerable(&self, expression: &CompiledExpression) -> bool {
-        let CompiledExpression::DirectCall { function, arguments, .. } = expression else {
+        let CompiledExpression::DirectCall {
+            function,
+            arguments,
+            type_bindings,
+            ..
+        } = expression
+        else {
             return false;
         };
         let Some(callee) = self.by_id.get(function.0 as usize).copied().flatten() else {
             return false;
         };
-        !callee.is_async
+        type_bindings.is_empty()
+            && !callee.is_async
             && !crate::typechecker::mentions_type_parameter(&callee.return_type)
             && arguments.len() == callee.parameter_slots.len()
             && !arguments
@@ -529,7 +704,14 @@ impl<'a> Lowerer<'a> {
             CompiledExpression::Local(slot, span) => {
                 if slot.0 != dst {
                     let at = self.at();
-                    self.emit(BOp::Move { dst, src: slot.0, at }, Some(span));
+                    self.emit(
+                        BOp::Move {
+                            dst,
+                            src: slot.0,
+                            at,
+                        },
+                        Some(span),
+                    );
                 }
             }
             CompiledExpression::Constant(value, _) => match value {
@@ -548,29 +730,52 @@ impl<'a> Lowerer<'a> {
                     self.emit(BOp::ConstK { dst, k }, None);
                 }
             },
-            CompiledExpression::Operation { operation, operands, span }
-                if !matches!(
-                    operation,
-                    TypedOperation::BoolAnd | TypedOperation::BoolOr | TypedOperation::Fallback
-                ) && matches!(operands.len(), 1 | 2) =>
+            CompiledExpression::Operation {
+                operation,
+                operands,
+                span,
+            } if !matches!(
+                operation,
+                TypedOperation::BoolAnd | TypedOperation::BoolOr | TypedOperation::Fallback
+            ) && matches!(operands.len(), 1 | 2) =>
             {
                 let saved = self.next_temp;
                 if let [operand] = operands.as_slice() {
                     let (a, a_tmp) = self.operand(operand);
-                    self.emit(BOp::Un { op: *operation, dst, a, a_tmp, at: self.at() }, Some(span));
+                    self.emit(
+                        BOp::Un {
+                            op: *operation,
+                            dst,
+                            a,
+                            a_tmp,
+                            at: self.at(),
+                        },
+                        Some(span),
+                    );
                 } else if let [left, right] = operands.as_slice() {
                     let (a, a_tmp) = self.operand(left);
                     let (b, b_tmp) = self.operand(right);
                     self.emit(
-                        BOp::Bin { op: *operation, dst, a, b, a_tmp, b_tmp, at: self.at() },
+                        BOp::Bin {
+                            op: *operation,
+                            dst,
+                            a,
+                            b,
+                            a_tmp,
+                            b_tmp,
+                            at: self.at(),
+                        },
                         Some(span),
                     );
                 }
                 self.next_temp = saved.max(self.base_temp).max(dst + 1);
             }
-            CompiledExpression::DirectCall { function, arguments, span, .. }
-                if self.call_is_lowerable(expression) =>
-            {
+            CompiledExpression::DirectCall {
+                function,
+                arguments,
+                span,
+                ..
+            } if self.call_is_lowerable(expression) => {
                 let saved = self.next_temp;
                 let first = self.next_temp;
                 self.next_temp += arguments.len() as u32;
@@ -579,7 +784,12 @@ impl<'a> Lowerer<'a> {
                     self.expr_into(argument, first + index as u32);
                 }
                 self.emit(
-                    BOp::Call { dst, function: function.0, first, n: arguments.len() as u32 },
+                    BOp::Call {
+                        dst,
+                        function: function.0,
+                        first,
+                        n: arguments.len() as u32,
+                    },
                     Some(span),
                 );
                 self.next_temp = saved.max(self.base_temp).max(dst + 1);
@@ -631,10 +841,24 @@ impl<'a> Lowerer<'a> {
                 let name = self.names.len() as u32;
                 self.names.push(field.clone());
                 let at = self.at();
-                self.emit(BOp::Field { dst, base, base_tmp, name, at }, Some(span));
+                self.emit(
+                    BOp::Field {
+                        dst,
+                        base,
+                        base_tmp,
+                        name,
+                        at,
+                    },
+                    Some(span),
+                );
                 self.next_temp = saved.max(self.base_temp).max(dst + 1);
             }
-            CompiledExpression::NativeCall { function, arguments, return_type, span } => {
+            CompiledExpression::NativeCall {
+                function,
+                arguments,
+                return_type,
+                span,
+            } => {
                 let saved = self.next_temp;
                 let first = self.next_temp;
                 self.next_temp += arguments.len() as u32;
@@ -698,7 +922,14 @@ impl<'a> Lowerer<'a> {
                 for (index, item) in items.iter().enumerate() {
                     self.expr_into(item, first + index as u32);
                 }
-                self.emit(BOp::ListNew { dst, first, n: items.len() as u32 }, None);
+                self.emit(
+                    BOp::ListNew {
+                        dst,
+                        first,
+                        n: items.len() as u32,
+                    },
+                    None,
+                );
                 self.next_temp = saved.max(self.base_temp).max(dst + 1);
             }
             other => self.tree_expr(other, dst),
@@ -736,10 +967,20 @@ impl Runtime<'_> {
                         Some(Value::from_config(bc.consts[*k as usize].clone()));
                 }
                 BOp::Move { dst, src, at } => {
-                    let value = frame.read(LocalSlot(*src), &bc.spans[*at as usize])?.clone();
+                    let value = frame
+                        .read(LocalSlot(*src), &bc.spans[*at as usize])?
+                        .clone();
                     frame.slots[*dst as usize] = Some(value);
                 }
-                BOp::Bin { op, dst, a, b, a_tmp, b_tmp, at } => {
+                BOp::Bin {
+                    op,
+                    dst,
+                    a,
+                    b,
+                    a_tmp,
+                    b_tmp,
+                    at,
+                } => {
                     let span = &bc.spans[*at as usize];
                     let fast = {
                         let left = frame.read(LocalSlot(*a), span)?;
@@ -756,13 +997,25 @@ impl Runtime<'_> {
                     };
                     frame.slots[*dst as usize] = Some(result);
                 }
-                BOp::Un { op, dst, a, a_tmp, at } => {
+                BOp::Un {
+                    op,
+                    dst,
+                    a,
+                    a_tmp,
+                    at,
+                } => {
                     let span = &bc.spans[*at as usize];
                     let operand = take_or_clone(frame, *a, *a_tmp, span)?;
                     let result = eval_operation(*op, &[operand], span)?;
                     frame.slots[*dst as usize] = Some(result);
                 }
-                BOp::Field { dst, base, base_tmp, name, at } => {
+                BOp::Field {
+                    dst,
+                    base,
+                    base_tmp,
+                    name,
+                    at,
+                } => {
                     let span = &bc.spans[*at as usize];
                     let field = bc.names[*name as usize].as_str();
                     let direct = match frame.slots[*base as usize].as_ref() {
@@ -778,7 +1031,14 @@ impl Runtime<'_> {
                     };
                     frame.slots[*dst as usize] = Some(value);
                 }
-                BOp::Native { dst, function, first, n, ret, at } => {
+                BOp::Native {
+                    dst,
+                    function,
+                    first,
+                    n,
+                    ret,
+                    at,
+                } => {
                     let span = &bc.spans[*at as usize];
                     let mut values = Vec::with_capacity(*n as usize);
                     for index in 0..*n {
@@ -805,7 +1065,15 @@ impl Runtime<'_> {
                     };
                     frame.slots[*dst as usize] = Some(value);
                 }
-                BOp::Method { dst, recv, first, n, method, mutates, at } => {
+                BOp::Method {
+                    dst,
+                    recv,
+                    first,
+                    n,
+                    method,
+                    mutates,
+                    at,
+                } => {
                     let span = &bc.spans[*at as usize];
                     let mut values = Vec::with_capacity(*n as usize + 1);
                     for index in 0..*n {
@@ -880,9 +1148,13 @@ impl Runtime<'_> {
                                 match frame.read(LocalSlot(reg), span)? {
                                     Value::String(value) => output.push_str(value),
                                     Value::Int(value) => output.push_str(&value.to_string()),
+                                    Value::UInt(value) => output.push_str(&value.to_string()),
+                                    Value::Fixed(value) => output.push_str(&value.display()),
                                     Value::Float(value) => output.push_str(&value.to_string()),
                                     Value::Bool(value) => output.push_str(&value.to_string()),
-                                    other => return Err(type_error("primitive", other, span).into()),
+                                    other => {
+                                        return Err(type_error("primitive", other, span).into())
+                                    }
                                 }
                                 reg += 1;
                             }
@@ -909,16 +1181,22 @@ impl Runtime<'_> {
                         let outcome = match value {
                             Value::Shell(plan) => {
                                 let step_spans = match &bc.exprs[*e as usize] {
-                                    CompiledExpression::Shell(shell) => super::shell_step_spans(shell),
+                                    CompiledExpression::Shell(shell) => {
+                                        super::shell_step_spans(shell)
+                                    }
                                     _ => Vec::new(),
                                 };
                                 Some(self.execute_native_shell_plan_at(&plan, span, &step_spans)?)
                             }
                             Value::MixedShell(shell) => Some(self.execute_mixed_shell(&shell)?),
-                            Value::ShellProgram(program) => Some(self.execute_shell_program(&program)?),
+                            Value::ShellProgram(program) => {
+                                Some(self.execute_shell_program(&program)?)
+                            }
                             _ => None,
                         };
-                        if let Some(outcome) = outcome { self.shell_outcome = Some(outcome); }
+                        if let Some(outcome) = outcome {
+                            self.shell_outcome = Some(outcome);
+                        }
                     }
                 }
                 BOp::TreeStmt { s, brk, cont } => {
@@ -957,7 +1235,12 @@ impl Runtime<'_> {
                         value => return Err(type_error("bool", value, span).into()),
                     }
                 }
-                BOp::Call { dst, function, first, n } => {
+                BOp::Call {
+                    dst,
+                    function,
+                    first,
+                    n,
+                } => {
                     let value = self
                         .bytecode_call(FunctionId(*function), frame, *first, *n)
                         .map_err(|fault| fault.note_call(&bc.spans[ip]))?;
@@ -977,7 +1260,14 @@ impl Runtime<'_> {
                         return Ok(RuntimeFlow::Normal);
                     }
                 }
-                BOp::ForRange { cur, stop, idx, value, index, exit } => {
+                BOp::ForRange {
+                    cur,
+                    stop,
+                    idx,
+                    value,
+                    index,
+                    exit,
+                } => {
                     let (c, s) = match (&frame.slots[*cur as usize], &frame.slots[*stop as usize]) {
                         (Some(Value::Int(c)), Some(Value::Int(s))) => (*c, *s),
                         _ => {
@@ -1021,7 +1311,14 @@ impl Runtime<'_> {
                     }
                     frame.slots[*idx as usize] = Some(Value::Int(0));
                 }
-                BOp::ForListNext { list, idx, value, index, exit, at } => {
+                BOp::ForListNext {
+                    list,
+                    idx,
+                    value,
+                    index,
+                    exit,
+                    at,
+                } => {
                     let i = match &frame.slots[*idx as usize] {
                         Some(Value::Int(i)) => *i as usize,
                         _ => 0,
@@ -1067,11 +1364,13 @@ impl Runtime<'_> {
         first: u32,
         n: u32,
     ) -> Result<Value, RuntimeFault> {
-        crate::recursion::with_stack(|| self.bytecode_call_inner(id, caller, first as usize, n as usize))
-            .map_err(|fault| match self.program.function(id) {
-                Some(function) => fault.leave_function(&function.name),
-                None => fault,
-            })
+        crate::recursion::with_stack(|| {
+            self.bytecode_call_inner(id, caller, first as usize, n as usize)
+        })
+        .map_err(|fault| match self.program.function(id) {
+            Some(function) => fault.leave_function(&function.name),
+            None => fault,
+        })
     }
 
     #[inline(never)]
@@ -1110,22 +1409,27 @@ impl Runtime<'_> {
                 let mut bits = [0u64; 8];
                 for (index, prim) in vm_function.params.iter().enumerate() {
                     let value = caller.slots[first + index].take();
-                    bits[index] = match (prim, value) {
-                        (Prim::Int, Some(Value::Int(v))) => v as u64,
-                        (Prim::Float, Some(Value::Float(v))) => v.to_bits(),
-                        (Prim::Bool, Some(Value::Bool(v))) => v as u64,
-                        _ => {
-                            return Err(runtime_error(
+                    bits[index] =
+                        match (prim, value) {
+                            (Prim::Int, Some(Value::Int(v))) => v as u64,
+                            (Prim::UInt, Some(Value::UInt(v))) => v,
+                            (Prim::Fixed(kind), Some(Value::Fixed(v))) if v.kind() == *kind => v.bits(),
+                            (Prim::Float, Some(Value::Float(v))) => v.to_bits(),
+                            (Prim::Bool, Some(Value::Bool(v))) => v as u64,
+                            _ => return Err(runtime_error(
                                 "bytecode call received an argument of the wrong primitive type",
                                 &Span::dummy(),
                             )
-                            .into())
-                        }
-                    };
+                            .into()),
+                        };
                 }
-                let result = program.vm.run(&mut self.vm_state, id, &bits[..n], self.call_depth)?;
+                let result = program
+                    .vm
+                    .run(&mut self.vm_state, id, &bits[..n], self.call_depth)?;
                 return Ok(match vm_function.ret {
                     Prim::Int => Value::Int(result as i64),
+                    Prim::UInt => Value::UInt(result),
+                    Prim::Fixed(kind) => Value::Fixed(crate::numeric::FixedValue::from_bits(kind, result)),
                     Prim::Float => Value::Float(f64::from_bits(result)),
                     Prim::Bool => Value::Bool(result != 0),
                     Prim::Void => Value::Void,
@@ -1166,7 +1470,10 @@ impl Runtime<'_> {
                 frame.write(slot, value, function_span)?;
             }
             let shell_result_function = matches!(&function.return_type, crate::ast::SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2);
-            let previous_depth = std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result_function));
+            let previous_depth = std::mem::replace(
+                &mut self.shell_result_depth,
+                usize::from(shell_result_function),
+            );
             let body_result = self.run_body(program, id, &function.body, &mut frame, module);
             self.shell_result_depth = previous_depth;
             match body_result? {

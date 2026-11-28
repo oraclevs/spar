@@ -10,34 +10,49 @@ fn execute(source: &str) -> Result<Value, Vec<crate::SparError>> {
 fn shell_result_function_executes_body_and_returns_typed_result() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("ran.txt");
-    let source = format!(r#"
-        fn mark() -> ShellResult<str, str> {{
+    let source = format!(
+        r#"
+        fn mark() -> ShellResult<string, string> {{
             echo ran > "{}";
             return ok(value: "payload");
         }};
         fn main() -> int {{
-            var result: ShellResult<str, str> = mark();
+            var result: ShellResult<string, string> = mark();
             return 0;
         }};
-    "#, marker.display());
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    "#,
+        marker.display()
+    );
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
 }
 
 #[test]
 fn shell_result_exposes_result_methods() {
     let source = r#"
-        fn pass() -> ShellResult<int, str> { return ok(value: 7); };
-        fn fail() -> ShellResult<int, str> { return err(error: "no"); };
+        fn pass() -> ShellResult<int, string> { return ok(value: 7); };
+        fn fail() -> ShellResult<int, string> { return err(error: "no"); };
         fn main() -> int {
-            var success: ShellResult<int, str> = pass();
-            var failure: ShellResult<int, str> = fail();
+            var success: ShellResult<int, string> = pass();
+            var failure: ShellResult<int, string> = fail();
             if !success.isOk() || success.unwrap() != 7 { return 1; }
             if !failure.isErr() || failure.unwrapErr() != "no" { return 2; }
             return 0;
         };
     "#;
-    assert_eq!(Engine::default().execute_source(source).unwrap().exit_status, 0);
+    assert_eq!(
+        Engine::default()
+            .execute_source(source)
+            .unwrap()
+            .exit_status,
+        0
+    );
 }
 
 #[test]
@@ -179,7 +194,7 @@ fn compiled_functions_support_recursion_defaults_and_named_arguments() {
 
 #[test]
 fn compiled_expressions_build_lists_structs_interpolation_and_comprehensions() {
-    let value = execute("struct ResultValue { label: str; }; function main() -> int { var values: [int] = for value in [1, 2, 3] { value }; var object: ResultValue = ResultValue(label: \"sum-${values[0] + values[2]}\"); if object.label == \"sum-4\" { return 0; } return 1; };").unwrap();
+    let value = execute("struct ResultValue { label: string; }; function main() -> int { var values: [int] = for value in [1, 2, 3] { value }; var object: ResultValue = ResultValue(label: \"sum-${values[0] + values[2]}\"); if object.label == \"sum-4\" { return 0; } return 1; };").unwrap();
     assert_eq!(value, Value::Int(0));
 }
 
@@ -224,7 +239,7 @@ fn compiled_generic_functions_are_erased_and_reusable() {
         function identity<T>(value: T) -> T { return value; };
         function main() -> int {
             var number: int = identity(value: 7);
-            var word: str = identity<str>(value: "spar");
+            var word: string = identity<string>(value: "spar");
             if word == "spar" { return number; }
             return 0;
         };
@@ -260,8 +275,15 @@ fn compiled_generic_function_cannot_construct_applied_return_type_from_anonymous
         "#,
     )
     .expect_err("anonymous object literals must not construct named generic types");
-    let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-    assert!(rendered.contains("Box") || rendered.contains("Record") || rendered.contains("object"), "{rendered}");
+    let rendered = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Box") || rendered.contains("Record") || rendered.contains("object"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -333,7 +355,9 @@ fn compiled_async_recursion_supports_one_thousand_calls() {
 #[test]
 fn compiled_async_recursion_limit_returns_an_error() {
     let errors = execute("async function forever() -> int { return await forever(); }; async function main() -> int { return await forever(); };").unwrap_err();
-    assert!(errors.iter().any(|error| error.to_string().contains("maximum function call depth")));
+    assert!(errors
+        .iter()
+        .any(|error| error.to_string().contains("maximum function call depth")));
 }
 
 #[test]
@@ -347,7 +371,8 @@ fn compiled_arithmetic_stops_after_the_left_operand_fails() {
             catch error { return 7; }
         };
         "#,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(value, Value::Int(7));
 }
 
@@ -355,13 +380,22 @@ fn compiled_arithmetic_stops_after_the_left_operand_fails() {
 fn tilde_statement_runs_in_a_plain_function() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("ran.txt");
-    let source = format!(r#"
+    let source = format!(
+        r#"
         function main() -> int {{
             ~ echo ran > "{}";
             return 0;
         }};
-    "#, marker.display());
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    "#,
+        marker.display()
+    );
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
 }
 
@@ -369,14 +403,23 @@ fn tilde_statement_runs_in_a_plain_function() {
 fn tilde_statement_failure_does_not_abort_the_function() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("after.txt");
-    let source = format!(r#"
+    let source = format!(
+        r#"
         function main() -> int {{
             ~ false;
             ~ echo after > "{}";
             return 0;
         }};
-    "#, marker.display());
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    "#,
+        marker.display()
+    );
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "after\n");
 }
 
@@ -384,8 +427,9 @@ fn tilde_statement_failure_does_not_abort_the_function() {
 fn tilde_statement_runs_inside_shell_result_function() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("sr.txt");
-    let source = format!(r#"
-        function go() -> ShellResult<int, str> {{
+    let source = format!(
+        r#"
+        function go() -> ShellResult<int, string> {{
             ~ echo sr > "{}";
             return ok(value: 0);
         }};
@@ -393,8 +437,16 @@ fn tilde_statement_runs_inside_shell_result_function() {
             var r = go();
             return 0;
         }};
-    "#, marker.display());
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    "#,
+        marker.display()
+    );
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "sr\n");
 }
 
@@ -402,13 +454,22 @@ fn tilde_statement_runs_inside_shell_result_function() {
 fn tilde_pipeline_statement_runs() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("pipe.txt");
-    let source = format!(r#"
+    let source = format!(
+        r#"
         function main() -> int {{
             ~ echo piped | cat > "{}";
             return 0;
         }};
-    "#, marker.display());
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    "#,
+        marker.display()
+    );
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "piped\n");
 }
 
@@ -426,7 +487,7 @@ fn shell_result_body_runs_a_program_named_command() {
     let out = dir.join("out.txt");
     let source = format!(
         r#"
-        function probe() -> ShellResult<int, str> {{
+        function probe() -> ShellResult<int, string> {{
             PATH={dir}:/usr/bin:/bin command -v > "{out}";
             return ok(value: 0);
         }};
@@ -464,37 +525,65 @@ fn marker_statement_runs_a_command_group() {
 
 #[test]
 fn shell_result_main_exit_status_follows_ok_and_err() {
-    let ok_src = "function main() -> ShellResult<int, str> {\n echo hi;\n return ok(value: 7);\n};";
-    assert_eq!(Engine::default().execute_source(ok_src).unwrap().exit_status, 0);
-    let err_src = "function main() -> ShellResult<int, str> { return err(error: \"boom\"); };";
-    assert_eq!(Engine::default().execute_source(err_src).unwrap().exit_status, 1);
-    let code_src = "function main() -> ShellResult<int, str> { return err(error: \"boom\", exitCode: 7); };";
-    assert_eq!(Engine::default().execute_source(code_src).unwrap().exit_status, 7);
+    let ok_src = "function main() -> ShellResult<int, string> {\n echo hi;\n return ok(value: 7);\n};";
+    assert_eq!(
+        Engine::default()
+            .execute_source(ok_src)
+            .unwrap()
+            .exit_status,
+        0
+    );
+    let err_src = "function main() -> ShellResult<int, string> { return err(error: \"boom\"); };";
+    assert_eq!(
+        Engine::default()
+            .execute_source(err_src)
+            .unwrap()
+            .exit_status,
+        1
+    );
+    let code_src =
+        "function main() -> ShellResult<int, string> { return err(error: \"boom\", exitCode: 7); };";
+    assert_eq!(
+        Engine::default()
+            .execute_source(code_src)
+            .unwrap()
+            .exit_status,
+        7
+    );
 }
 
 #[test]
 fn plain_result_err_accepts_exit_code_and_stays_a_value() {
     let source = r#"
-        fn fail() -> Result<int, str> { return err(error: "no", exitCode: 3); };
+        fn fail() -> Result<int, string> { return err(error: "no", exitCode: 3); };
         fn main() -> int {
-            var r: Result<int, str> = fail();
+            var r: Result<int, string> = fail();
             if !r.isErr() || r.unwrapErr() != "no" { return 2; }
             return 0;
         };
     "#;
-    assert_eq!(Engine::default().execute_source(source).unwrap().exit_status, 0);
+    assert_eq!(
+        Engine::default()
+            .execute_source(source)
+            .unwrap()
+            .exit_status,
+        0
+    );
 }
 
 fn exit_of(source: &str) -> i32 {
-    Engine::default().execute_source(source).unwrap().exit_status
+    Engine::default()
+        .execute_source(source)
+        .unwrap()
+        .exit_status
 }
 
 #[test]
 fn err_exit_code_travels_with_the_value_not_the_last_call() {
     let src = r#"
-function main() -> ShellResult<int, str> {
-    var e: ShellResult<int, str> = err<int, str>(error: "a", exitCode: 5);
-    var f: ShellResult<int, str> = err<int, str>(error: "b");
+function main() -> ShellResult<int, string> {
+    var e: ShellResult<int, string> = err<int, string>(error: "a", exitCode: 5);
+    var f: ShellResult<int, string> = err<int, string>(error: "b");
     return e;
 };
 "#;
@@ -505,12 +594,12 @@ function main() -> ShellResult<int, str> {
 fn err_exit_code_survives_a_helper_that_builds_its_own_err() {
     let src = r#"
 function noisy() -> int {
-    var r: Result<int, str> = err<int, str>(error: "inner");
+    var r: Result<int, string> = err<int, string>(error: "inner");
     if r.isErr() { return 1; }
     return 0;
 };
-function main() -> ShellResult<int, str> {
-    var e: ShellResult<int, str> = err<int, str>(error: "a", exitCode: 6);
+function main() -> ShellResult<int, string> {
+    var e: ShellResult<int, string> = err<int, string>(error: "a", exitCode: 6);
     var n: int = noisy();
     return e;
 };
@@ -521,11 +610,11 @@ function main() -> ShellResult<int, str> {
 #[test]
 fn fresh_err_returned_after_a_mapped_explicit_code_err_exits_one() {
     let src = r#"
-function make() -> Result<int, str> { return err(error: "x", exitCode: 5); };
-function main() -> ShellResult<int, str> {
-    var first: Result<int, str> = make();
-    var mapped: Result<int, str> = first.map(transform: fn(value: int) -> int { return value; });
-    var fresh: ShellResult<int, str> = err<int, str>(error: "z");
+function make() -> Result<int, string> { return err(error: "x", exitCode: 5); };
+function main() -> ShellResult<int, string> {
+    var first: Result<int, string> = make();
+    var mapped: Result<int, string> = first.map(transform: fn(value: int) -> int { return value; });
+    var fresh: ShellResult<int, string> = err<int, string>(error: "z");
     return fresh;
 };
 "#;
@@ -535,21 +624,21 @@ function main() -> ShellResult<int, str> {
 #[test]
 fn err_exit_code_survives_nested_functions_and_result_methods() {
     let src = r#"
-function inner() -> ShellResult<int, str> { return err(error: "deep", exitCode: 9); };
-function middle() -> ShellResult<int, str> {
-    var kept: ShellResult<int, str> = inner();
-    var other: ShellResult<int, str> = err<int, str>(error: "other");
+function inner() -> ShellResult<int, string> { return err(error: "deep", exitCode: 9); };
+function middle() -> ShellResult<int, string> {
+    var kept: ShellResult<int, string> = inner();
+    var other: ShellResult<int, string> = err<int, string>(error: "other");
     return kept;
 };
-function main() -> ShellResult<int, str> { return middle(); };
+function main() -> ShellResult<int, string> { return middle(); };
 "#;
     assert_eq!(exit_of(src), 9);
     let mapped = r#"
-function make() -> Result<int, str> { return err(error: "x", exitCode: 4); };
-function main() -> ShellResult<int, str> {
-    var base: Result<int, str> = make();
-    var other: Result<int, str> = err<int, str>(error: "other");
-    var r: Result<int, str> = base.mapErr(transform: fn(error: str) -> str { return error + "!"; });
+function make() -> Result<int, string> { return err(error: "x", exitCode: 4); };
+function main() -> ShellResult<int, string> {
+    var base: Result<int, string> = make();
+    var other: Result<int, string> = err<int, string>(error: "other");
+    var r: Result<int, string> = base.mapErr(transform: fn(error: string) -> string { return error + "!"; });
     return r;
 };
 "#;
@@ -560,8 +649,8 @@ function main() -> ShellResult<int, str> {
 fn err_exit_code_does_not_change_value_equality() {
     let src = r#"
 function main() -> int {
-    var a: Result<int, str> = err(error: "x", exitCode: 3);
-    var b: Result<int, str> = err(error: "x");
+    var a: Result<int, string> = err(error: "x", exitCode: 3);
+    var b: Result<int, string> = err(error: "x");
     if a != b { return 1; }
     return 0;
 };
@@ -572,24 +661,29 @@ function main() -> int {
 #[test]
 fn err_rejects_exit_codes_outside_0_to_255() {
     for code in ["256", "-1"] {
-        let src = format!("function main() -> ShellResult<int, str> {{ return err(error: \"x\", exitCode: {code}); }};");
+        let src = format!("function main() -> ShellResult<int, string> {{ return err(error: \"x\", exitCode: {code}); }};");
         let errors = Engine::default().execute_source(&src).unwrap_err();
-        assert!(format!("{errors:?}").contains("between 0 and 255"), "{code}: {errors:?}");
+        assert!(
+            format!("{errors:?}").contains("between 0 and 255"),
+            "{code}: {errors:?}"
+        );
     }
-    let src = "function main() -> ShellResult<int, str> { return err(error: \"x\", exitCode: 255); };";
+    let src =
+        "function main() -> ShellResult<int, string> { return err(error: \"x\", exitCode: 255); };";
     assert_eq!(exit_of(src), 255);
 }
 
 #[test]
 fn err_rejects_a_non_int_exit_code_at_type_check() {
-    let src = "function main() -> ShellResult<int, str> { return err(error: \"x\", exitCode: \"3\"); };";
+    let src =
+        "function main() -> ShellResult<int, string> { return err(error: \"x\", exitCode: \"3\"); };";
     assert!(Engine::default().compile_source(src).is_err());
 }
 
 #[test]
 fn err_positional_arguments_match_other_prelude_functions() {
-    let positional = "function main() -> ShellResult<int, str> { return err(\"x\", 3); };";
-    let named = "function main() -> ShellResult<int, str> { return ok(5); };";
+    let positional = "function main() -> ShellResult<int, string> { return err(\"x\", 3); };";
+    let named = "function main() -> ShellResult<int, string> { return ok(5); };";
     // Positional calls to user and prelude functions are rejected consistently.
     assert_eq!(
         Engine::default().compile_source(positional).is_err(),
@@ -600,9 +694,9 @@ fn err_positional_arguments_match_other_prelude_functions() {
 #[test]
 fn err_exit_code_survives_an_async_task() {
     let src = r#"
-async function work() -> ShellResult<int, str> { return err(error: "t", exitCode: 8); };
-async function main() -> ShellResult<int, str> {
-    var p: ShellResult<int, str> = await work();
+async function work() -> ShellResult<int, string> { return err(error: "t", exitCode: 8); };
+async function main() -> ShellResult<int, string> {
+    var p: ShellResult<int, string> = await work();
     return p;
 };
 "#;
@@ -612,10 +706,10 @@ async function main() -> ShellResult<int, str> {
 #[test]
 fn err_without_an_explicit_code_exits_one_after_an_earlier_handled_explicit_code() {
     let src = r#"
-function main() -> ShellResult<int, str> {
-    var handled: Result<int, str> = err<int, str>(error: "a", exitCode: 5);
+function main() -> ShellResult<int, string> {
+    var handled: Result<int, string> = err<int, string>(error: "a", exitCode: 5);
     var o: Option<int> = none<int>();
-    var r: Result<int, str> = o.okOr(error: "missing");
+    var r: Result<int, string> = o.okOr(error: "missing");
     return r;
 };
 "#;
@@ -625,8 +719,8 @@ function main() -> ShellResult<int, str> {
 #[test]
 fn documented_limit_module_level_err_exit_code_is_lost_through_config_round_trip() {
     let src = r#"
-var stored: ShellResult<int, str> = err<int, str>(error: "m", exitCode: 7);
-function main() -> ShellResult<int, str> { return stored; };
+var stored: ShellResult<int, string> = err<int, string>(error: "m", exitCode: 7);
+function main() -> ShellResult<int, string> { return stored; };
 "#;
     // Known limitation: module-level values round-trip through ConfigValue,
     // which has no exit code, so the code falls back to 1.
@@ -639,16 +733,22 @@ fn shell_result_body_commands_do_not_need_semicolons() {
     let marker = directory.path().join("ran.txt");
     let source = format!(
         r#"
-        function mark() -> ShellResult<int, str> {{
+        function mark() -> ShellResult<int, string> {{
             echo one > "{p}"
             echo two >> "{p}"
             return ok(value: 0)
         }};
-        function main() -> int {{ var r: ShellResult<int, str> = mark(); return 0; }};
+        function main() -> int {{ var r: ShellResult<int, string> = mark(); return 0; }};
     "#,
         p = marker.display()
     );
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "one\ntwo\n");
 }
 
@@ -658,7 +758,7 @@ fn shell_result_body_mixes_blocks_and_optional_semicolons() {
     let marker = directory.path().join("ran.txt");
     let source = format!(
         r#"
-        function mark() -> ShellResult<int, str> {{
+        function mark() -> ShellResult<int, string> {{
             var n: int = 2 // trailing comment
             if n == 2 {{
                 echo yes > "{p}"
@@ -674,11 +774,17 @@ fn shell_result_body_mixes_blocks_and_optional_semicolons() {
             ]
             return ok(value: n)
         }};
-        function main() -> int {{ var r: ShellResult<int, str> = mark(); return 0; }};
+        function main() -> int {{ var r: ShellResult<int, string> = mark(); return 0; }};
     "#,
         p = marker.display()
     );
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "yes\n1\n2\n");
 }
 
@@ -688,17 +794,23 @@ fn deeper_indented_next_line_still_continues_a_command() {
     let marker = directory.path().join("ran.txt");
     let source = format!(
         r#"
-        function f() -> ShellResult<int, str> {{
+        function f() -> ShellResult<int, string> {{
             printf "%s\n"
                 one
                 two > "{p}";
             return ok(value: 0);
         }};
-        function main() -> int {{ var r: ShellResult<int, str> = f(); return 0; }};
+        function main() -> int {{ var r: ShellResult<int, string> = f(); return 0; }};
     "#,
         p = marker.display()
     );
-    assert_eq!(Engine::default().execute_source(&source).unwrap().exit_status, 0);
+    assert_eq!(
+        Engine::default()
+            .execute_source(&source)
+            .unwrap()
+            .exit_status,
+        0
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "one\ntwo\n");
 }
 
@@ -716,7 +828,7 @@ fn plain_function_bodies_still_require_semicolons() {
 
 #[test]
 fn type_error_on_a_line_missing_its_semicolon_points_at_the_users_text() {
-    let source = "function f() -> ShellResult<int, str> {\n    var n: int = \"x\"\n    return ok(value: 0)\n};\nfunction main() -> int { return 0; };\n";
+    let source = "function f() -> ShellResult<int, string> {\n    var n: int = \"x\"\n    return ok(value: 0)\n};\nfunction main() -> int { return 0; };\n";
     let Err(errors) = Engine::default().compile_source(source) else {
         panic!("must fail");
     };

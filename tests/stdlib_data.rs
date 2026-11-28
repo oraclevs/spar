@@ -5,7 +5,7 @@ fn data_pipeline_maps_filters_slices_and_collects_lists() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { map, filter, take, collect, count } from "std/data";
+            use pkg std::data::{ map, filter, take, collect, count };
 
             function main() -> int {
                 var values: [int] = [1, 2, 3, 4, 5, 6]
@@ -27,7 +27,7 @@ fn data_first_last_skip_sort_unique_flatten_and_get_are_composable() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { first, last, skip, sortBy, unique, flatten, get } from "std/data";
+            use pkg std::data::{ first, last, skip, sortBy, unique, flatten, get };
 
             function main() -> int {
                 var values: [int] = [3, 1, 3, 2, 2]
@@ -50,9 +50,9 @@ fn collect_table_filter_select_schema_and_methods_share_semantics() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { collectTable, filter, select, schema } from "std/data";
+            use pkg std::data::{ collectTable, filter, select, schema };
 
-            struct User { name: str = ""; age: int = 0; active: bool = false; };
+            struct User { name: string = ""; age: int = 0; active: bool = false; };
 
             function main() -> int {
                 var table: Table<User> = [
@@ -84,9 +84,9 @@ fn group_by_returns_map_of_tables_and_get_is_strict_lookup() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { collectTable, groupBy, get } from "std/data";
+            use pkg std::data::{ collectTable, groupBy, get };
 
-            struct User { name: str = ""; team: str = ""; };
+            struct User { name: string = ""; team: string = ""; };
 
             function main() -> int {
                 var users: Table<User> = [
@@ -94,7 +94,7 @@ fn group_by_returns_map_of_tables_and_get_is_strict_lookup() {
                     User(name: "Ada", team: "blue"),
                     User(name: "Ngozi", team: "red")
                 ] |> collectTable();
-                var groups: Map<str, Table<User>> = users
+                var groups: Map<string, Table<User>> = users
                     |> groupBy(key: |value: User| value.team);
                 var red: Table<User> = get(source: groups, key: "red");
                 var blue: Table<User> = get(source: groups, key: "blue");
@@ -112,9 +112,9 @@ fn where_unique_by_and_inspect_preserve_table_shape() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { collectTable, where, uniqueBy, inspect } from "std/data";
+            use pkg std::data::{ collectTable, where, uniqueBy, inspect };
 
-            struct User { name: str = ""; age: int = 0; };
+            struct User { name: string = ""; age: int = 0; };
 
             function main() -> int {
                 var users: Table<User> = [

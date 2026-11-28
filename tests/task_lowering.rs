@@ -1,4 +1,4 @@
-use spar::runner::TemplatePart;
+use spar::runner::{BoundValue, TaskDependency, TaskInvocation, TemplatePart};
 use spar::{CompileOptions, Compiler};
 use std::fs;
 use tempfile::tempdir;
@@ -12,6 +12,158 @@ fn errors_contain(compilation: &spar::Compilation, needle: &str) -> bool {
         .errors
         .iter()
         .any(|e| format!("{e}").contains(needle) || format!("{e:?}").contains(needle))
+}
+
+#[test]
+fn parameterized_dependency_binds_before_running_its_parent() {
+    let compilation = compile(
+        r#"
+        task Default(name: string = "dev") { run { echo 'Am First'; }; };
+        task StartUp {
+            dependsOn: [Default(name: "prod")];
+            run { echo 'i have started'; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let tasks = compilation.tasks.unwrap();
+    let plan = tasks
+        .plan(&TaskInvocation {
+            task: "StartUp".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].task.name, "Default");
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("name"),
+        Some(&BoundValue::Scalar("prod".into()))
+    );
+    assert_eq!(plan.tasks[1].task.name, "StartUp");
+}
+
+#[test]
+fn dependency_graph_deduplicates_normalized_arguments() {
+    let compilation = compile(
+        r#"
+        task Build(target: string = "dev") { run { echo ${target}; }; };
+        task Root {
+            dependsOn: [Build, Build(target: "dev"), Build(target: "prod")];
+            run { echo root; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation.tasks.unwrap().plan(&TaskInvocation {
+        task: "Root".into(),
+        arguments: vec![],
+    }).unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert_eq!(plan.tasks[0].parameter_values.get("target"), Some(&BoundValue::Scalar("dev".into())));
+    assert_eq!(plan.tasks[1].parameter_values.get("target"), Some(&BoundValue::Scalar("prod".into())));
+    assert_eq!(plan.tasks[2].task.name, "Root");
+}
+
+#[test]
+fn dependency_binding_preserves_optional_variadic_parameters() {
+    let compilation = compile(
+        r#"
+        task Build(*tags: string) { run { echo build; }; };
+        task Root {
+            dependsOn: [Build, Build(tags: "a", tags: "b")];
+            run { echo root; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation.tasks.unwrap().plan(&TaskInvocation { task: "Root".into(), arguments: vec![] }).unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert_eq!(plan.tasks[0].parameter_values.get("tags"), Some(&BoundValue::Variadic(vec![])));
+    assert_eq!(plan.tasks[1].parameter_values.get("tags"), Some(&BoundValue::Variadic(vec!["a".into(), "b".into()])));
+}
+
+#[test]
+fn task_dependency_arguments_are_checked_without_execution() {
+    let base = "task Build(target: string) { run { echo ${target}; }; }; task Root { dependsOn: [%DEP%]; run { echo root; }; };";
+    for (dependency, expected) in [
+        ("Build", "missing required argument"),
+        ("Build(wrong: \"dev\")", "no parameter named"),
+        ("Build(target: \"dev\", target: \"prod\")", "repeats argument"),
+        ("Build(target: 4)", "must be a string"),
+        ("Build(target: env(name: \"HOME\"))", "side-effect-free literals"),
+    ] {
+        let compilation = compile(&base.replace("%DEP%", dependency));
+        assert!(errors_contain(&compilation, expected), "{dependency}: {:?}", compilation.errors);
+    }
+}
+
+#[test]
+fn parameterized_dependency_cycle_reports_bound_path() {
+    let compilation = compile(
+        "task Loop(name: string = \"dev\") { dependsOn: [Loop(name: \"dev\")]; run { echo loop; }; };",
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation.tasks.unwrap().plan(&TaskInvocation {
+        task: "Loop".into(),
+        arguments: vec![],
+    }).unwrap_err();
+    assert!(error.to_string().contains("task dependency cycle"), "{error}");
+    assert!(error.to_string().contains("name"), "{error}");
+}
+
+#[test]
+fn pure_task_parameter_expression_is_bound_during_planning() {
+    let compilation = compile(r#"
+        task Build(target: string) { run { echo ${target}; }; };
+        task Root(target: string) {
+            dependsOn: [Build(target: target)];
+            run { echo root; };
+        };
+    "#);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation.tasks.unwrap().plan(&TaskInvocation {
+        task: "Root".into(), arguments: vec!["prod".into()],
+    }).unwrap();
+    assert_eq!(plan.tasks[0].parameter_values.get("target"), Some(&BoundValue::Scalar("prod".into())));
+}
+
+#[test]
+fn parameter_recursion_expansion_hits_planning_budget() {
+    let compilation = compile(r#"
+        task Loop(n: int = 0) {
+            dependsOn: [Loop(n: n + 1)];
+            run { echo loop; };
+        };
+    "#);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation.tasks.unwrap().plan(&TaskInvocation {
+        task: "Loop".into(), arguments: vec![],
+    }).unwrap_err();
+    assert!(error.to_string().contains("exceeds 512 nodes"), "{error}");
+}
+
+#[test]
+fn planning_integer_addition_reports_overflow() {
+    let compilation = compile(r#"
+        task Build(n: int) { run { echo build; }; };
+        task Root(n: int) {
+            dependsOn: [Build(n: n + 1)];
+            run { echo root; };
+        };
+    "#);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation.tasks.unwrap().plan(&TaskInvocation {
+        task: "Root".into(), arguments: vec![i64::MAX.to_string()],
+    }).unwrap_err();
+    assert!(error.to_string().contains("integer addition overflow"), "{error}");
+}
+
+#[test]
+fn parameterized_dependency_formatting_is_idempotent() {
+    let source = "task Build(target:string=\"dev\"){run{echo dev;};}; task Root{dependsOn:[Build(target:\"prod\")];run{echo root;};};";
+    let formatted = spar::formatter::format_source(source).unwrap();
+    assert!(formatted.contains("Build(target: \"prod\")"), "{formatted}");
+    assert_eq!(spar::formatter::format_source(&formatted).unwrap(), formatted);
 }
 
 #[test]
@@ -91,14 +243,14 @@ task Build {
 #[test]
 fn non_scalar_parameter_produces_a_diagnostic() {
     let src = r#"
-task Build(names: [str]) {
+task Build(names: [string]) {
     run { echo build; };
 };
 "#;
     let compilation = compile(src);
     assert!(!compilation.errors.is_empty());
     assert!(
-        errors_contain(&compilation, "scalar") || errors_contain(&compilation, "str"),
+        errors_contain(&compilation, "scalar") || errors_contain(&compilation, "string"),
         "{:?}",
         compilation.errors
     );
@@ -123,9 +275,9 @@ task Build {
 #[test]
 fn parameter_combined_with_other_values_in_one_interpolation_is_deferred_to_run_time() {
     let src = r#"
-export var suffix: str = "prod";
+export var suffix: string = "prod";
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     run bash { ./deploy.sh ${environment + suffix}; };
 };
 "#;
@@ -155,7 +307,7 @@ task Deploy(environment: str) {
 #[test]
 fn function_call_taking_a_task_parameter_is_deferred_to_run_time() {
     let src = r#"
-function fetchContainerName(forProd: bool) -> str {
+function fetchContainerName(forProd: bool) -> string {
     if forProd { return "prod-db"; } else { return "dev-db"; }
 };
 
@@ -189,7 +341,7 @@ fn spar_value_and_task_argument_both_reach_the_command_template() {
     let src = r#"
 export var port: int = 8080;
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     default: true;
 
     run bash {
@@ -277,7 +429,7 @@ task Build {
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
     let build = tasks.get("build").unwrap();
-    assert_eq!(build.dependencies, vec!["Prepare".to_string()]);
+    assert_eq!(build.dependencies, vec![TaskDependency { task: "Prepare".into(), arguments: vec![] }]);
     assert_eq!(build.cwd.as_deref().unwrap().to_str().unwrap(), "./web");
     assert_eq!(build.environment.get("RUST_LOG").unwrap(), "debug");
 }
@@ -294,7 +446,7 @@ fn bare_load_env_loads_dotenv_from_the_base_directory() {
         base_dir: directory.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("@LoadEnv\ntask Build { run { echo build; }; };");
+    .compile("#![LoadEnv]\ntask Build { run { echo build; }; };");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
@@ -321,7 +473,7 @@ fn load_env_custom_path_is_resolved_from_the_base_directory() {
         base_dir: directory.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("@LoadEnv(\".env.production\")\ntask Build { run { echo build; }; };");
+    .compile("#![LoadEnv(path:\".env.production\")]\ntask Build { run { echo build; }; };");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
@@ -348,7 +500,7 @@ fn program_with_no_tasks_lowers_to_no_task_set() {
 fn lowers_v2_metadata_defaults_and_shebang_commands() {
     let compilation = compile(
         r#"
-task Deploy(environment: str = "staging", *extra: str) {
+task Deploy(environment: string = "staging", *extra: string) {
     private: true;
     group: "release";
     confirm: "Really deploy?";
@@ -461,7 +613,7 @@ fn injected_task_function_runs_the_native_run_block_live_with_bound_params() {
     let out = temp.path().join("out.txt");
     let src = format!(
         r#"
-        task Greet(name: str) {{
+        task Greet(name: string) {{
             run {{
                 echo "${{name}}" > "{}";
             }};
@@ -527,7 +679,7 @@ fn native_run_blocks_get_their_own_id_table_separate_from_bash_template_exprs() 
             echo hi;
         };
     };
-    task Templated(env: str) {
+    task Templated(env: string) {
         run bash {
             deploy ${env + env};
         };

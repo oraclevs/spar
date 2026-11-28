@@ -2,13 +2,70 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::error::{Span, SparError};
-use crate::resolver::{FunctionEntry, GlobalEntry, SymbolTable};
+use crate::resolver::{FunctionEntry, GlobalEntry, MethodEntry, SymbolTable};
+
+fn replace_trait_self(ty: &SparType, owner: &SparType) -> SparType {
+    match ty {
+        SparType::Named(name) if name == "Self" => owner.clone(),
+        SparType::List(inner) => SparType::List(Box::new(replace_trait_self(inner, owner))),
+        SparType::Tuple(items) => SparType::Tuple(items.iter().map(|item| replace_trait_self(item, owner)).collect()),
+        SparType::Applied { name, arguments } => SparType::Applied {
+            name: name.clone(), arguments: arguments.iter().map(|argument| replace_trait_self(argument, owner)).collect(),
+        },
+        SparType::Function { params, return_type } => SparType::Function {
+            params: params.iter().map(|parameter| CallableParamType { name: parameter.name.clone(), ty: replace_trait_self(&parameter.ty, owner) }).collect(),
+            return_type: Box::new(replace_trait_self(return_type, owner)),
+        },
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn bound_method_entry(
+    symbols: &SymbolTable,
+    parameters: &[TypeParameter],
+    owner: &str,
+    method: &str,
+    span: &Span,
+) -> Result<Option<(String, MethodEntry)>, SparError> {
+    let Some(parameter) = parameters.iter().find(|parameter| parameter.name == owner) else { return Ok(None) };
+    let matches: Vec<_> = parameter.bounds.iter().filter_map(|bound| {
+        symbols.traits.get(bound).and_then(|declaration| declaration.methods.iter().find(|candidate| candidate.function.name == method).map(|candidate| (bound, candidate)))
+    }).collect();
+    if matches.len() > 1 {
+        return Err(SparError::TypeError {
+            message: format!("method '{method}' is ambiguous for type parameter '{owner}' across bounds {}", matches.iter().map(|(bound, _)| bound.as_str()).collect::<Vec<_>>().join(", ")),
+            hint: None,
+            span: span.clone(),
+        });
+    }
+    let Some((trait_name, declaration)) = matches.first() else { return Ok(None) };
+    let owner_ty = SparType::TypeParameter(owner.to_string());
+    let function = &declaration.function;
+    Ok(Some(((*trait_name).clone(), MethodEntry {
+        function: FunctionEntry {
+            type_parameters: function.type_parameters.clone(),
+            params: function.params.iter().map(|parameter| (parameter.name.clone(), replace_trait_self(&parameter.ty, &owner_ty))).collect(),
+            default_params: function.params.iter().filter(|parameter| parameter.default.is_some()).map(|parameter| parameter.name.clone()).collect(),
+            ret: replace_trait_self(&function.ret, &owner_ty),
+            is_async: function.is_async,
+            span: function.span.clone(),
+            closure_deps: HashSet::new(),
+            is_private: false,
+        },
+        owner: owner.to_string(),
+        has_receiver: declaration.receiver.is_some(),
+        receiver_mutable: declaration.receiver.as_ref().is_some_and(|receiver| receiver.mutable),
+        native_method: None,
+    })))
+}
 
 pub fn display_type(ty: &SparType) -> String {
     match ty {
         SparType::Any => "Any".into(),
-        SparType::Str => "str".into(),
+        SparType::Str => "string".into(),
         SparType::Int => "int".into(),
+        SparType::UInt => "u64".into(),
+        SparType::Fixed(kind) => kind.name().into(),
         SparType::Float => "float".into(),
         SparType::Bool => "bool".into(),
         SparType::InlineRecord => "Record".into(),
@@ -118,6 +175,14 @@ fn supports_value_equality(ty: &SparType) -> bool {
     }
 }
 
+fn fixed_conversion_type(name: &str) -> Option<SparType> {
+    if name == "u64" {
+        Some(SparType::UInt)
+    } else {
+        crate::numeric::FixedKind::from_name(name).map(SparType::Fixed)
+    }
+}
+
 pub(crate) fn is_assignable(expected: &SparType, actual: &SparType) -> bool {
     if expected == &SparType::Any {
         return actual != &SparType::Void;
@@ -125,7 +190,14 @@ pub(crate) fn is_assignable(expected: &SparType, actual: &SparType) -> bool {
     if expected == actual {
         return true;
     }
-    if let (SparType::Applied { name, arguments }, SparType::Applied { name: actual_name, arguments: actual_arguments }) = (expected, actual) {
+    if let (
+        SparType::Applied { name, arguments },
+        SparType::Applied {
+            name: actual_name,
+            arguments: actual_arguments,
+        },
+    ) = (expected, actual)
+    {
         if name == "ShellResult" && actual_name == "Result" && arguments == actual_arguments {
             return true;
         }
@@ -369,6 +441,7 @@ pub(crate) fn unify_generic(
     match pattern {
         SparType::Any if actual != &SparType::Void => Ok(()),
         SparType::TypeParameter(name) => match substitution.get(name) {
+            Some(SparType::Any) if actual != &SparType::Void => Ok(()),
             Some(existing) if existing != actual => Err(SparError::TypeError {
                 message: format!(
                     "conflicting inference for type parameter '{name}': {} and {}",
@@ -579,6 +652,7 @@ pub(crate) fn pipe_stage_parameters_with_locals(
         schema_bindings: HashMap::new(),
         current_struct: None,
         current_impl,
+        current_type_parameters: Vec::new(),
         mutable_bindings: HashSet::new(),
         current_method_receiver_mutable: false,
         expectations: Default::default(),
@@ -608,6 +682,7 @@ pub(crate) fn infer_expression_with_locals(
         schema_bindings: HashMap::new(),
         current_struct: None,
         current_impl,
+        current_type_parameters: Vec::new(),
         mutable_bindings: HashSet::new(),
         current_method_receiver_mutable: false,
         expectations: Default::default(),
@@ -657,6 +732,7 @@ pub struct TypeChecker<'a> {
     /// The struct currently being checked, for `self.field` type lookups.
     current_struct: Option<Vec<String>>,
     current_impl: Option<String>,
+    current_type_parameters: Vec<crate::ast::TypeParameter>,
     mutable_bindings: HashSet<String>,
     current_method_receiver_mutable: bool,
     /// Declared types that a generic call's own type parameters may be inferred
@@ -817,6 +893,7 @@ impl<'a> TypeChecker<'a> {
             schema_bindings: HashMap::new(),
             current_struct: None,
             current_impl: None,
+            current_type_parameters: Vec::new(),
             mutable_bindings: HashSet::new(),
             current_method_receiver_mutable: false,
             expectations: Default::default(),
@@ -835,6 +912,7 @@ impl<'a> TypeChecker<'a> {
             schema_bindings: HashMap::new(),
             current_struct: None,
             current_impl: None,
+            current_type_parameters: Vec::new(),
             mutable_bindings: HashSet::new(),
             current_method_receiver_mutable: false,
             expectations: Default::default(),
@@ -862,6 +940,7 @@ impl<'a> TypeChecker<'a> {
             schema_bindings: HashMap::new(),
             current_struct: None,
             current_impl: None,
+            current_type_parameters: Vec::new(),
             mutable_bindings: HashSet::new(),
             current_method_receiver_mutable: false,
             expectations: Default::default(),
@@ -909,6 +988,7 @@ impl<'a> TypeChecker<'a> {
             schema_bindings,
             current_struct: None,
             current_impl: None,
+            current_type_parameters: Vec::new(),
             mutable_bindings: HashSet::new(),
             current_method_receiver_mutable: false,
             expectations: Default::default(),
@@ -941,6 +1021,7 @@ impl<'a> TypeChecker<'a> {
                 TopLevelItem::Var(decl) => self.check_var(decl),
                 TopLevelItem::Dynamic(decl) => self.check_dynamic(decl),
                 TopLevelItem::Struct(decl) => self.check_struct(decl),
+                TopLevelItem::Trait(_) => {}
                 TopLevelItem::Impl(decl) => {
                     let owner = match &decl.target {
                         SparType::Named(name) => name.clone(),
@@ -996,6 +1077,11 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         if decl.value.is_none() {
+            // A mutable runtime callable may be installed before its first use.
+            // Reads before assignment still fail in Runtime::read_global.
+            if decl.mutable && matches!(decl.ty, SparType::Function { .. }) {
+                return;
+            }
             self.push_type_error(
                 format!(
                     "required variable `{}` has no value — add `= <value>` or initialize it with `none()` when its type is `Option<T>`",
@@ -1051,20 +1137,6 @@ impl<'a> TypeChecker<'a> {
             {
                 self.push_type_error("recursive struct default; use an explicit optional boundary such as Option<T> = none()", None, field.span);
             }
-        }
-        if decl.is_emit()
-            && (!decl.type_parameters.is_empty()
-                || decl
-                    .type_decl()
-                    .fields
-                    .iter()
-                    .any(|field| field.default.is_none()))
-        {
-            self.push_type_error(
-                "#[emit] struct requires a concrete declaration with defaults for every field",
-                None,
-                decl.span.clone(),
-            );
         }
         let struct_path = vec![decl.name.clone()];
         let prev_section = self.current_struct.replace(struct_path);
@@ -2627,7 +2699,7 @@ impl<'a> TypeChecker<'a> {
             "int" => Some(("value", SparType::Any, SparType::Int)),
             "float" => Some(("value", SparType::Any, SparType::Float)),
             "bool" => Some(("value", SparType::Any, SparType::Bool)),
-            _ => None,
+            _ => fixed_conversion_type(&call.name).map(|ty| ("value", SparType::Any, ty)),
         };
         if let Some((parameter_name, parameter_type, return_type)) = builtin {
             let parameters = vec![(parameter_name.to_string(), parameter_type.clone())];
@@ -2752,8 +2824,12 @@ impl<'a> TypeChecker<'a> {
 
     fn infer_type_impl(&self, expr: &Expr) -> Option<SparType> {
         match expr {
+            Expr::Match { .. } => self.infer_type_with_locals(expr, &HashMap::new()),
             Expr::Object(_, _) => None, // shape only checkable against an expected type — see check_expr_type (Task 4)
             Expr::Literal(Literal::Int(_)) => Some(SparType::Int),
+            Expr::Literal(Literal::UInt(_)) => Some(SparType::UInt),
+            Expr::Literal(Literal::FixedInt(kind, _)) => Some(SparType::Fixed(*kind)),
+            Expr::Literal(Literal::FixedFloat(_)) => Some(SparType::Fixed(crate::numeric::FixedKind::F32)),
             Expr::Literal(Literal::Float(_)) => Some(SparType::Float),
             Expr::Literal(Literal::Bool(_)) => Some(SparType::Bool),
             Expr::String(_) => Some(SparType::Str),
@@ -2778,7 +2854,9 @@ impl<'a> TypeChecker<'a> {
                 type_arguments,
                 args,
                 ..
-            } => self.infer_method_call(receiver, method, type_arguments, args, None).ok(),
+            } => self
+                .infer_method_call(receiver, method, type_arguments, args, None)
+                .ok(),
             Expr::StructuredPipe { input, stage, span } => {
                 self.structured_pipe_type(input, stage, None, span).ok()
             }
@@ -2788,6 +2866,9 @@ impl<'a> TypeChecker<'a> {
                 "float" => Some(SparType::Float),
                 "bool" => Some(SparType::Bool),
                 _ => {
+                    if let Some(ty) = fixed_conversion_type(&fc.name) {
+                        return Some(ty);
+                    }
                     if let Ok(Some(ret)) = self.instantiate_named_fn_call(fc, None) {
                         return Some(ret);
                     }
@@ -2854,8 +2935,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 UnOp::Neg => {
+                    if matches!(operand.as_ref(), Expr::Literal(Literal::UInt(value)) if *value == (1u64 << 63)) {
+                        return Some(SparType::Int);
+                    }
                     let t = self.infer_type(operand)?;
-                    if matches!(t, SparType::Int | SparType::Float) {
+                    if matches!(&t, SparType::Int | SparType::Float)
+                        || matches!(&t, SparType::Fixed(kind) if kind.permits_negation()) {
                         Some(t)
                     } else {
                         None
@@ -2883,6 +2968,102 @@ impl<'a> TypeChecker<'a> {
             Expr::ExecShell(_) => Some(SparType::Named("ExecResult".to_string())),
             Expr::CommandSubstitution(_) => Some(SparType::Str),
         }
+    }
+
+    /// Locals visible in one match arm: the surrounding locals plus the pattern's bindings.
+    fn match_arm_locals(
+        &self,
+        scrutinee_ty: Option<&SparType>,
+        pattern: &Pattern,
+        locals: &HashMap<String, SparType>,
+    ) -> HashMap<String, SparType> {
+        let mut arm_locals = locals.clone();
+        let (Some(SparType::Named(enum_name)), Pattern::Variant { variant, bindings, .. }) =
+            (scrutinee_ty, pattern)
+        else {
+            return arm_locals;
+        };
+        let fields = self
+            .symbols
+            .enums
+            .get(enum_name)
+            .and_then(|entry| entry.variant_fields.get(variant));
+        for binding in bindings {
+            if let Some((_, ty)) = fields.and_then(|f| f.iter().find(|(name, _)| *name == binding.field)) {
+                arm_locals.insert(binding.local.clone(), ty.clone());
+            }
+        }
+        arm_locals
+    }
+
+    /// Scrutinee must be an enum; patterns must belong to it; the arms must cover every variant
+    /// exactly once (a wildcard covers whatever is left and must be last).
+    fn check_match_shape(
+        &self,
+        scrutinee_ty: Option<&SparType>,
+        arms: &[MatchArm],
+        span: &Span,
+    ) -> Result<(), SparError> {
+        let type_error = |message: String, span: &Span| SparError::TypeError {
+            message,
+            hint: None,
+            span: span.clone(),
+        };
+        let Some(scrutinee_ty) = scrutinee_ty else {
+            return Ok(());
+        };
+        let SparType::Named(enum_name) = scrutinee_ty else {
+            return Err(type_error(
+                format!("cannot match on `{}`; expected an enum", display_type(scrutinee_ty)),
+                span,
+            ));
+        };
+        let Some(entry) = self.symbols.enums.get(enum_name) else {
+            return Err(type_error(
+                format!("cannot match on `{enum_name}`; expected an enum"),
+                span,
+            ));
+        };
+        let mut covered: Vec<&str> = Vec::new();
+        let mut wildcard_seen = false;
+        for arm in arms {
+            if wildcard_seen {
+                return Err(type_error("unreachable match arm after `_`".into(), &arm.span));
+            }
+            match &arm.pattern {
+                Pattern::Wildcard(_) => wildcard_seen = true,
+                Pattern::Variant { enum_name: pattern_enum, variant, span: pattern_span, .. } => {
+                    if pattern_enum != enum_name {
+                        return Err(type_error(
+                            format!("pattern `{pattern_enum}::{variant}` does not match enum `{enum_name}`"),
+                            pattern_span,
+                        ));
+                    }
+                    if covered.contains(&variant.as_str()) {
+                        return Err(type_error(
+                            format!("duplicate match arm for `{enum_name}::{variant}`"),
+                            &arm.span,
+                        ));
+                    }
+                    covered.push(variant);
+                }
+            }
+        }
+        if !wildcard_seen {
+            let missing: Vec<String> = entry
+                .variants
+                .iter()
+                .filter(|variant| !covered.contains(&variant.as_str()))
+                .map(|variant| format!("{enum_name}::{variant}"))
+                .collect();
+            if !missing.is_empty() {
+                return Err(type_error(
+                    format!("non-exhaustive match: missing {}", missing.join(", ")),
+                    span,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn infer_namespace_type(&self, nr: &NamespaceRef) -> Option<SparType> {
@@ -2977,7 +3158,7 @@ impl<'a> TypeChecker<'a> {
         match ty {
             SparType::Named(name) => Some(name),
             SparType::Applied { name, .. } => Some(name),
-            SparType::Str => Some("str".into()),
+            SparType::Str => Some("string".into()),
             SparType::Int => Some("int".into()),
             SparType::Float => Some("float".into()),
             SparType::Bool => Some("bool".into()),
@@ -2988,6 +3169,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn checked_method_entry(
+        &self,
+        receiver: &Expr,
+        method: &str,
+        locals: Option<&HashMap<String, SparType>>,
+    ) -> Result<(String, MethodEntry), SparError> {
+        let span = receiver.span().cloned().unwrap_or_else(Span::dummy);
+        let receiver_type = match locals {
+            Some(locals) => self.infer_type_with_locals(receiver, locals),
+            None => self.infer_type(receiver),
+        };
+        if let Some(SparType::TypeParameter(name)) = receiver_type {
+            if let Some((_, entry)) = bound_method_entry(self.symbols, &self.current_type_parameters, &name, method, &span)? {
+                return Ok((name, entry));
+            }
+        }
+        let owner = self.method_owner_for_receiver(receiver, locals).ok_or_else(|| SparError::TypeError {
+            message: format!("cannot resolve method '{method}' for receiver"), hint: None, span: span.clone(),
+        })?;
+        let entry = self.symbols.lookup_method(&owner, method).cloned().ok_or_else(|| SparError::TypeError {
+            message: format!("struct '{owner}' has no method '{method}'"), hint: None, span,
+        })?;
+        Ok((owner, entry))
+    }
+
     fn infer_method_call(
         &self,
         receiver: &Expr,
@@ -2996,21 +3202,7 @@ impl<'a> TypeChecker<'a> {
         args: &[CallArg],
         locals: Option<&HashMap<String, SparType>>,
     ) -> Result<SparType, SparError> {
-        let owner = self
-            .method_owner_for_receiver(receiver, locals)
-            .ok_or_else(|| SparError::TypeError {
-                message: format!("cannot resolve method '{method}' for receiver"),
-                hint: None,
-                span: receiver.span().cloned().unwrap_or_else(Span::dummy),
-            })?;
-        let entry =
-            self.symbols
-                .lookup_method(&owner, method)
-                .ok_or_else(|| SparError::TypeError {
-                    message: format!("struct '{owner}' has no method '{method}'"),
-                    hint: None,
-                    span: receiver.span().cloned().unwrap_or_else(Span::dummy),
-                })?;
+        let (owner, entry) = self.checked_method_entry(receiver, method, locals)?;
         if entry.function.is_private && self.current_impl.as_deref() != Some(owner.as_str()) {
             return Err(SparError::TypeError {
                 message: format!("method '{method}' is private to struct '{owner}'"),
@@ -3019,7 +3211,13 @@ impl<'a> TypeChecker<'a> {
             });
         }
         let mut substitution = TypeSubstitution::new();
-        bind_method_type_arguments(method, &entry.function, type_arguments, &mut substitution, receiver.span().unwrap_or(&entry.function.span))?;
+        bind_method_type_arguments(
+            method,
+            &entry.function,
+            type_arguments,
+            &mut substitution,
+            receiver.span().unwrap_or(&entry.function.span),
+        )?;
         if entry.has_receiver {
             let actual_receiver = match locals {
                 Some(locals) => self.infer_type_with_locals(receiver, locals),
@@ -3153,14 +3351,23 @@ impl<'a> TypeChecker<'a> {
     /// segments where the first isn't a local functionGroup, or 3 segments)
     /// stay opaque — this typechecker doesn't load imported files' symbols.
     fn call_return_type(&self, name: &str) -> Option<SparType> {
+        if let Some(entry) = self.symbols.functions.get(name).filter(|_| self.symbols.enum_constructor(name).is_some()) {
+            return Some(entry.ret.clone());
+        }
         let segments: Vec<&str> = name.split("::").collect();
         match segments.len() {
             2 => self
                 .symbols
+                .methods
+                .get(segments[0])
+                .and_then(|methods| methods.get(segments[1]))
+                .filter(|method| !method.has_receiver)
+                .map(|method| callable_return_type(&method.function))
+                .or_else(|| self.symbols
                 .function_groups
                 .get(segments[0])
                 .and_then(|g| g.functions.get(segments[1]))
-                .map(callable_return_type)
+                .map(callable_return_type))
                 .or_else(|| {
                     self.symbols
                         .hosts
@@ -3192,12 +3399,16 @@ impl<'a> TypeChecker<'a> {
             BinOp::Add => match (lhs, rhs) {
                 (SparType::Str, SparType::Str) => Some(SparType::Str),
                 (SparType::Int, SparType::Int) => Some(SparType::Int),
+                (SparType::UInt, SparType::UInt) => Some(SparType::UInt),
+                (SparType::Fixed(left), SparType::Fixed(right)) if left == right => Some(SparType::Fixed(*left)),
                 (SparType::Float, SparType::Float) => Some(SparType::Float),
                 (SparType::Shell, SparType::Shell) => Some(SparType::Shell),
                 _ => None,
             },
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => match (lhs, rhs) {
                 (SparType::Int, SparType::Int) => Some(SparType::Int),
+                (SparType::UInt, SparType::UInt) => Some(SparType::UInt),
+                (SparType::Fixed(left), SparType::Fixed(right)) if left == right => Some(SparType::Fixed(*left)),
                 (SparType::Float, SparType::Float) => Some(SparType::Float),
                 _ => None,
             },
@@ -3380,6 +3591,44 @@ impl<'a> TypeChecker<'a> {
         label: &str,
         span: &Span,
     ) -> Result<bool, SparError> {
+        if let SparType::Fixed(kind) = expected {
+            let literal = match expr {
+                Expr::Literal(Literal::Int(value)) if kind.is_integer() => Some(i128::from(*value)),
+                Expr::Unary { op: UnOp::Neg, operand, .. } if kind.is_integer() => match operand.as_ref() {
+                    Expr::Literal(Literal::Int(value)) => Some(-i128::from(*value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(value) = literal {
+                return if crate::numeric::FixedValue::from_integer(*kind, value).is_some() {
+                    Ok(true)
+                } else {
+                    Err(SparError::TypeError {
+                        message: format!("`{label}` literal is out of range for {}", kind.name()),
+                        hint: None,
+                        span: span.clone(),
+                    })
+                };
+            }
+            if *kind == crate::numeric::FixedKind::F32
+                && matches!(expr, Expr::Literal(Literal::Float(_))) {
+                return Ok(true);
+            }
+        }
+        if *expected == SparType::UInt {
+            if let Expr::Literal(Literal::Int(value)) = expr {
+                return if *value >= 0 {
+                    Ok(true)
+                } else {
+                    Err(SparError::TypeError {
+                        message: format!("`{label}` cannot hold a negative value as u64"),
+                        hint: None,
+                        span: span.clone(),
+                    })
+                };
+            }
+        }
         if matches!(expr, Expr::Object(_, _)) {
             self.validate_object_literal_expected(expr, expected, locals, label, span)?;
             return Ok(true);
@@ -3509,6 +3758,13 @@ impl<'a> TypeChecker<'a> {
             let _ = self.infer_type(expr);
         }
         match expr {
+            Expr::Match { .. } => {
+                if let Err(error) =
+                    self.check_expr_with_locals_in_context(expr, &HashMap::new(), false)
+                {
+                    self.errors.push(error);
+                }
+            }
             Expr::Object(items, _) => {
                 for item in items {
                     match item {
@@ -3534,33 +3790,46 @@ impl<'a> TypeChecker<'a> {
                             (l, r),
                             (SparType::Str, SparType::Str)
                                 | (SparType::Int, SparType::Int)
+                                | (SparType::UInt, SparType::UInt)
                                 | (SparType::Float, SparType::Float)
                                 | (SparType::Shell, SparType::Shell)
-                        ),
+                        ) || (l == r && matches!(l, SparType::Fixed(_))),
                         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => matches!(
                             (l, r),
-                            (SparType::Int, SparType::Int) | (SparType::Float, SparType::Float)
-                        ),
+                            (SparType::Int, SparType::Int)
+                                | (SparType::UInt, SparType::UInt)
+                                | (SparType::Float, SparType::Float)
+                        ) || (l == r && matches!(l, SparType::Fixed(_))),
                         BinOp::Fallback => l == r,
                         BinOp::Eq | BinOp::NotEq => {
                             (l == r && supports_value_equality(l))
                                 || (matches!(l, SparType::Named(name) if name == "Record")
-                                    && matches!(r, SparType::Int | SparType::Float | SparType::Str | SparType::Bool))
+                                    && matches!(
+                                        r,
+                                        SparType::Int
+                                            | SparType::Float
+                                            | SparType::Str
+                                            | SparType::Bool
+                                    ))
                                 || (matches!(r, SparType::Named(name) if name == "Record")
-                                    && matches!(l, SparType::Int | SparType::Float | SparType::Str | SparType::Bool))
+                                    && matches!(
+                                        l,
+                                        SparType::Int
+                                            | SparType::Float
+                                            | SparType::Str
+                                            | SparType::Bool
+                                    ))
                         }
-                        BinOp::Lt
-                        | BinOp::Gt
-                        | BinOp::LtEq
-                        | BinOp::GtEq => {
+                        BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
                             // Comparison operators work on comparable types
                             matches!(
                                 (l, r),
                                 (SparType::Int, SparType::Int)
+                                    | (SparType::UInt, SparType::UInt)
                                     | (SparType::Float, SparType::Float)
                                     | (SparType::Str, SparType::Str)
                                     | (SparType::Bool, SparType::Bool)
-                            )
+                            ) || (l == r && matches!(l, SparType::Fixed(_)))
                         }
                         BinOp::And | BinOp::Or => l == &SparType::Bool && r == &SparType::Bool,
                     };
@@ -3660,7 +3929,15 @@ impl<'a> TypeChecker<'a> {
             Expr::Unary {
                 op, operand, span, ..
             } => {
-                self.check_expr_internal(operand);
+                if let (UnOp::Neg, Expr::Literal(Literal::FixedInt(kind, value))) =
+                    (op, operand.as_ref())
+                {
+                    if crate::numeric::FixedValue::from_integer(*kind, -i128::from(*value)).is_none() {
+                        self.push_type_error(format!("integer literal is out of range for {}", kind.name()), None, span.clone());
+                    }
+                } else {
+                    self.check_expr_internal(operand);
+                }
                 let operand_ty = self.infer_type(operand);
                 match op {
                     UnOp::Not => {
@@ -3679,7 +3956,9 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     UnOp::Neg => {
-                        if !matches!(&operand_ty, Some(SparType::Int) | Some(SparType::Float)) {
+                        if !matches!(operand.as_ref(), Expr::Literal(Literal::UInt(value)) if *value == (1u64 << 63))
+                            && !matches!(&operand_ty, Some(SparType::Int) | Some(SparType::Float))
+                            && !matches!(&operand_ty, Some(SparType::Fixed(kind)) if kind.permits_negation()) {
                             self.push_type_error(
                                 format!(
                                     "unary `-` requires int or float, got {}",
@@ -3768,6 +4047,11 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
             }
+            Expr::Literal(Literal::FixedInt(kind, value)) => {
+                if crate::numeric::FixedValue::from_integer(*kind, i128::from(*value)).is_none() {
+                    self.push_type_error(format!("integer literal is out of range for {}", kind.name()), None, Span::dummy());
+                }
+            }
             Expr::Literal(_) => {}
             Expr::NamespaceRef(_) => {}
             Expr::MethodCall { receiver, args, .. } => {
@@ -3838,14 +4122,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn call_entry(&self, name: &str) -> Option<&FunctionEntry> {
+        if self.symbols.enum_constructor(name).is_some() {
+            return self.symbols.functions.get(name);
+        }
         let segments: Vec<&str> = name.split("::").collect();
         match segments.as_slice() {
             [function] => self.symbols.functions.get(*function),
-            [group, function] => self
-                .symbols
-                .function_groups
-                .get(*group)
-                .and_then(|entry| entry.functions.get(*function))
+            [group, function] => self.symbols.methods.get(*group)
+                .and_then(|methods| methods.get(*function))
+                .filter(|method| !method.has_receiver)
+                .map(|method| &method.function)
+                .or_else(|| self.symbols.function_groups.get(*group)
+                    .and_then(|entry| entry.functions.get(*function)))
                 .or_else(|| self.symbols.imported_functions.get(name)),
             _ => None,
         }
@@ -3988,7 +4276,7 @@ impl<'a> TypeChecker<'a> {
             )?;
             return Ok((SparType::Void, parameters));
         }
-        if !name.contains("::") {
+        {
             if self.constructor_parameters(name).is_some() {
                 let entry = self
                     .symbols
@@ -4185,6 +4473,20 @@ impl<'a> TypeChecker<'a> {
                 hint: Some("supply explicit leading type arguments".into()),
                 span: span.clone(),
             });
+        }
+
+        for parameter in &entry.type_parameters {
+            let argument = &substitution[&parameter.name];
+            for bound in &parameter.bounds {
+                let satisfied_by_parameter = matches!(argument, SparType::TypeParameter(name) if self.current_type_parameters.iter().any(|current| current.name == *name && current.bounds.contains(bound)));
+                if !satisfied_by_parameter && !self.symbols.implements_trait(argument, bound) {
+                    return Err(SparError::TypeError {
+                        message: format!("type '{}' does not implement trait '{}' required by '{}'", display_type(argument), bound, parameter.name),
+                        hint: None,
+                        span: span.clone(),
+                    });
+                }
+            }
         }
 
         let eventual_return = substitute_type(&entry.ret, &substitution);
@@ -4422,6 +4724,35 @@ impl<'a> TypeChecker<'a> {
             let _ = self.infer_type_with_locals(expr, locals);
         }
         match expr {
+            Expr::Match { scrutinee, arms, span } => {
+                self.check_expr_with_locals_in_context(scrutinee, locals, is_async)?;
+                let scrutinee_ty = self.infer_type_with_locals(scrutinee, locals);
+                self.check_match_shape(scrutinee_ty.as_ref(), arms, span)?;
+                let mut first_ty: Option<SparType> = None;
+                for arm in arms {
+                    let arm_locals =
+                        self.match_arm_locals(scrutinee_ty.as_ref(), &arm.pattern, locals);
+                    self.check_expr_with_locals_in_context(&arm.body, &arm_locals, is_async)?;
+                    if let Some(ty) = self.infer_type_with_locals(&arm.body, &arm_locals) {
+                        match &first_ty {
+                            None => first_ty = Some(ty),
+                            Some(expected) if *expected != ty => {
+                                return Err(SparError::TypeError {
+                                    message: format!(
+                                        "match arms have different types: `{}` and `{}`",
+                                        display_type(expected),
+                                        display_type(&ty)
+                                    ),
+                                    hint: None,
+                                    span: arm.span.clone(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            }
             Expr::Object(items, _) => {
                 for item in items {
                     match item {
@@ -4535,9 +4866,20 @@ impl<'a> TypeChecker<'a> {
                 self.check_call_with_locals(expr, locals)?;
                 Ok(())
             }
-            Expr::Unary { operand, .. } => {
-                self.check_expr_with_locals_in_context(operand, locals, is_async)
+            Expr::Unary { op: UnOp::Neg, operand, span }
+                if matches!(operand.as_ref(), Expr::Literal(Literal::FixedInt(_, _))) =>
+            {
+                let Expr::Literal(Literal::FixedInt(kind, value)) = operand.as_ref() else { unreachable!() };
+                if crate::numeric::FixedValue::from_integer(*kind, -i128::from(*value)).is_none() {
+                    return Err(SparError::TypeError {
+                        message: format!("integer literal is out of range for {}", kind.name()),
+                        hint: None,
+                        span: span.clone(),
+                    });
+                }
+                Ok(())
             }
+            Expr::Unary { operand, .. } => self.check_expr_with_locals_in_context(operand, locals, is_async),
             Expr::Await { value, span } => {
                 if !is_async {
                     return Err(SparError::TypeError {
@@ -4583,6 +4925,15 @@ impl<'a> TypeChecker<'a> {
                 self.check_expr_with_locals_in_context(body, &body_locals, is_async)?;
                 Ok(())
             }
+            Expr::Literal(Literal::FixedInt(kind, value))
+                if crate::numeric::FixedValue::from_integer(*kind, i128::from(*value)).is_none() =>
+            {
+                Err(SparError::TypeError {
+                    message: format!("integer literal is out of range for {}", kind.name()),
+                    hint: None,
+                    span: Span::dummy(),
+                })
+            }
             Expr::Literal(_) => Ok(()),
             Expr::NamespaceRef(_) => Ok(()),
             Expr::MethodCall {
@@ -4594,20 +4945,7 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 self.check_expr_with_locals_in_context(receiver, locals, is_async)?;
-                let owner = self
-                    .method_owner_for_receiver(receiver, Some(locals))
-                    .ok_or_else(|| SparError::TypeError {
-                        message: format!("cannot resolve method '{method}' for receiver"),
-                        hint: None,
-                        span: span.clone(),
-                    })?;
-                let entry = self.symbols.lookup_method(&owner, method).ok_or_else(|| {
-                    SparError::TypeError {
-                        message: format!("struct '{owner}' has no method '{method}'"),
-                        hint: None,
-                        span: span.clone(),
-                    }
-                })?;
+                let (owner, entry) = self.checked_method_entry(receiver, method, Some(locals))?;
                 let receiver_is_static = matches!(receiver.as_ref(), Expr::NamespaceRef(reference)
                     if reference.segments.len() == 1
                     && !locals.contains_key(&reference.segments[0])
@@ -4709,7 +5047,13 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let mut substitution = TypeSubstitution::new();
-                bind_method_type_arguments(method, &entry.function, type_arguments, &mut substitution, span)?;
+                bind_method_type_arguments(
+                    method,
+                    &entry.function,
+                    type_arguments,
+                    &mut substitution,
+                    span,
+                )?;
                 if entry.has_receiver {
                     if let (Some(actual_receiver), Some((_, expected_receiver))) = (
                         self.infer_type_with_locals(receiver, locals),
@@ -5051,6 +5395,33 @@ impl<'a> TypeChecker<'a> {
     /// illegally mixes a task parameter with other values, since that's a
     /// lowering-representability concern, not a type concern.
     fn check_task(&mut self, decl: &TaskDecl) {
+        let local_types: HashMap<String, SparType> = decl
+            .params
+            .iter()
+            .map(|param| (param.name.clone(), param.ty.clone()))
+            .collect();
+        for dependency in &decl.depends_on {
+            let Some(target) = self.symbols.lookup_task(&dependency.name) else {
+                continue;
+            };
+            for argument in &dependency.args {
+                if let Some((_, expected)) = target.params.iter().find(|(name, _)| name == &argument.param_name) {
+                    if let Err(error) = self.check_expr_with_locals(&argument.value, &local_types) {
+                        self.errors.push(error);
+                        continue;
+                    }
+                    if let Some(actual) = self.infer_type_with_locals(&argument.value, &local_types) {
+                        if &actual != expected {
+                            self.push_type_error(
+                                format!("task dependency '{}.{}' must be a {}, found {}", dependency.name, argument.param_name, display_type(expected), display_type(&actual)),
+                                None,
+                                argument.span.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for param in &decl.params {
             if matches!(
                 param.ty,
@@ -5101,11 +5472,6 @@ impl<'a> TypeChecker<'a> {
             self.check_task_scalar_field(value, &format!("env.{key}"), &SparType::Str, &decl.span);
         }
 
-        let local_types: HashMap<String, SparType> = decl
-            .params
-            .iter()
-            .map(|p| (p.name.clone(), p.ty.clone()))
-            .collect();
         for block in &decl.run_blocks {
             match &block.body {
                 RunBody::Bash(commands) => {
@@ -5211,7 +5577,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_function_decl(&mut self, f: &FunctionDecl) {
-        if !matches!(&f.ret, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2) {
+        let previous_parameters = std::mem::replace(&mut self.current_type_parameters, f.type_parameters.clone());
+        if !matches!(&f.ret, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2)
+        {
             self.reject_discarded_shell_plans(&f.body.stmts);
         }
         let mut default_locals = HashMap::new();
@@ -5274,6 +5642,7 @@ impl<'a> TypeChecker<'a> {
             self.mutable_bindings.insert("self".to_string());
         }
         self.check_func_stmts(&f.body.stmts, &f.ret, &mut local_types, f.is_async);
+        self.current_type_parameters = previous_parameters;
     }
 
     fn check_closure_against_expected(
@@ -5792,8 +6161,13 @@ impl<'a> TypeChecker<'a> {
         }
 
         let constructor_type = match ret_ty {
-            SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2 => {
-                SparType::Applied { name: "Result".into(), arguments: arguments.clone() }
+            SparType::Applied { name, arguments }
+                if name == "ShellResult" && arguments.len() == 2 =>
+            {
+                SparType::Applied {
+                    name: "Result".into(),
+                    arguments: arguments.clone(),
+                }
             }
             other => other.clone(),
         };
@@ -6032,6 +6406,9 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::Literal(lit) => match lit {
                 Literal::Int(_) => Some(SparType::Int),
+                Literal::UInt(_) => Some(SparType::UInt),
+                Literal::FixedInt(kind, _) => Some(SparType::Fixed(*kind)),
+                Literal::FixedFloat(_) => Some(SparType::Fixed(crate::numeric::FixedKind::F32)),
                 Literal::Float(_) => Some(SparType::Float),
                 Literal::Bool(_) => Some(SparType::Bool),
             },
@@ -6050,6 +6427,9 @@ impl<'a> TypeChecker<'a> {
                     "float" => return Some(SparType::Float),
                     "bool" => return Some(SparType::Bool),
                     _ => {}
+                }
+                if let Some(ty) = fixed_conversion_type(&fc.name) {
+                    return Some(ty);
                 }
                 if let Ok(Some(ret)) = self.instantiate_named_fn_call(fc, Some(locals)) {
                     return Some(ret);
@@ -6171,8 +6551,12 @@ impl<'a> TypeChecker<'a> {
                     Some(SparType::Bool)
                 }
                 UnOp::Neg => {
+                    if matches!(operand.as_ref(), Expr::Literal(Literal::UInt(value)) if *value == (1u64 << 63)) {
+                        return Some(SparType::Int);
+                    }
                     let t = self.infer_type_with_locals(operand, locals)?;
-                    if matches!(t, SparType::Int | SparType::Float) {
+                    if matches!(&t, SparType::Int | SparType::Float)
+                        || matches!(&t, SparType::Fixed(kind) if kind.permits_negation()) {
                         Some(t)
                     } else {
                         None
@@ -6194,6 +6578,14 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::BinaryOp(b) => self.infer_binary_type_with_locals(b, locals),
+            Expr::Match { scrutinee, arms, .. } => {
+                let scrutinee_ty = self.infer_type_with_locals(scrutinee, locals);
+                // The first arm whose type can be inferred (an empty `[]` arm cannot).
+                arms.iter().find_map(|arm| {
+                    let arm_locals = self.match_arm_locals(scrutinee_ty.as_ref(), &arm.pattern, locals);
+                    self.infer_type_with_locals(&arm.body, &arm_locals)
+                })
+            }
             Expr::Comprehension {
                 source,
                 body,
@@ -6244,7 +6636,7 @@ impl<'a> TypeChecker<'a> {
                 if lty == rty
                     && matches!(
                         lty,
-                        SparType::Int | SparType::Float | SparType::Str | SparType::Shell
+                        SparType::Int | SparType::UInt | SparType::Fixed(_) | SparType::Float | SparType::Str | SparType::Shell
                     )
                 {
                     Some(lty)
@@ -6253,7 +6645,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                if lty == rty && matches!(lty, SparType::Int | SparType::Float) {
+                if lty == rty && matches!(lty, SparType::Int | SparType::UInt | SparType::Fixed(_) | SparType::Float) {
                     Some(lty)
                 } else {
                     None
@@ -6287,7 +6679,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 if dynamic_order(&lty, &rty)
                     || dynamic_order(&rty, &lty)
-                    || (matches!(lty, SparType::Int | SparType::Float) && lty == rty)
+                    || (matches!(lty, SparType::Int | SparType::UInt | SparType::Fixed(_) | SparType::Float) && lty == rty)
                 {
                     Some(SparType::Bool)
                 } else {
@@ -6317,7 +6709,7 @@ impl<'a> TypeChecker<'a> {
 fn missing_data_import_hint(name: &str) -> Option<String> {
     crate::stdlib::DATA_FUNCTIONS
         .contains(&name)
-        .then(|| format!("import it first: import pkg {{ {name} }} from \"std/data\";"))
+        .then(|| format!("import it first: use pkg std::data::{name};"))
 }
 
 fn shell_contains_mixed_pipeline(shell: &ShellExpr) -> bool {
@@ -6395,11 +6787,11 @@ mod tests {
         // the declared field type when used as a named call argument.
         check_ok(
             r##"
-            function greet(name: str) -> str {
+            function greet(name: string) -> string {
                 return name;
             };
-            struct Colors { red: str = "#ff0000"; };
-            var msg: str = greet(name: Colors().red);
+            struct Colors { red: string = "#ff0000"; };
+            var msg: string = greet(name: Colors().red);
         "##,
         );
     }
@@ -6409,8 +6801,8 @@ mod tests {
         check_ok(
             r#"
             var port: int = 3000;
-            var name: str = "keel";
-            struct Server { bind: str = "0.0.0.0"; };
+            var name: string = "keel";
+            struct Server { bind: string = "0.0.0.0"; };
         "#,
         );
     }
@@ -6439,8 +6831,8 @@ mod tests {
 
     #[test]
     fn test_str_var_int_mismatch() {
-        assert!(has_type_error("var name: str = 3000;", "type mismatch"));
-        assert!(has_type_error("var name: str = 3000;", "name"));
+        assert!(has_type_error("var name: string = 3000;", "type mismatch"));
+        assert!(has_type_error("var name: string = 3000;", "name"));
     }
 
     #[test]
@@ -6480,9 +6872,9 @@ mod tests {
     #[test]
     fn test_invalid_str_plus_int() {
         let src = r#"
-            var s: str = "hello";
+            var s: string = "hello";
             var n: int = 5;
-            var bad: str = s + n;
+            var bad: string = s + n;
         "#;
         assert!(has_type_error(src, "operator `+`"));
     }
@@ -6490,9 +6882,9 @@ mod tests {
     #[test]
     fn test_valid_str_concat() {
         let src = r#"
-            var a: str = "hello";
-            var b: str = " world";
-            var c: str = a + b;
+            var a: string = "hello";
+            var b: string = " world";
+            var c: string = a + b;
         "#;
         check_ok(src);
     }
@@ -6509,7 +6901,7 @@ mod tests {
     #[test]
     fn test_namespace_ref_str_to_int_mismatch() {
         let src = r#"
-            var name: str = "keel";
+            var name: string = "keel";
             var bad: int = global.name;
         "#;
         assert!(has_type_error(src, "type mismatch"));
@@ -6526,7 +6918,7 @@ mod tests {
 
     #[test]
     fn test_env_in_str_field() {
-        check_ok(r#"var mode: str = env(name: "APP_MODE");"#);
+        check_ok(r#"var mode: string = env(name: "APP_MODE");"#);
     }
 
     #[test]
@@ -6539,7 +6931,7 @@ mod tests {
 
     #[test]
     fn test_env_fallback_str() {
-        check_ok(r#"var mode: str = env(name: "MODE") ?? "dev";"#);
+        check_ok(r#"var mode: string = env(name: "MODE") ?? "dev";"#);
     }
 
     #[test]
@@ -6580,7 +6972,7 @@ mod tests {
     fn test_invalid_typed_list_element() {
         assert!(has_type_error(
             r#"var ports: [int] = [3000, "bad", 9090];"#,
-            "expects `int` but found `str`"
+            "expects `int` but found `string`"
         ));
     }
 
@@ -6603,7 +6995,7 @@ mod tests {
     fn test_multiple_type_errors_collected() {
         let src = r#"
             var a: int;
-            var b: str;
+            var b: string;
         "#;
         assert_eq!(check_err(src).len(), 2);
     }
@@ -6612,7 +7004,7 @@ mod tests {
     fn named_struct_is_required_for_typed_nesting() {
         check_ok(
             r#"
-            struct Inner { key: str = ""; };
+            struct Inner { key: string = ""; };
             struct Outer { inner: Inner = Inner(key: "v"); };
         "#,
         );
@@ -6641,7 +7033,7 @@ mod tests {
         // Wrong arg type inside a function body must be caught
         let src = r#"
             function double(x: int) -> int { return x; };
-            function caller(s: str) -> int {
+            function caller(s: string) -> int {
                 var result: int = double(x: s);
                 return result;
             };
@@ -6650,7 +7042,7 @@ mod tests {
         let errs_str = format!("{:?}", errs);
         assert!(
             errs_str.contains("int")
-                || errs_str.contains("str")
+                || errs_str.contains("string")
                 || errs_str.contains("type")
                 || errs_str.contains("arg"),
             "expected type mismatch error, got: {errs:?}"
@@ -6673,7 +7065,7 @@ mod tests {
     #[test]
     fn return_with_wrong_type_is_error() {
         assert!(has_type_error(
-            r#"function f(x: str) -> int { return x; };"#,
+            r#"function f(x: string) -> int { return x; };"#,
             "return",
         ));
     }
@@ -6692,7 +7084,7 @@ mod tests {
     #[test]
     fn return_wrong_type_in_if_branch_is_error() {
         assert!(has_type_error(
-            r#"function f(b: bool, x: str) -> int {
+            r#"function f(b: bool, x: string) -> int {
                 if b { return x; } else { return 0; }
             };"#,
             "return",
@@ -6836,6 +7228,7 @@ fn expr_span_of(expr: &Expr) -> Option<Span> {
         | Expr::Unary { span, .. }
         | Expr::Await { span, .. }
         | Expr::Comprehension { span, .. }
+        | Expr::Match { span, .. }
         | Expr::Index { span, .. }
         | Expr::FieldAccess { span, .. }
         | Expr::MethodCall { span, .. }

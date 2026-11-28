@@ -105,19 +105,24 @@ pub(crate) fn receiver_before_cursor(source: &str, offset: usize) -> Option<Rece
         if word.as_bytes()[0].is_ascii_digit() {
             return None;
         }
-        if position > 0 && bytes[position - 1] == b'.' && !(position > 1 && bytes[position - 2] == b'.') {
+        if position > 0
+            && bytes[position - 1] == b'.'
+            && !(position > 1 && bytes[position - 2] == b'.')
+        {
             steps_rev.push(ChainStep::Field(word.to_string()));
             position -= 1;
             continue;
         }
         steps_rev.reverse();
         return Some(ReceiverAt {
-            chain: Chain { root: word.to_string(), steps: steps_rev },
+            chain: Chain {
+                root: word.to_string(),
+                steps: steps_rev,
+            },
             after_dot: dot + 1,
         });
     }
 }
-
 
 fn builtin_method_items(symbols: &SymbolTable, ty: &SparType) -> Vec<IntelItem> {
     crate::SemanticSnapshot::new(symbols.clone())
@@ -135,7 +140,11 @@ fn builtin_method_items(symbols: &SymbolTable, ty: &SparType) -> Vec<IntelItem> 
             IntelItem {
                 label: name.clone(),
                 kind: IntelKind::Method,
-                detail: Some(format!("{name}({}) -> {}", params.join(", "), display(&method.callable.return_type))),
+                detail: Some(format!(
+                    "{name}({}) -> {}",
+                    params.join(", "),
+                    display(&method.callable.return_type)
+                )),
                 insert_text: name.clone(),
                 doc: None,
                 sort_text: Some(format!("1_{:03}_{name}", params.len())),
@@ -146,10 +155,16 @@ fn builtin_method_items(symbols: &SymbolTable, ty: &SparType) -> Vec<IntelItem> 
 
 fn merge_member_items(mut fields: Vec<IntelItem>, mut methods: Vec<IntelItem>) -> Vec<IntelItem> {
     for field in &mut fields {
-        field.sort_text.get_or_insert_with(|| format!("0_{}", field.label));
+        field
+            .sort_text
+            .get_or_insert_with(|| format!("0_{}", field.label));
     }
     fields.append(&mut methods);
-    fields.sort_by(|a, b| a.sort_text.cmp(&b.sort_text).then_with(|| a.label.cmp(&b.label)));
+    fields.sort_by(|a, b| {
+        a.sort_text
+            .cmp(&b.sort_text)
+            .then_with(|| a.label.cmp(&b.label))
+    });
     fields
 }
 
@@ -211,12 +226,21 @@ pub(crate) fn member_items_for_type(env: &MemberEnv, ty: &SparType) -> Vec<Intel
 /// none: callers must not fall back to general expression completion. `None`
 /// means this is not a member access. Walks the text of the receiver chain.
 #[doc(hidden)] // unstable: adapter hooks for spar-ls (tests)
-pub fn typed_members_indexed(source: &str, offset: usize, env: &MemberEnv) -> Option<Vec<IntelItem>> {
+pub fn typed_members_indexed(
+    source: &str,
+    offset: usize,
+    env: &MemberEnv,
+) -> Option<Vec<IntelItem>> {
     let symbols = env.symbols;
     let receiver = receiver_before_cursor(source, offset)?;
     let scope = local_names_at(source, offset);
-    let is_variable = scope.iter().any(|binding| binding.name == receiver.chain.root)
-        || matches!(symbols.globals.get(&receiver.chain.root), Some(GlobalEntry::Var { .. }));
+    let is_variable = scope
+        .iter()
+        .any(|binding| binding.name == receiver.chain.root)
+        || matches!(
+            symbols.globals.get(&receiver.chain.root),
+            Some(GlobalEntry::Var { .. })
+        );
     if is_variable {
         return Some(match type_of_chain(&receiver.chain, &scope, symbols, 0) {
             Some(ty) => {
@@ -283,7 +307,11 @@ pub fn typed_members(source: &str, offset: usize, env: &MemberEnv) -> Option<Vec
 }
 
 #[doc(hidden)] // unstable: adapter hooks for spar-ls
-pub fn typed_map_of(ast: &Program, symbols: &SymbolTable, len: usize) -> crate::typechecker::TypeMap {
+pub fn typed_map_of(
+    ast: &Program,
+    symbols: &SymbolTable,
+    len: usize,
+) -> crate::typechecker::TypeMap {
     let (_, mut map) = crate::typechecker::TypeChecker::check_with_type_map(ast, symbols);
     map.expressions.retain(|s| s.end <= len && s.start < s.end);
     map.receivers.retain(|s| s.end <= len);
@@ -292,11 +320,19 @@ pub fn typed_map_of(ast: &Program, symbols: &SymbolTable, len: usize) -> crate::
 
 /// Receiver type of the member access whose `.` is at byte `dot`.
 #[doc(hidden)] // unstable: adapter hooks for spar-ls
-pub fn receiver_type_at_dot(source: &str, map: &crate::typechecker::TypeMap, dot: usize) -> Option<SparType> {
+pub fn receiver_type_at_dot(
+    source: &str,
+    map: &crate::typechecker::TypeMap,
+    dot: usize,
+) -> Option<SparType> {
     if source.as_bytes().get(dot) != Some(&b'.') {
         return None;
     }
-    map.receivers.iter().rev().find(|r| r.start == dot).map(|r| r.ty.clone())
+    map.receivers
+        .iter()
+        .rev()
+        .find(|r| r.start == dot)
+        .map(|r| r.ty.clone())
 }
 
 /// While the user is typing `recv.` the file usually does not parse. Insert a placeholder member
@@ -305,7 +341,11 @@ pub fn receiver_type_at_dot(source: &str, map: &crate::typechecker::TypeMap, dot
 const INCOMPLETE_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[doc(hidden)] // unstable: adapter hooks for spar-ls
-pub(crate) fn receiver_type_for_incomplete(source: &str, symbols: &SymbolTable, dot: usize) -> Option<SparType> {
+pub(crate) fn receiver_type_for_incomplete(
+    source: &str,
+    symbols: &SymbolTable,
+    dot: usize,
+) -> Option<SparType> {
     if source.as_bytes().get(dot) != Some(&b'.') {
         return None;
     }
@@ -313,7 +353,9 @@ pub(crate) fn receiver_type_for_incomplete(source: &str, symbols: &SymbolTable, 
     // Drop a partially typed member name.
     let mut member_end = after;
     let bytes = source.as_bytes();
-    while member_end < bytes.len() && (bytes[member_end].is_ascii_alphanumeric() || bytes[member_end] == b'_') {
+    while member_end < bytes.len()
+        && (bytes[member_end].is_ascii_alphanumeric() || bytes[member_end] == b'_')
+    {
         member_end += 1;
     }
     let started = std::time::Instant::now();
@@ -321,9 +363,18 @@ pub(crate) fn receiver_type_for_incomplete(source: &str, symbols: &SymbolTable, 
         if started.elapsed() > INCOMPLETE_BUDGET {
             return None;
         }
-        let candidate = format!("{}.__member{}{}", &source[..dot], suffix, &source[member_end..]);
-        let Ok(tokens) = Lexer::new(&candidate).tokenize() else { continue };
-        let Ok(program) = Parser::new(tokens).parse() else { continue };
+        let candidate = format!(
+            "{}.__member{}{}",
+            &source[..dot],
+            suffix,
+            &source[member_end..]
+        );
+        let Ok(tokens) = Lexer::new(&candidate).tokenize() else {
+            continue;
+        };
+        let Ok(program) = Parser::new(tokens).parse() else {
+            continue;
+        };
         let map = typed_map_of(&program, symbols, candidate.len());
         if let Some(ty) = receiver_type_at_dot(&candidate, &map, dot) {
             return Some(ty);
@@ -349,7 +400,9 @@ pub fn format_type_field_shape(shape: &crate::ast::TypeFieldShape) -> String {
 
 /// Function-group members, as listed after `Group.` or `Group::`.
 #[doc(hidden)] // unstable: adapter hooks for spar-ls
-pub(crate) fn function_group_items(functions: &std::collections::HashMap<String, crate::resolver::FunctionEntry>) -> Vec<IntelItem> {
+pub(crate) fn function_group_items(
+    functions: &std::collections::HashMap<String, crate::resolver::FunctionEntry>,
+) -> Vec<IntelItem> {
     functions
         .iter()
         .filter(|(name, _)| !is_internal_dependency_name(name))
@@ -372,16 +425,44 @@ pub(crate) fn function_group_items(functions: &std::collections::HashMap<String,
         .collect()
 }
 
-fn enum_member_items(variants: &[String]) -> Vec<IntelItem> {
-    variants
+/// Payload variants insert as an LSP snippet with one tab stop per field:
+/// `File(name: $1)`. Unit variants insert their label.
+fn enum_member_items(entry: &crate::resolver::EnumEntry) -> Vec<IntelItem> {
+    entry
+        .variants
         .iter()
-        .map(|variant| IntelItem {
-            label: variant.clone(),
-            kind: IntelKind::EnumMember,
-            detail: None,
-            insert_text: String::new(),
-            doc: None,
-            sort_text: None,
+        .map(|variant| {
+            let fields = entry.variant_fields.get(variant);
+            let (detail, insert_text) = match fields {
+                Some(fields) if !fields.is_empty() => (
+                    Some(format!(
+                        "({})",
+                        fields
+                            .iter()
+                            .map(|(name, ty)| format!("{name}: {}", display(ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    format!(
+                        "{variant}({})",
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (name, _))| format!("{name}: ${}", index + 1))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+                _ => (None, String::new()),
+            };
+            IntelItem {
+                label: variant.clone(),
+                kind: IntelKind::EnumMember,
+                detail,
+                insert_text,
+                doc: None,
+                sort_text: None,
+            }
         })
         .collect()
 }
@@ -390,7 +471,11 @@ fn enum_member_items(variants: &[String]) -> Vec<IntelItem> {
 /// module functions, function-group members, type fields and enum variants.
 /// `None` when the text before `offset` does not end in `.`.
 #[doc(hidden)] // unstable: adapter hooks for spar-ls
-pub fn declaration_members(source: &str, offset: usize, symbols: &SymbolTable) -> Option<Vec<IntelItem>> {
+pub fn declaration_members(
+    source: &str,
+    offset: usize,
+    symbols: &SymbolTable,
+) -> Option<Vec<IntelItem>> {
     let before_cursor = source.get(..offset)?;
     let before_dot = before_cursor.strip_suffix('.')?;
     let base_start = before_dot
@@ -440,7 +525,10 @@ pub fn declaration_members(source: &str, offset: usize, symbols: &SymbolTable) -
     }
 
     let named_kind = match symbols.globals.get(base) {
-        Some(GlobalEntry::Var { ty: SparType::Named(name), .. }) => Some(name.as_str()),
+        Some(GlobalEntry::Var {
+            ty: SparType::Named(name),
+            ..
+        }) => Some(name.as_str()),
         _ if symbols.types.contains_key(base) || symbols.enums.contains_key(base) => Some(base),
         _ => None,
     };
@@ -470,7 +558,7 @@ pub fn declaration_members(source: &str, offset: usize, symbols: &SymbolTable) -
             .enums
             .get(name)
             .into_iter()
-            .flat_map(|entry| enum_member_items(&entry.variants))
+            .flat_map(|entry| enum_member_items(entry))
             .collect(),
     )
 }
@@ -486,9 +574,12 @@ fn path_members(source: &str, offset: usize, symbols: &SymbolTable) -> Option<Ve
         return None;
     }
     if let Some(entry) = symbols.enums.get(name) {
-        return Some(enum_member_items(&entry.variants));
+        return Some(enum_member_items(entry));
     }
-    symbols.function_groups.get(name).map(|group| function_group_items(&group.functions))
+    symbols
+        .function_groups
+        .get(name)
+        .map(|group| function_group_items(&group.functions))
 }
 
 // ── Source analysis for the stateless entry point ────────────────────────────
@@ -500,7 +591,7 @@ pub struct MemberAnalysis {
     program: Option<Program>,
     /// Length of the analysed text; a longer buffer needs its own program.
     source_len: usize,
-    /// Symbols of `import "x" as alias;` files, by alias.
+    /// Symbols of `use mod x as alias;` files, by alias.
     imports: std::collections::HashMap<String, SymbolTable>,
 }
 
@@ -511,9 +602,15 @@ fn import_symbols_of(
     let mut out = std::collections::HashMap::new();
     for (alias, loaded) in imports {
         let path = &loaded.resolved_path;
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
-        let mut options = CompileOptions { base_dir: dir.to_path_buf(), evaluate: false, ..CompileOptions::default() };
+        let mut options = CompileOptions {
+            base_dir: dir.to_path_buf(),
+            evaluate: false,
+            ..CompileOptions::default()
+        };
         options.locator = loaded.locator.clone();
         if let Some(symbols) = Compiler::new(options).compile(&text).symbols {
             out.insert(alias.clone(), symbols);
@@ -539,12 +636,21 @@ impl MemberAnalysis {
 /// Symbols of `source`; for a buffer that does not compile, of a copy with the
 /// offending statements blanked. `None` when nothing usable results.
 pub fn analyze_session(source: &str, base_dir: &std::path::Path) -> Option<MemberAnalysis> {
-    let mut options = CompileOptions { base_dir: base_dir.to_path_buf(), evaluate: false, ..CompileOptions::default() };
+    let mut options = CompileOptions {
+        base_dir: base_dir.to_path_buf(),
+        evaluate: false,
+        ..CompileOptions::default()
+    };
     options.locator = package_locator(base_dir);
     let compilation = Compiler::new(options.clone()).compile(source);
     if let Some(symbols) = compilation.symbols {
         let imports = import_symbols_of(&compilation.imports);
-        return Some(MemberAnalysis { symbols, program: compilation.program, source_len: source.len(), imports });
+        return Some(MemberAnalysis {
+            symbols,
+            program: compilation.program,
+            source_len: source.len(),
+            imports,
+        });
     }
     let mut text = repair_source(source)?;
     for _ in 0..6 {
@@ -555,7 +661,12 @@ pub fn analyze_session(source: &str, base_dir: &std::path::Path) -> Option<Membe
                 Parser::new(tokens).parse().ok()
             });
             let imports = import_symbols_of(&compilation.imports);
-            return Some(MemberAnalysis { symbols, program, source_len: source.len(), imports });
+            return Some(MemberAnalysis {
+                symbols,
+                program,
+                source_len: source.len(),
+                imports,
+            });
         }
         let start = compilation.errors.iter().find_map(|e| match e {
             SparError::ResolveError { span, .. } if span.end > span.start => Some(span.start),
@@ -582,14 +693,20 @@ pub fn analyze_session(source: &str, base_dir: &std::path::Path) -> Option<Membe
 /// [`complete_members_with`].
 pub fn complete_members(req: &IntelRequest) -> Vec<IntelItem> {
     // Offsets past the end or inside a character are clamped by the callee.
-    let Some(analysis) = analyze_session(req.source, req.base_dir) else { return Vec::new() };
+    let Some(analysis) = analyze_session(req.source, req.base_dir) else {
+        return Vec::new();
+    };
     complete_members_with(&analysis, req.source, req.offset)
 }
 
 /// [`complete_members`] against symbols computed earlier. `analysis` comes from
 /// a prefix of `source` (the committed session); `source` is that prefix plus
 /// the line being typed, whose own declarations are found by the token scan.
-pub fn complete_members_with(analysis: &MemberAnalysis, source: &str, offset: usize) -> Vec<IntelItem> {
+pub fn complete_members_with(
+    analysis: &MemberAnalysis,
+    source: &str,
+    offset: usize,
+) -> Vec<IntelItem> {
     let mut offset = offset.min(source.len());
     while !source.is_char_boundary(offset) {
         offset -= 1;
@@ -615,7 +732,11 @@ pub fn complete_members_with(analysis: &MemberAnalysis, source: &str, offset: us
             .map(Cow::Borrowed)
     };
     let no_extra = |_: &str, _: bool| Vec::new();
-    let env = MemberEnv { symbols: &analysis.symbols, ast: &ast, extra_methods: &no_extra };
+    let env = MemberEnv {
+        symbols: &analysis.symbols,
+        ast: &ast,
+        extra_methods: &no_extra,
+    };
     let items = typed_members(source, offset, &env)
         .or_else(|| declaration_members(source, offset, &analysis.symbols))
         .or_else(|| path_members(source, offset, &analysis.symbols))
@@ -640,23 +761,30 @@ mod tests {
     fn members(marked: &str) -> Vec<IntelItem> {
         let offset = marked.find('|').expect("cursor marker");
         let source = marked.replacen('|', "", 1);
-        complete_members(&IntelRequest { source: &source, offset, base_dir: Path::new(".") })
+        complete_members(&IntelRequest {
+            source: &source,
+            offset,
+            base_dir: Path::new("."),
+        })
     }
 
     fn labels(marked: &str) -> Vec<String> {
         members(marked).into_iter().map(|item| item.label).collect()
     }
 
-    const P: &str = "struct P { name: str = \"\"; port: int = 0; };\nvar p: P = P();\n";
+    const P: &str = "struct P { name: string = \"\"; port: int = 0; };\nvar p: P = P();\n";
 
     #[test]
     fn struct_fields_after_dot() {
         let items = members(&format!("{P}p.|"));
         let names: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
-        assert!(names.contains(&"name") && names.contains(&"port"), "{names:?}");
+        assert!(
+            names.contains(&"name") && names.contains(&"port"),
+            "{names:?}"
+        );
         let name = items.iter().find(|i| i.label == "name").unwrap();
         assert_eq!(name.kind, IntelKind::Field);
-        assert_eq!(name.detail.as_deref(), Some("str"));
+        assert_eq!(name.detail.as_deref(), Some("string"));
     }
 
     #[test]
@@ -668,10 +796,17 @@ mod tests {
 
     #[test]
     fn methods_of_str_and_list() {
-        let str_items = members("var s: str = \"x\";\ns.|");
-        assert!(str_items.iter().any(|i| i.label == "length" && i.kind == IntelKind::Method), "{str_items:?}");
+        let str_items = members("var s: string = \"x\";\ns.|");
+        assert!(
+            str_items
+                .iter()
+                .any(|i| i.label == "length" && i.kind == IntelKind::Method),
+            "{str_items:?}"
+        );
         let list_items = members("var xs: List<int> = [1];\nxs.|");
-        assert!(list_items.iter().any(|i| i.label == "append" && i.kind == IntelKind::Method));
+        assert!(list_items
+            .iter()
+            .any(|i| i.label == "append" && i.kind == IntelKind::Method));
         assert!(list_items.iter().all(|i| i.kind != IntelKind::Field));
     }
 
@@ -684,6 +819,19 @@ mod tests {
         assert!(colons.iter().all(|i| i.kind == IntelKind::EnumMember));
         assert_eq!(labels(&format!("{source}Color.|")), vec!["Red", "Green"]);
         assert_eq!(labels(&format!("{source}Color::Gr|")), vec!["Green"]);
+    }
+
+    #[test]
+    fn payload_variants_complete_as_snippets_with_one_tab_stop_per_field() {
+        let source = "enum Rule { File(name: string), Env(name: string, value: int), Always };\n";
+        let items = members(&format!("{source}Rule::|"));
+        let file = items.iter().find(|i| i.label == "File").unwrap();
+        assert_eq!(file.insert_text, "File(name: $1)");
+        assert_eq!(file.detail.as_deref(), Some("(name: string)"));
+        let env = items.iter().find(|i| i.label == "Env").unwrap();
+        assert_eq!(env.insert_text, "Env(name: $1, value: $2)");
+        let always = items.iter().find(|i| i.label == "Always").unwrap();
+        assert!(always.insert_text.is_empty() && always.detail.is_none());
     }
 
     #[test]
@@ -727,7 +875,11 @@ mod tests {
         let source = format!("{P}var é = 1;\np.");
         let base = Path::new(".");
         for offset in 0..=source.len() + 3 {
-            let _ = complete_members(&IntelRequest { source: &source, offset, base_dir: base });
+            let _ = complete_members(&IntelRequest {
+                source: &source,
+                offset,
+                base_dir: base,
+            });
         }
     }
 
@@ -764,18 +916,20 @@ mod tests {
         let option = labels("var o: Option<int> = some(value: 1);\no.|");
         assert!(!option.is_empty(), "{option:?}");
         assert!(option.iter().all(|n| !n.is_empty()));
-        let result = labels("var r: Result<int, str> = ok(value: 1);\nr.|");
+        let result = labels("var r: Result<int, string> = ok(value: 1);\nr.|");
         assert!(!result.is_empty(), "{result:?}");
     }
 
     #[test]
     fn function_group_members_follow_the_group_name() {
-        let group = "functionGroup Convert {\n    function toText(value: int) -> str { return str(value: value); }\n    function toBool(value: str) -> bool { return bool(value: value); }\n};\n";
+        let group = "functionGroup Convert {\n    function toText(value: int) -> string { return string(value: value); }\n    function toBool(value: string) -> bool { return bool(value: value); }\n};\n";
         let mut names = labels(&format!("{group}Convert.|"));
         names.sort();
         assert_eq!(names, vec!["toBool", "toText"]);
         assert_eq!(labels(&format!("{group}Convert::toT|")), vec!["toText"]);
-        assert!(members(&format!("{group}Convert.|")).iter().all(|i| i.kind == IntelKind::Function));
+        assert!(members(&format!("{group}Convert.|"))
+            .iter()
+            .all(|i| i.kind == IntelKind::Function));
     }
 
     #[test]
@@ -792,9 +946,16 @@ mod tests {
         let line = "p.na";
         let source = format!("{session}\n{line}");
         let cached = complete_members_with(&analysis, &source, source.len());
-        let direct = complete_members(&IntelRequest { source: &source, offset: source.len(), base_dir: Path::new(".") });
+        let direct = complete_members(&IntelRequest {
+            source: &source,
+            offset: source.len(),
+            base_dir: Path::new("."),
+        });
         assert_eq!(cached, direct);
-        assert_eq!(cached.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["name"]);
+        assert_eq!(
+            cached.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["name"]
+        );
         // The call-result fallback needs the line's own program.
         let source = format!("{session}\np.name.");
         assert!(!complete_members_with(&analysis, &source, source.len()).is_empty());

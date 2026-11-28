@@ -27,6 +27,15 @@ pub enum RunnerError {
     DependencyCycle {
         path: Vec<String>,
     },
+    DependencyGraphLimit {
+        limit: usize,
+        path: Vec<String>,
+    },
+    InvalidPlanningArgument {
+        task: String,
+        argument: String,
+        reason: String,
+    },
     ArgumentCount {
         task: String,
         minimum: usize,
@@ -118,6 +127,15 @@ impl fmt::Display for RunnerError {
             Self::DependencyCycle { path } => {
                 write!(formatter, "task dependency cycle: {}", path.join(" -> "))
             }
+            Self::DependencyGraphLimit { limit, path } => write!(
+                formatter,
+                "task dependency graph exceeds {limit} nodes: {}",
+                path.join(" -> ")
+            ),
+            Self::InvalidPlanningArgument { task, argument, reason } => write!(
+                formatter,
+                "task {task} cannot bind dependency argument '{argument}': {reason}"
+            ),
             Self::ArgumentCount {
                 task,
                 minimum,

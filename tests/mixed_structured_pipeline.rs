@@ -8,7 +8,7 @@ fn mixed_pipeline_crosses_bytes_values_and_bytes_without_a_foreign_shell() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { take } from "std/data";
+            use pkg std::data::{ take };
 
             function firstOnly(rows: Stream<Record>) -> Stream<Record> {
                 return rows |> take(count: 1);
@@ -150,7 +150,7 @@ fn mixed_pipeline_scoc_ping_auto_streams_live_output() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { take } from "std/data";
+            use pkg std::data::{ take };
 
             function main() -> __shell {
                 return __shell {

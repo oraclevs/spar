@@ -11,7 +11,7 @@ fn function_ids_are_deterministic_and_include_imported_functions() {
         "function helper() -> int { return 2; }; function main() -> int { return 99; };",
     )
     .unwrap();
-    let source = "import \"lib.spar\" as lib; function main() -> int { return 0; };";
+    let source = "use mod lib as lib; function main() -> int { return 0; };";
     let engine = Engine::new(CompileOptions {
         base_dir: dir.path().into(),
         ..Default::default()

@@ -31,7 +31,7 @@ fn read_str_binds_value_visible_to_a_later_statement() {
         r#"
         function main() -> __shell {
             return __shell {
-                read str name;
+                read string name;
                 echo "hi $name";
             };
         };

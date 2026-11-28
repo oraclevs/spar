@@ -6,11 +6,12 @@ use crate::error::SparError;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LoadedImport {
     pub path: String,
     pub exports: HashSet<String>,
     pub functions: HashMap<String, crate::ast::FunctionDecl>,
+    pub structs: HashMap<String, crate::ast::StructDecl>,
     /// Package-resolution scope that applies while evaluating this imported
     /// module. Local modules inherit their caller's scope; package modules
     /// receive a locator scoped to the resolved dependency so their own
@@ -23,9 +24,10 @@ pub struct LoadedImport {
     /// re-deriving it from `path`, so it only ever needs to know how to
     /// resolve an import once.
     pub resolved_path: PathBuf,
+    pub module_root: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedImportSource {
     pub path: PathBuf,
     pub locator: Option<crate::package::ModuleLocator>,
@@ -33,6 +35,9 @@ pub struct ResolvedImportSource {
 
 pub struct ImportLoader {
     base_dir: PathBuf,
+    target_triple: Option<String>,
+    module_root: PathBuf,
+    project_root: Option<PathBuf>,
     locator: Option<crate::package::ModuleLocator>,
     bundled_packages: crate::compiler::BundledPackageRoots,
     /// Import the `std/data` functions the program neither declares nor
@@ -44,8 +49,13 @@ pub struct ImportLoader {
 
 impl ImportLoader {
     pub fn new(base: &Path) -> Self {
+        let base_dir = if base.as_os_str().is_empty() { PathBuf::from(".") } else { base.to_path_buf() };
+        let base_dir = base_dir.canonicalize().unwrap_or(base_dir);
         Self {
-            base_dir: base.to_path_buf(),
+            target_triple: None,
+            module_root: local_module_root(&base_dir),
+            project_root: base_dir.ancestors().find(|ancestor| ancestor.join(crate::package::metadata::PACKAGE_MANIFEST_FILE).is_file()).map(Path::to_path_buf),
+            base_dir,
             locator: None,
             bundled_packages: crate::compiler::BundledPackageRoots::default(),
             data_prelude: false,
@@ -55,6 +65,11 @@ impl ImportLoader {
 
     pub fn with_package_command(mut self, name: String) -> Self {
         self.package_command = name;
+        self
+    }
+
+    pub fn with_target_triple(mut self, target: Option<String>) -> Self {
+        self.target_triple = target;
         self
     }
 
@@ -80,14 +95,19 @@ impl ImportLoader {
         self
     }
 
+    pub fn with_module_root(mut self, root: &Path) -> Self {
+        self.module_root = root.to_path_buf();
+        self
+    }
+
     /// Resolves one import declaration to a concrete Spar source file and
     /// the package-resolution scope that applies inside that file.
     ///
-    /// New code should make package intent explicit with `import pkg ...`.
+    /// Package imports use `use pkg ...`; local modules use `use mod ...`.
     /// Local/module imports are resolved relative to `base_dir`, gain a
     /// `.spar` suffix automatically when omitted, and inherit the caller's
     /// package-resolution scope. Package dependencies are never guessed from
-    /// a normal import; source must opt in with `import pkg ...`.
+    /// a local import; source must opt in with `use pkg ...`.
     pub fn resolve_import(
         &self,
         decl: &crate::ast::ImportDecl,
@@ -140,7 +160,7 @@ impl ImportLoader {
                         decl.path
                     ),
                     hint: Some(format!(
-                        "run `{} install` in a project with spar.package.spar, then try again",
+                        "run `{} install` in a project with SparManifest.spar, then try again",
                         self.package_command
                     )),
                     span: decl.span.clone(),
@@ -165,34 +185,193 @@ impl ImportLoader {
                 });
         }
 
-        Ok(ResolvedImportSource {
-            path: local_module_path(&self.base_dir, &decl.path),
-            locator: self.locator.clone(),
-        })
+        let raw = if decl.path_or_symbol {
+            match self.single_local_target(decl)? {
+                SingleLocalTarget::Module(path) | SingleLocalTarget::Missing(path) => path,
+                SingleLocalTarget::Symbol(path) => path,
+            }
+        } else {
+            decl.path.clone()
+        };
+        let path = self.local_path(&raw, &decl.span)?;
+        let path = match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let root = self.allowed_root().canonicalize().map_err(|error| SparError::ResolveError {
+                    message: format!("cannot resolve local module root: {error}"),
+                    hint: None,
+                    span: decl.span.clone(),
+                })?;
+                let target = path.canonicalize().map_err(|error| SparError::ResolveError {
+                    message: format!("cannot resolve local module '{}': {error}", decl.path),
+                    hint: None,
+                    span: decl.span.clone(),
+                })?;
+                if !target.starts_with(&root) {
+                    return Err(SparError::ResolveError {
+                        message: format!("local module '{}' escapes its source directory", raw),
+                        hint: None,
+                        span: decl.span.clone(),
+                    });
+                }
+                target
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut existing = path.as_path();
+                while !existing.exists() {
+                    existing = existing.parent().ok_or_else(|| SparError::ResolveError {
+                        message: format!("cannot resolve local module '{}'", raw), hint: None, span: decl.span.clone(),
+                    })?;
+                }
+                let root = self.allowed_root().canonicalize().map_err(|error| SparError::ResolveError {
+                    message: format!("cannot resolve local module root: {error}"), hint: None, span: decl.span.clone(),
+                })?;
+                if !existing.canonicalize().is_ok_and(|resolved| resolved.starts_with(root)) {
+                    return Err(SparError::ResolveError { message: format!("local module '{}' escapes its source directory", raw), hint: None, span: decl.span.clone() });
+                }
+                path
+            },
+            Err(error) => {
+                return Err(SparError::ResolveError {
+                    message: format!("cannot inspect local module '{}': {error}", decl.path),
+                    hint: None,
+                    span: decl.span.clone(),
+                })
+            }
+        };
+        Ok(ResolvedImportSource { path, locator: self.locator.clone() })
     }
+
+    fn single_local_target(&self, decl: &crate::ast::ImportDecl) -> Result<SingleLocalTarget, SparError> {
+        let crate::ast::ImportKind::Selective(items) = &decl.kind else { unreachable!() };
+        let requested = format!("{}/{}", decl.path, items[0].name);
+        let module = self.local_path(&requested, &decl.span)?;
+        let symbol_file = self.local_path(&decl.path, &decl.span)?;
+        let module_exists = std::fs::symlink_metadata(&module).is_ok();
+        let symbol_exists = std::fs::symlink_metadata(&symbol_file).is_ok();
+        match (module_exists, symbol_exists) {
+            (true, true) => Err(SparError::ResolveError {
+                message: format!("ambiguous local import '{}': both {} and {} exist", requested.replace('/', "::"), module.display(), symbol_file.display()),
+                hint: Some(format!("use `use mod {} as {};` for the module, or `use mod {}::{{{} }};` for the symbol", requested.replace('/', "::"), items[0].name, decl.path.replace('/', "::"), items[0].name)),
+                span: decl.span.clone(),
+            }),
+            (true, false) => Ok(SingleLocalTarget::Module(requested)),
+            (false, true) => Ok(SingleLocalTarget::Symbol(decl.path.clone())),
+            (false, false) => Ok(SingleLocalTarget::Missing(requested)),
+        }
+    }
+
+    /// Resolve the ungrouped local path/symbol ambiguity once for compiler
+    /// expansion and editor navigation. Grouped imports remain selective.
+    pub fn normalize_import(&self, decl: &crate::ast::ImportDecl) -> Result<crate::ast::ImportDecl, SparError> {
+        if !decl.path_or_symbol { return Ok(decl.clone()); }
+        match self.single_local_target(decl)? {
+            SingleLocalTarget::Module(path) => {
+                let mut module = decl.clone();
+                module.path = path;
+                module.path_or_symbol = false;
+                module.kind = crate::ast::ImportKind::Bare(None);
+                Ok(module)
+            }
+            SingleLocalTarget::Symbol(_) => Ok(decl.clone()),
+            SingleLocalTarget::Missing(path) => Err(SparError::ResolveError {
+                message: format!("cannot find local module '{}' (expected {})", path.replace('/', "::"), self.local_path(&path, &decl.span)?.display()),
+                hint: None,
+                span: decl.span.clone(),
+            }),
+        }
+    }
+
+    fn allowed_root(&self) -> &Path {
+        self.project_root.as_deref().unwrap_or(&self.module_root)
+    }
+
+    fn local_path(&self, raw: &str, span: &crate::error::Span) -> Result<PathBuf, SparError> {
+        if Path::new(raw).components().any(|component| matches!(component,
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+            return Err(SparError::ResolveError { message: format!("local module '{}' escapes its project root", raw), hint: None, span: span.clone() });
+        }
+        let (mut base, relative) = if let Some(rest) = raw.strip_prefix("app/") {
+            let root = self.project_root.as_ref().ok_or_else(|| SparError::ResolveError {
+                message: "`use mod app::...` requires a SparManifest.spar project".into(), hint: None, span: span.clone(),
+            })?;
+            (root.clone(), rest)
+        } else if let Some(rest) = raw.strip_prefix("self/") {
+            (self.base_dir.clone(), rest)
+        } else if raw.starts_with("super/") {
+            let mut rest = raw;
+            let mut base = self.base_dir.clone();
+            while let Some(next) = rest.strip_prefix("super/") {
+                base = base.parent().ok_or_else(|| SparError::ResolveError { message: "`super` escapes the project root".into(), hint: None, span: span.clone() })?.to_path_buf();
+                rest = next;
+            }
+            (base, rest)
+        } else {
+            (self.module_root.clone(), raw)
+        };
+        if relative.is_empty() || relative.split('/').any(|segment| segment.is_empty() || segment == "." || segment == "..") {
+            return Err(SparError::ResolveError { message: format!("invalid local module path '{}'", raw), hint: None, span: span.clone() });
+        }
+        base = local_module_path(&base, relative);
+        if !base.starts_with(self.allowed_root()) {
+            return Err(SparError::ResolveError { message: format!("local module '{}' escapes its project root", raw), hint: None, span: span.clone() });
+        }
+        Ok(base)
+    }
+}
+
+enum SingleLocalTarget {
+    Module(String),
+    Symbol(String),
+    Missing(String),
+}
+
+pub(crate) fn local_module_root(base: &Path) -> PathBuf {
+    for ancestor in base.ancestors() {
+        let manifest_path = ancestor.join(crate::package::metadata::PACKAGE_MANIFEST_FILE);
+        if manifest_path.is_file() {
+            if let Ok(source) = std::fs::read_to_string(&manifest_path) {
+                if let Ok(manifest) = crate::package::PackageManifest::parse(&source, &manifest_path) {
+                    return ancestor.join(manifest.entry.parent().unwrap_or_else(|| Path::new("")));
+                }
+            }
+            return ancestor.join("src");
+        }
+    }
+    base.to_path_buf()
 }
 
 fn local_module_path(base_dir: &Path, raw: &str) -> PathBuf {
     let mut path = base_dir.join(raw);
-    // Extensionless imports normally use the `.spar` convenience suffix, but
-    // an explicitly existing extensionless path is still a valid file. This
-    // matters for temporary files and generated configs whose exact path was
-    // supplied by the caller.
-    if path.extension().is_none() && !path.exists() {
+    // Source module names always address a `.spar` file; a same-named
+    // extensionless file cannot change resolution based on filesystem state.
+    if path.extension().is_none() {
         path.set_extension("spar");
     }
     path
 }
 
 /// Splice selective import targets into `program`'s own top-level items,
-/// in place, before resolve/typecheck ever run. `import "path" as alias;`
-/// and `import schema "path";` pass through untouched — they're still
+/// in place, before resolve/typecheck ever run. `use mod path as alias;`
+/// and `use mod path;` pass through untouched — they're still
 /// handled by `collect_imports` / `validate_schema_imports`.
 pub fn expand_imports(
     program: &mut Program,
     loader: &mut ImportLoader,
 ) -> Result<(), Vec<SparError>> {
-    expand_imports_inner(program, loader)
+    // The memo belongs to the outermost call only: files can change between compiles.
+    let outermost = IMPORT_DEPTH.with(|depth| {
+        depth.set(depth.get() + 1);
+        depth.get() == 1
+    });
+    if outermost {
+        IMPORT_MEMO.with(|memo| memo.borrow_mut().clear());
+    }
+    let result = expand_imports_inner(program, loader);
+    IMPORT_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    if outermost {
+        IMPORT_MEMO.with(|memo| memo.borrow_mut().clear());
+    }
+    result
 }
 
 fn expand_imports_inner(
@@ -225,15 +404,24 @@ fn expand_imports_inner(
         };
         let decl = decl.clone();
 
+        let decl = match loader.normalize_import(&decl) {
+            Ok(decl) => decl,
+            Err(error) => { errors.push(error); continue; }
+        };
+        if matches!(decl.kind, ImportKind::Bare(_)) {
+            new_items.push(TopLevelItem::Import(decl));
+            continue;
+        }
         let spliced = match &decl.kind {
             ImportKind::Aliased(_) | ImportKind::Bare(_) | ImportKind::Schema => {
                 new_items.push(item);
                 continue;
             }
-            ImportKind::Selective(requested) => splice_selective(&decl, requested, false, loader),
+            ImportKind::Selective(requested) => splice_selective(&decl, requested, false, false, loader),
             ImportKind::TypeSelective(requested) => {
-                splice_selective(&decl, requested, true, loader)
+                splice_selective(&decl, requested, true, false, loader)
             }
+            ImportKind::Wildcard => splice_selective(&decl, &[], false, true, loader),
         };
 
         match spliced {
@@ -245,7 +433,9 @@ fn expand_imports_inner(
                             TopLevelItem::Enum(decl) => decl.origin.as_ref(),
                             _ => None,
                         };
-                        if origin.is_some_and(|origin| imported_type_origins.get(name) == Some(origin)) {
+                        if origin
+                            .is_some_and(|origin| imported_type_origins.get(name) == Some(origin))
+                        {
                             continue;
                         }
                         if (name.starts_with("sparModule") || name.starts_with("SparModule"))
@@ -265,7 +455,7 @@ fn expand_imports_inner(
                             });
                             continue;
                         }
-                        if (name.starts_with("sparModule") || name.starts_with("SparModule")) {
+                        if name.starts_with("sparModule") || name.starts_with("SparModule") {
                             imported_helpers.insert(name.to_string());
                         }
                         if let Some(origin) = origin {
@@ -382,7 +572,7 @@ fn expand_imports_inner(
     }
 }
 
-/// Prepends `import pkg { ... } from "std/data";` for every `std/data`
+/// Prepends `use pkg std::data::{ ... };` for every `std/data`
 /// function the program does not already declare or import. The program's own
 /// names always win, wherever they appear, so a later `var count` at an
 /// interactive prompt never collides with the prelude.
@@ -428,6 +618,7 @@ fn add_data_prelude(program: &mut Program, declared: &HashSet<String>) {
         TopLevelItem::Import(ImportDecl {
             path: "std/data".to_string(),
             package: true,
+            path_or_symbol: false,
             kind: ImportKind::Selective(requested),
             span: crate::error::Span::dummy(),
         }),
@@ -439,6 +630,7 @@ fn top_level_name(item: &crate::ast::TopLevelItem) -> Option<&str> {
     match item {
         TopLevelItem::Var(v) => Some(&v.name),
         TopLevelItem::Struct(s) => Some(s.name.as_str()),
+        TopLevelItem::Trait(t) => Some(t.name.as_str()),
         TopLevelItem::Function(f) => Some(&f.name),
         TopLevelItem::Type(t) => Some(&t.name),
         TopLevelItem::Enum(e) => Some(&e.name),
@@ -451,6 +643,7 @@ fn top_level_span(item: &crate::ast::TopLevelItem) -> Option<crate::error::Span>
     match item {
         TopLevelItem::Var(v) => Some(v.span.clone()),
         TopLevelItem::Struct(s) => Some(s.span.clone()),
+        TopLevelItem::Trait(t) => Some(t.span.clone()),
         TopLevelItem::Function(f) => Some(f.span.clone()),
         TopLevelItem::Type(t) => Some(t.span.clone()),
         TopLevelItem::Enum(e) => Some(e.span.clone()),
@@ -471,14 +664,16 @@ fn localize_visibility(item: crate::ast::TopLevelItem) -> crate::ast::TopLevelIt
     match item {
         TopLevelItem::Var(mut v) => {
             v.exported = false;
-            v.attributes.retain(|attribute| attribute.name != "emit");
             TopLevelItem::Var(v)
         }
         TopLevelItem::Struct(mut s) => {
             s.exported = false;
             s.private = true;
-            s.attributes.retain(|attribute| attribute.name != "emit");
             TopLevelItem::Struct(s)
+        }
+        TopLevelItem::Trait(mut t) => {
+            t.exported = false;
+            TopLevelItem::Trait(t)
         }
         TopLevelItem::Function(mut f) => {
             f.is_private = true;
@@ -527,6 +722,11 @@ fn retag_top_level_span(
             s.span = span.clone();
             TopLevelItem::Struct(s)
         }
+        TopLevelItem::Trait(mut t) => {
+            t.span = span.clone();
+            t.name_span = span.clone();
+            TopLevelItem::Trait(t)
+        }
         TopLevelItem::Function(mut f) => {
             f.span = span.clone();
             f.name_span = span.clone();
@@ -564,6 +764,10 @@ fn rename_top_level_item(
         TopLevelItem::Struct(mut s) => {
             s.name = new_name.to_string();
             TopLevelItem::Struct(s)
+        }
+        TopLevelItem::Trait(mut t) => {
+            t.name = new_name.to_string();
+            TopLevelItem::Trait(t)
         }
         TopLevelItem::Function(mut f) => {
             f.name = new_name.to_string();
@@ -643,6 +847,7 @@ fn splice_selective(
     decl: &crate::ast::ImportDecl,
     requested: &[crate::ast::ImportItem],
     types_only: bool,
+    wildcard: bool,
     loader: &ImportLoader,
 ) -> Result<Vec<crate::ast::TopLevelItem>, Vec<SparError>> {
     use crate::ast::TopLevelItem;
@@ -660,66 +865,109 @@ fn splice_selective(
         }]);
     }
 
-    let src = crate::stdlib::read_module_source(&full_path).map_err(|e| {
-        vec![SparError::ResolveError {
-            message: format!("cannot read import file '{}': {}", decl.path, e),
-            hint: None,
-            span: decl.span.clone(),
-        }]
-    })?;
-
-    let file_id = crate::source_map::register(&full_path.display().to_string(), &src);
-    let tokens = crate::lexer::Lexer::new(&src).tokenize_file(file_id).map_err(|e| {
-        vec![SparError::ResolveError {
-            message: format!("import file '{}' has a lex error: {}", decl.path, e),
-            hint: None,
-            span: decl.span.clone(),
-        }]
-    })?;
-
-    let mut imported_program = crate::parser::Parser::new(tokens).parse().map_err(|e| {
-        vec![SparError::ResolveError {
-            message: format!("import file '{}' has a parse error: {}", decl.path, e),
-            hint: None,
-            span: decl.span.clone(),
-        }]
-    })?;
-
-    if crate::stdlib::is_bundled_std_path(&full_path) {
-        mark_program_trusted_native(&mut imported_program);
-    }
-
-    // The imported module's own imports (resolved from *its* directory and
-    // package scope) must be visible to the functions we splice, so expand
-    // them inside the module first. They land as private items that the
-    // dependency closure below can pull in on demand. A failure here is left
-    // for the ordinary resolver to report against the unresolved call.
-    let module_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut module_loader = ImportLoader::new(module_dir)
-        .with_bundled_packages(loader.bundled_packages.clone())
-        .with_package_command(loader.package_command.clone());
-    if let Some(locator) = &resolved.locator {
-        module_loader = module_loader.with_locator(locator.clone());
-    }
     let canonical = full_path
         .canonicalize()
         .unwrap_or_else(|_| full_path.clone());
-    let already_expanding = SPLICE_STACK.with(|stack| stack.borrow().contains(&canonical));
-    if !already_expanding {
-        SPLICE_STACK.with(|stack| stack.borrow_mut().push(canonical.clone()));
-        let _ = expand_imports_inner(&mut imported_program, &mut module_loader);
-        SPLICE_STACK.with(|stack| {
-            stack.borrow_mut().pop();
-        });
-    }
+    // Every module is read, parsed and expanded once per compile: a shared dependency (the SDK imported by
+    // every file of every package) used to be re-parsed and re-expanded for each importer.
+    let memoized = IMPORT_MEMO.with(|memo| memo.borrow().get(&canonical).cloned());
+    let mut imported_program = match memoized {
+        Some(program) => program,
+        None => {
+        let src = crate::stdlib::read_module_source(&full_path).map_err(|e| {
+            vec![SparError::ResolveError {
+                message: format!("cannot read import file '{}': {}", decl.path, e),
+                hint: None,
+                span: decl.span.clone(),
+            }]
+        })?;
 
-    scope::isolate(&mut imported_program, requested, &canonical);
+        let file_id = crate::source_map::register(&full_path.display().to_string(), &src);
+        let tokens = crate::lexer::Lexer::new(&src)
+            .tokenize_file(file_id)
+            .map_err(|e| {
+                vec![SparError::ResolveError {
+                    message: format!("import file '{}' has a lex error: {}", decl.path, e),
+                    hint: None,
+                    span: decl.span.clone(),
+                }]
+            })?;
+
+        let mut imported_program = crate::parser::Parser::new(tokens).parse().map_err(|e| {
+            vec![SparError::ResolveError {
+                message: format!("import file '{}' has a parse error: {}", decl.path, e),
+                hint: None,
+                span: decl.span.clone(),
+            }]
+        })?;
+        crate::attributes::filter_cfg(&mut imported_program, loader.target_triple.as_deref())?;
+
+        if crate::stdlib::is_bundled_std_path(&full_path) {
+            mark_program_trusted_native(&mut imported_program);
+        }
+
+        // The imported module's own imports (resolved from *its* directory and
+        // package scope) must be visible to the functions we splice, so expand
+        // them inside the module first. They land as private items that the
+        // dependency closure below can pull in on demand. A failure here is left
+        // for the ordinary resolver to report against the unresolved call.
+        let module_dir = full_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut module_loader = ImportLoader::new(module_dir)
+            .with_target_triple(loader.target_triple.clone())
+            .with_bundled_packages(loader.bundled_packages.clone())
+            .with_package_command(loader.package_command.clone());
+        if !decl.package { module_loader.module_root = loader.module_root.clone(); }
+        if let Some(locator) = &resolved.locator {
+            module_loader = module_loader.with_locator(locator.clone());
+        }
+        let already_expanding = SPLICE_STACK.with(|stack| stack.borrow().contains(&canonical));
+        if !already_expanding {
+            SPLICE_STACK.with(|stack| stack.borrow_mut().push(canonical.clone()));
+            let _ = expand_imports_inner(&mut imported_program, &mut module_loader);
+            SPLICE_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+            if !already_expanding {
+                IMPORT_MEMO.with(|memo| memo.borrow_mut().insert(canonical.clone(), imported_program.clone()));
+            }
+            imported_program
+        }
+    };
+
+    let wildcard_items = if wildcard {
+        imported_program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TopLevelItem::Var(decl) if decl.exported => Some(decl.name.as_str()),
+                TopLevelItem::Struct(decl) if decl.exported => Some(decl.name.as_str()),
+                TopLevelItem::Trait(decl) if decl.exported => Some(decl.name.as_str()),
+                TopLevelItem::Function(decl) if !decl.is_private => Some(decl.name.as_str()),
+                TopLevelItem::Type(decl) if decl.exported => Some(decl.name.as_str()),
+                TopLevelItem::Enum(decl) if decl.exported => Some(decl.name.as_str()),
+                TopLevelItem::FunctionGroup(decl) if !decl.is_private => Some(decl.name.as_str()),
+                _ => None,
+            })
+            .map(|name| crate::ast::ImportItem {
+                name: name.to_string(),
+                name_span: decl.span.clone(),
+                alias: None,
+                span: decl.span.clone(),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let requested = if wildcard { &wildcard_items } else { requested };
+    scope::isolate(&mut imported_program, requested, &canonical, decl.package);
     let mut available: Vec<(&str, &TopLevelItem)> = imported_program
         .items
         .iter()
         .filter_map(|it| match it {
             TopLevelItem::Var(v) if v.exported => Some((v.name.as_str(), it)),
             TopLevelItem::Struct(s) if s.exported => Some((s.name.as_str(), it)),
+            TopLevelItem::Trait(t) if t.exported => Some((t.name.as_str(), it)),
             TopLevelItem::Function(f) if !f.is_private => Some((f.name.as_str(), it)),
             TopLevelItem::Type(t) if t.exported => Some((t.name.as_str(), it)),
             TopLevelItem::Enum(e) if e.exported => Some((e.name.as_str(), it)),
@@ -790,6 +1038,7 @@ fn splice_selective(
         let name = match item {
             TopLevelItem::Struct(decl) => &decl.name,
             TopLevelItem::Enum(decl) => &decl.name,
+            TopLevelItem::Trait(decl) => &decl.name,
             _ => continue,
         };
         if name.starts_with("SparModule")
@@ -962,6 +1211,7 @@ fn splice_selective(
                             "Map"
                                 | "Option"
                                 | "Result"
+                                | "ShellResult"
                                 | "Promise"
                                 | "Table"
                                 | "Stream"
@@ -1052,6 +1302,7 @@ fn splice_selective(
                 TopLevelItem::Var(decl) => decl.name == name,
                 TopLevelItem::Function(decl) => decl.name == name,
                 TopLevelItem::Struct(decl) => decl.name == name,
+                TopLevelItem::Trait(decl) => decl.name == name,
                 TopLevelItem::Enum(decl) => decl.name == name,
                 _ => false,
             }) {
@@ -1081,6 +1332,9 @@ fn splice_selective(
 }
 
 thread_local! {
+    /// Parsed and import-expanded modules of the compile in progress, keyed by canonical path.
+    static IMPORT_MEMO: std::cell::RefCell<HashMap<PathBuf, Program>> = std::cell::RefCell::new(HashMap::new());
+    static IMPORT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Modules whose own imports are currently being expanded for a
     /// selective splice; guards against import cycles between modules.
     static SPLICE_STACK: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1142,6 +1396,12 @@ fn collect_calls_in_items(items: &[crate::ast::ObjectItem], out: &mut HashSet<St
 fn collect_calls_in_expr(expr: &crate::ast::Expr, out: &mut HashSet<String>) {
     use crate::ast::{Expr, StringPart};
     match expr {
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_calls_in_expr(scrutinee, out);
+            for arm in arms {
+                collect_calls_in_expr(&arm.body, out);
+            }
+        }
         Expr::Call { name, args, .. } => {
             out.insert(name.clone());
             for argument in args {
@@ -1307,6 +1567,8 @@ fn collect_spar_type_refs(ty: &crate::ast::SparType, out: &mut Vec<String>) {
         SparType::Any
         | SparType::Str
         | SparType::Int
+        | SparType::UInt
+        | SparType::Fixed(_)
         | SparType::Float
         | SparType::Bool
         | SparType::InlineRecord
@@ -1455,7 +1717,7 @@ pub fn collect_imports(
                         loader.package_command
                     )
                 } else {
-                    "check the module path; `.spar` is optional and paths are relative to the current file".into()
+                    "check the module path; `use mod name` resolves the source-relative `name.spar` file".into()
                 }),
                 span: decl.span.clone(),
             });
@@ -1499,6 +1761,25 @@ pub fn collect_imports(
                 continue;
             }
         };
+        if let Err(mut cfg_errors) = crate::attributes::filter_cfg(
+            &mut imported_program,
+            loader.target_triple.as_deref(),
+        ) {
+            errors.append(&mut cfg_errors);
+            continue;
+        }
+
+        let mut stack = vec![full_path.canonicalize().unwrap_or_else(|_| full_path.clone())];
+        let mut import_loader = ImportLoader::new(full_path.parent().expect("imported module has parent"));
+        import_loader.target_triple = loader.target_triple.clone();
+        if !decl.package { import_loader.module_root = loader.module_root.clone(); }
+        import_loader.locator = import_locator.clone();
+        import_loader.bundled_packages = loader.bundled_packages.clone();
+        import_loader.package_command = loader.package_command.clone();
+        if let Err(error) = validate_import_graph(&imported_program, &import_loader, &mut stack, &mut HashSet::new()) {
+            errors.push(error);
+            continue;
+        }
 
         if crate::stdlib::is_bundled_std_path(&full_path) {
             mark_program_trusted_native(&mut imported_program);
@@ -1507,6 +1788,7 @@ pub fn collect_imports(
         // Collect exported symbol names
         let mut exports = HashSet::new();
         let mut functions = HashMap::new();
+        let mut structs = HashMap::new();
         for item in &imported_program.items {
             match item {
                 TopLevelItem::Var(v) if v.exported => {
@@ -1514,6 +1796,10 @@ pub fn collect_imports(
                 }
                 TopLevelItem::Struct(s) if s.exported => {
                     exports.insert(s.name.clone());
+                    structs.insert(s.name.clone(), s.clone());
+                }
+                TopLevelItem::Trait(t) if t.exported => {
+                    exports.insert(t.name.clone());
                 }
                 TopLevelItem::Function(f) if !f.is_private => {
                     exports.insert(f.name.clone());
@@ -1535,7 +1821,13 @@ pub fn collect_imports(
                 path: decl.path.clone(),
                 exports,
                 functions,
+                structs,
                 resolved_path: full_path.clone(),
+                module_root: if decl.package {
+                    local_module_root(full_path.parent().expect("imported module has parent"))
+                } else {
+                    loader.module_root.clone()
+                },
                 locator: import_locator,
             },
         );
@@ -1546,6 +1838,54 @@ pub fn collect_imports(
     } else {
         Err(errors)
     }
+}
+
+/// Validate namespace imports that are otherwise only read one level deep by
+/// `collect_imports`. This also catches cycles before runtime module loading.
+fn validate_import_graph(
+    program: &Program,
+    loader: &ImportLoader,
+    stack: &mut Vec<PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), SparError> {
+    for item in &program.items {
+        let crate::ast::TopLevelItem::Import(decl) = item else { continue };
+        let resolved = loader.resolve_import(decl)?;
+        let path = resolved.path.canonicalize().map_err(|error| SparError::ResolveError {
+            message: format!("cannot resolve imported module '{}': {error}", decl.path),
+            hint: None,
+            span: decl.span.clone(),
+        })?;
+        if let Some(cycle) = crate::depgraph::find_cycle_in_stack(stack, &path) {
+            return Err(SparError::ResolveError {
+                message: format!("import cycle detected: {}", cycle.iter().map(|part| part.display().to_string()).collect::<Vec<_>>().join(" -> ")),
+                hint: None,
+                span: decl.span.clone(),
+            });
+        }
+        if !visited.insert(path.clone()) { continue; }
+        let source = crate::stdlib::read_module_source(&path).map_err(|error| SparError::ResolveError {
+            message: format!("cannot read imported module '{}': {error}", decl.path),
+            hint: None,
+            span: decl.span.clone(),
+        })?;
+        let file_id = crate::source_map::register(&path.display().to_string(), &source);
+        let tokens = crate::Lexer::new(&source).tokenize_file(file_id)?;
+        let mut child = crate::Parser::new(tokens).parse()?;
+        crate::attributes::filter_cfg(&mut child, loader.target_triple.as_deref())
+            .map_err(|errors| errors.into_iter().next().expect("cfg errors are nonempty"))?;
+        let mut child_loader = ImportLoader::new(path.parent().expect("canonical module has parent"));
+        child_loader.target_triple = loader.target_triple.clone();
+        if !decl.package { child_loader.module_root = loader.module_root.clone(); }
+        child_loader.locator = resolved.locator;
+        child_loader.bundled_packages = loader.bundled_packages.clone();
+        child_loader.package_command = loader.package_command.clone();
+        stack.push(path);
+        let result = validate_import_graph(&child, &child_loader, stack, visited);
+        stack.pop();
+        result?;
+    }
+    Ok(())
 }
 
 fn type_fields_to_schema_fields(
@@ -1693,15 +2033,25 @@ pub fn validate_schema_imports(
         let TopLevelItem::Import(decl) = item else {
             continue;
         };
-        if !matches!(decl.kind, crate::ast::ImportKind::Schema) {
+        let explicit_schema = matches!(decl.kind, crate::ast::ImportKind::Schema);
+        if decl.package || (!explicit_schema && !matches!(decl.kind, crate::ast::ImportKind::Bare(_))) {
             continue;
         }
 
         // Resolve and load the schema file
-        let full_path = local_module_path(base_dir, &decl.path);
+        let full_path = match ImportLoader::new(base_dir).resolve_import(decl) {
+            Ok(source) => source.path,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let schema_src = match crate::stdlib::read_module_source(&full_path) {
             Ok(s) => s,
             Err(e) => {
+                if !explicit_schema {
+                    continue; // ordinary module errors belong to the import loader
+                }
                 errors.push(SparError::SchemaError {
                     message: format!("cannot read schema file '{}': {}", decl.path, e),
                     span: decl.span.clone(),
@@ -1712,16 +2062,17 @@ pub fn validate_schema_imports(
 
         let schema_file_id =
             crate::source_map::register(&full_path.display().to_string(), &schema_src);
-        let schema_tokens = match crate::lexer::Lexer::new(&schema_src).tokenize_file(schema_file_id) {
-            Ok(t) => t,
-            Err(e) => {
-                errors.push(SparError::SchemaError {
-                    message: format!("schema file '{}' has a lex error: {}", decl.path, e),
-                    span: decl.span.clone(),
-                });
-                continue;
-            }
-        };
+        let schema_tokens =
+            match crate::lexer::Lexer::new(&schema_src).tokenize_file(schema_file_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push(SparError::SchemaError {
+                        message: format!("schema file '{}' has a lex error: {}", decl.path, e),
+                        span: decl.span.clone(),
+                    });
+                    continue;
+                }
+            };
 
         let mut schema_prog = match crate::parser::Parser::new(schema_tokens).parse() {
             Ok(p) => p,
@@ -1735,6 +2086,9 @@ pub fn validate_schema_imports(
         };
 
         if !schema_prog.is_schema_file {
+            if !explicit_schema {
+                continue;
+            }
             errors.push(SparError::SchemaError {
                 message: format!(
                     "'{}' is not a schema file — declare `schema Name {{ ... }};` in it",
@@ -1981,8 +2335,10 @@ fn validate_fields(
 fn kl_type_name(ty: &crate::ast::SparType) -> String {
     match ty {
         crate::ast::SparType::Any => "Any".to_string(),
-        crate::ast::SparType::Str => "str".to_string(),
+        crate::ast::SparType::Str => "string".to_string(),
         crate::ast::SparType::Int => "int".to_string(),
+        crate::ast::SparType::UInt => "u64".to_string(),
+        crate::ast::SparType::Fixed(kind) => kind.name().to_string(),
         crate::ast::SparType::Float => "float".to_string(),
         crate::ast::SparType::Bool => "bool".to_string(),
         crate::ast::SparType::InlineRecord => "Record".to_string(),
@@ -2038,7 +2394,7 @@ mod tests {
     #[test]
     fn import_nonexistent_file_produces_error() {
         let dir = tempdir().unwrap();
-        let src = r#"import "absolutely_does_not_exist.spar" as cfg;"#;
+        let src = r#"use mod absolutely_does_not_exist as cfg;"#;
         let program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let result = collect_imports(&program, &mut loader);
@@ -2059,10 +2415,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("db.spar"),
-            r#"export var host: str = "localhost";"#,
+            r#"export var host: string = "localhost";"#,
         )
         .unwrap();
-        let src = r#"import "db.spar" as db;"#;
+        let src = r#"use mod db as db;"#;
         let program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let result = collect_imports(&program, &mut loader);
@@ -2079,10 +2435,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            r#"export var version: str = "1.0"; var internal: int = 42;"#,
+            r#"export var version: string = "1.0"; var internal: int = 42;"#,
         )
         .unwrap();
-        let src = r#"import "shared.spar" as shared;"#;
+        let src = r#"use mod shared as shared;"#;
         let program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let loaded = collect_imports(&program, &mut loader).unwrap();
@@ -2109,7 +2465,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let src = r#"import "shared.spar" as shared;"#;
+        let src = r#"use mod shared as shared;"#;
         let program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let loaded = collect_imports(&program, &mut loader).unwrap();
@@ -2124,10 +2480,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export struct PostgresType{ image: str; };\nstruct Internal { a: int; };\n",
+            "export struct PostgresType{ image: string; };\nstruct Internal { a: int; };\n",
         )
         .unwrap();
-        let src = r#"import "shared.spar" as shared;"#;
+        let src = r#"use mod shared as shared;"#;
         let program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let loaded = collect_imports(&program, &mut loader).unwrap();
@@ -2156,7 +2512,7 @@ mod tests {
 
         // Config has [Server] (public) and private [Defaults]
         let src = concat!(
-            "import schema \"schema.spar\";\n",
+            "use mod schema;\n",
             "struct Server { port: int = 8080; };\n",
             "private struct Defaults { timeout: int = 30; };\n",
         );
@@ -2178,13 +2534,13 @@ mod tests {
         fs::write(
             dir.path().join("shared.spar"),
             concat!(
-                "export var version: str = \"1.0\";\n",
+                "export var version: string = \"1.0\";\n",
                 "export struct Server { port: int = 8080; };\n",
                 "var internal: int = 42;\n",
             ),
         )
         .unwrap();
-        let src = r#"import { version, Server } from "shared.spar";"#;
+        let src = r#"use mod shared::{ version, Server };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2218,14 +2574,14 @@ mod tests {
         fs::write(
             dir.path().join("shared.spar"),
             concat!(
-                "export var version: str = \"1.0\";\n",
+                "export var version: string = \"1.0\";\n",
                 "export struct Server { port: int = 8080; };\n",
-                "function greet() -> str { return \"hi\"; };\n",
-                "export struct PostgresType{ image: str; };\n",
+                "function greet() -> string { return \"hi\"; };\n",
+                "export struct PostgresType{ image: string; };\n",
             ),
         )
         .unwrap();
-        let src = r#"import { version, Server, greet, PostgresType } from "shared.spar";"#;
+        let src = r#"use mod shared::{ version, Server, greet, PostgresType };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2263,10 +2619,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export var greeting: str = \"hi\";\n",
+            "export var greeting: string = \"hi\";\n",
         )
         .unwrap();
-        let src = r#"import { greeting } from "shared.spar";"#;
+        let src = r#"use mod shared::{ greeting };"#;
         let mut program = parse_src(src);
         let item_span = match &program.items[0] {
             TopLevelItem::Import(d) => match &d.kind {
@@ -2301,10 +2657,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export var a: str = \"a\";\nexport var b: str = \"b\";\n",
+            "export var a: string = \"a\";\nexport var b: string = \"b\";\n",
         )
         .unwrap();
-        let src = r#"import { a, b } from "shared.spar";"#;
+        let src = r#"use mod shared::{ a, b };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2345,10 +2701,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export struct PostgresType{ image: str; };\n",
+            "export struct PostgresType{ image: string; };\n",
         )
         .unwrap();
-        let src = r#"import { PostgresType as PgType } from "shared.spar";"#;
+        let src = r#"use mod shared::{ PostgresType as PgType };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2368,7 +2724,7 @@ mod tests {
         use std::fs;
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("shared.spar"), "var internal: int = 42;\n").unwrap();
-        let src = r#"import { internal } from "shared.spar";"#;
+        let src = r#"use mod shared::{ internal };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         let err = expand_imports(&mut program, &mut loader).unwrap_err();
@@ -2382,12 +2738,12 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export var host: str = \"remote\";\n",
+            "export var host: string = \"remote\";\n",
         )
         .unwrap();
         let src = concat!(
-            "var host: str = \"local\";\n",
-            "import { host } from \"shared.spar\";\n",
+            "var host: string = \"local\";\n",
+            "use mod shared::{ host };\n",
         );
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
@@ -2404,10 +2760,10 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            "export var host: str = \"x\";\n",
+            "export var host: string = \"x\";\n",
         )
         .unwrap();
-        let src = r#"import { host } from "shared.spar";"#;
+        let src = r#"use mod shared::{ host };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).unwrap();
@@ -2426,12 +2782,12 @@ mod tests {
         fs::write(
             dir.path().join("types.spar"),
             concat!(
-                "export struct Libs{ dependencies: Option<List<str>>; };\n",
-                "export struct FlutterType{ projectName: str; packages: Option<Libs>; };\n",
+                "export struct Libs{ dependencies: Option<List<string>>; };\n",
+                "export struct FlutterType{ projectName: string; packages: Option<Libs>; };\n",
             ),
         )
         .unwrap();
-        let src = r#"import { FlutterType } from "types.spar";"#;
+        let src = r#"use mod types::{ FlutterType };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2458,12 +2814,12 @@ mod tests {
         fs::write(
             dir.path().join("compose.spar"),
             concat!(
-                "export struct PostgresType{ image: str; };\n",
+                "export struct PostgresType{ image: string; };\n",
                 "export struct Postgres { connection: PostgresType = PostgresType(image: \"postgres:16\"); };\n",
             ),
         )
         .unwrap();
-        let src = r#"import { Postgres } from "compose.spar";"#;
+        let src = r#"use mod compose::{ Postgres };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2488,12 +2844,12 @@ mod tests {
         fs::write(
             dir.path().join("compose.spar"),
             concat!(
-                "private struct ProductionEnvironment { nodeEnv: str = \"production\"; };\n",
+                "private struct ProductionEnvironment { nodeEnv: string = \"production\"; };\n",
                 "export struct Postgres { environment: ProductionEnvironment = ProductionEnvironment(); };\n",
             ),
         )
         .unwrap();
-        let src = r#"import { Postgres } from "compose.spar";"#;
+        let src = r#"use mod compose::{ Postgres };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
 
@@ -2521,7 +2877,7 @@ mod tests {
             "export enum Protocol { Http, Https };\n",
         )
         .unwrap();
-        let src = r#"import { Protocol } from "types.spar";"#;
+        let src = r#"use mod types::{ Protocol };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2549,7 +2905,7 @@ mod tests {
             "functionGroup EdgeInsect { function only() -> int { return 1; } };\n",
         )
         .unwrap();
-        let src = r#"import { EdgeInsect } from "shared.spar";"#;
+        let src = r#"use mod shared::{ EdgeInsect };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2575,11 +2931,11 @@ mod tests {
             dir.path().join("types.spar"),
             concat!(
                 "export enum RestartPolicy { Always, Never };\n",
-                "export struct Container{ name: str; restart: RestartPolicy; };\n",
+                "export struct Container{ name: string; restart: RestartPolicy; };\n",
             ),
         )
         .unwrap();
-        let src = r#"import { Container } from "types.spar";"#;
+        let src = r#"use mod types::{ Container };"#;
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2603,21 +2959,21 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("types.spar"),
-            "export struct PostgresType{ image: str; };\n",
+            "export struct PostgresType{ image: string; };\n",
         )
         .unwrap();
         fs::write(
             dir.path().join("schema.spar"),
             concat!(
                 "",
-                "import { PostgresType } from \"types.spar\";\n",
-                "schema Postgres { image: str; };\n",
+                "use mod types::{ PostgresType };\n",
+                "schema Postgres { image: string; };\n",
             ),
         )
         .unwrap();
         let src = concat!(
-            "import schema \"schema.spar\";\n",
-            "struct Postgres { image: str = \"postgres:16\"; };\n",
+            "use mod schema;\n",
+            "struct Postgres { image: string = \"postgres:16\"; };\n",
         );
         let program = parse_src(src);
         let result = validate_schema_imports(&program, dir.path());
@@ -2636,19 +2992,19 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("lib.spar"),
-            "export struct Colors { red: str = \"#ff0000\"; };\n",
+            "export struct Colors { red: string = \"#ff0000\"; };\n",
         )
         .unwrap();
         fs::write(
             dir.path().join("schema.spar"),
-            "schema Container { x: str; };\n",
+            "schema Container { x: string; };\n",
         )
         .unwrap();
         let src = concat!(
-            "import schema \"schema.spar\";\n",
-            "import { Colors } from \"lib.spar\";\n",
+            "use mod schema;\n",
+            "use mod lib::{ Colors };\n",
             "struct Container {\n",
-            "    x: str = Colors::red;\n",
+            "    x: string = Colors::red;\n",
             "};\n",
         );
         let mut program = parse_src(src);
@@ -2669,6 +3025,7 @@ mod tests {
         let mut program = Program {
             is_schema_file: true,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![
                 TopLevelItem::Type(crate::ast::TypeDecl {
@@ -2745,6 +3102,7 @@ mod tests {
         let mut program = Program {
             is_schema_file: true,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![
                 TopLevelItem::Type(crate::ast::TypeDecl {
@@ -2812,6 +3170,7 @@ mod tests {
         let mut program = Program {
             is_schema_file: true,
             load_env: None,
+            no_env: false,
             shebang: None,
             items: vec![TopLevelItem::SchemaFrom(crate::ast::SchemaFromDecl {
                 name: "Postgres".into(),
@@ -2831,21 +3190,21 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("types.spar"),
-            "export struct PostgresType{ image: str; };\n",
+            "export struct PostgresType{ image: string; };\n",
         )
         .unwrap();
         fs::write(
             dir.path().join("schema.spar"),
             concat!(
                 "",
-                "import { PostgresType } from \"types.spar\";\n",
+                "use mod types::{ PostgresType };\n",
                 "schema Postgres from PostgresType;\n",
             ),
         )
         .unwrap();
         let src = concat!(
-            "import schema \"schema.spar\";\n",
-            "struct Postgres { image: str = \"postgres:16\"; };\n",
+            "use mod schema;\n",
+            "struct Postgres { image: string = \"postgres:16\"; };\n",
         );
         let program = parse_src(src);
         let result = validate_schema_imports(&program, dir.path());
@@ -2860,7 +3219,7 @@ mod tests {
             dir.path().join("types.spar"),
             concat!(
                 "export enum RestartPolicy { Always, Never };\n",
-                "export struct ServiceType{ image: str; restart: RestartPolicy; };\n",
+                "export struct ServiceType{ image: string; restart: RestartPolicy; };\n",
             ),
         )
         .unwrap();
@@ -2868,15 +3227,15 @@ mod tests {
             dir.path().join("schema.spar"),
             concat!(
                 "",
-                "import { ServiceType } from \"types.spar\";\n",
+                "use mod types::{ ServiceType };\n",
                 "schema Service from ServiceType;\n",
             ),
         )
         .unwrap();
         let src = concat!(
-            "import schema \"schema.spar\";\n",
-            "import { RestartPolicy } from \"types.spar\";\n",
-            "struct Service { image: str = \"nginx\"; restart: RestartPolicy = RestartPolicy::Always; };\n",
+            "use mod schema;\n",
+            "use mod types::{ RestartPolicy };\n",
+            "struct Service { image: string = \"nginx\"; restart: RestartPolicy = RestartPolicy::Always; };\n",
         );
         let program = parse_src(src);
         let result = validate_schema_imports(&program, dir.path());
@@ -2889,21 +3248,21 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("types.spar"),
-            "export struct PostgresType{ image: str; port: int; };\n",
+            "export struct PostgresType{ image: string; port: int; };\n",
         )
         .unwrap();
         fs::write(
             dir.path().join("schema.spar"),
             concat!(
                 "",
-                "import { PostgresType } from \"types.spar\";\n",
+                "use mod types::{ PostgresType };\n",
                 "schema Postgres from PostgresType;\n",
             ),
         )
         .unwrap();
         let src = concat!(
-            "import schema \"schema.spar\";\n",
-            "struct Postgres { image: str = \"postgres:16\"; };\n", // missing required `port`
+            "use mod schema;\n",
+            "struct Postgres { image: string = \"postgres:16\"; };\n", // missing required `port`
         );
         let program = parse_src(src);
         let result = validate_schema_imports(&program, dir.path());
@@ -2924,7 +3283,7 @@ mod tests {
         let mut roots = crate::compiler::BundledPackageRoots::default();
         roots.register("sparsh", root.clone()).unwrap();
         let loader = ImportLoader::new(temp.path()).with_bundled_packages(roots);
-        let tokens = crate::Lexer::new(r#"import pkg { SparshConfig } from "sparsh/config";"#)
+        let tokens = crate::Lexer::new(r#"use pkg sparsh::config::{ SparshConfig };"#)
             .tokenize()
             .unwrap();
         let program = crate::Parser::new(tokens).parse().unwrap();
@@ -2947,14 +3306,14 @@ mod tests {
     }
 
     #[test]
-    fn imported_emit_marked_struct_is_not_emitted_by_the_importer() {
+    fn imported_struct_is_not_an_implicit_output_root() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("lib.spar"),
-            "#[emit]\nexport struct Shared { x: int = 1; };\n",
+            "export struct Shared { x: int = 1; };\n",
         )
         .unwrap();
-        let src = "import { Shared } from \"lib.spar\";\n#[emit]\nstruct Mine { y: int = 2; };\n";
+        let src = "use mod lib::{ Shared };\nstruct Mine { y: int = 2; };\nvar sparOutput: Record = { Mine: Mine(); };\n";
         let mut program = parse_src(src);
         let mut loader = ImportLoader::new(dir.path());
         expand_imports(&mut program, &mut loader).expect("expand must succeed");
@@ -2963,7 +3322,7 @@ mod tests {
             if let TopLevelItem::Struct(s) = item {
                 if s.name == "Shared" {
                     saw_shared = true;
-                    assert!(!s.is_emit(), "imported struct must lose #[emit]");
+                    assert!(s.private, "imported struct must remain local");
                 }
             }
         }
@@ -2979,7 +3338,7 @@ mod tests {
     > {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("s.spar"), schema_src).unwrap();
-        let program = parse_src(&format!("import schema \"s.spar\";\n{config_src}"));
+        let program = parse_src(&format!("use mod s;\n{config_src}"));
         validate_schema_imports(&program, dir.path())
     }
 
@@ -2990,8 +3349,8 @@ mod tests {
     #[test]
     fn matched_struct_is_type_checked() {
         let errors = schema_result(
-            "schema Server { host: str; port: int; };",
-            "struct Server { host: str = \"h\"; };",
+            "schema Server { host: string; port: int; };",
+            "struct Server { host: string = \"h\"; };",
         )
         .unwrap_err();
         assert!(messages(errors).iter().any(|m| m.contains("port")));
@@ -3000,8 +3359,8 @@ mod tests {
     #[test]
     fn struct_without_schema_is_ignored() {
         assert!(schema_result(
-            "schema Server { host: str; };",
-            "struct Server { host: str = \"h\"; };\nstruct Other { z: int = 1; };",
+            "schema Server { host: string; };",
+            "struct Server { host: string = \"h\"; };\nstruct Other { z: int = 1; };",
         )
         .is_ok());
     }
@@ -3009,7 +3368,7 @@ mod tests {
     #[test]
     fn missing_required_schema_struct_is_an_error() {
         let errors = schema_result(
-            "schema Server { host: str; };",
+            "schema Server { host: string; };",
             "struct Other { z: int = 1; };",
         )
         .unwrap_err();
@@ -3025,8 +3384,8 @@ mod tests {
     #[test]
     fn missing_struct_suggests_a_close_name() {
         let errors = schema_result(
-            "schema Server { host: str; };",
-            "struct Servr { host: str = \"h\"; };",
+            "schema Server { host: string; };",
+            "struct Servr { host: string = \"h\"; };",
         )
         .unwrap_err();
         assert!(messages(errors)
@@ -3037,8 +3396,8 @@ mod tests {
     #[test]
     fn distant_names_get_no_suggestion() {
         let errors = schema_result(
-            "schema Server { host: str; };",
-            "struct Database { host: str = \"h\"; };",
+            "schema Server { host: string; };",
+            "struct Database { host: string = \"h\"; };",
         )
         .unwrap_err();
         assert!(!messages(errors).join("\n").contains("did you mean"));
@@ -3052,8 +3411,8 @@ mod tests {
     #[test]
     fn private_struct_is_validated_against_its_schema() {
         let errors = schema_result(
-            "schema Server { host: str; port: int; };",
-            "private struct Server { host: str = \"h\"; };",
+            "schema Server { host: string; port: int; };",
+            "private struct Server { host: string = \"h\"; };",
         )
         .unwrap_err();
         assert!(messages(errors).iter().any(|m| m.contains("port")));
@@ -3062,10 +3421,10 @@ mod tests {
     #[test]
     fn duplicate_schema_names_across_imports_are_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.spar"), "schema Server { host: str; };").unwrap();
+        std::fs::write(dir.path().join("a.spar"), "schema Server { host: string; };").unwrap();
         std::fs::write(dir.path().join("b.spar"), "schema Server { port: int; };").unwrap();
         let program = parse_src(
-            "import schema \"a.spar\";\nimport schema \"b.spar\";\nstruct Server { host: str = \"h\"; port: int = 1; };\n",
+            "use mod a;\nuse mod b;\nstruct Server { host: string = \"h\"; port: int = 1; };\n",
         );
         let errors = validate_schema_imports(&program, dir.path()).unwrap_err();
         let joined = messages(errors).join("\n");
@@ -3074,7 +3433,7 @@ mod tests {
             "{joined}"
         );
         assert!(
-            joined.contains("a.spar") && joined.contains("b.spar"),
+            joined.contains("'a'") && joined.contains("'b'"),
             "{joined}"
         );
     }

@@ -78,6 +78,10 @@ impl BundledPackageRoots {
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
     pub base_dir: PathBuf,
+    /// Explicit compilation target triple for `#[cfg]`; defaults to the host OS.
+    pub target_triple: Option<String>,
+    /// Stable root for `use mod` paths when compiling an imported module.
+    pub module_root: Option<PathBuf>,
     /// Original source identity. Reserved metadata basenames use this to
     /// preload their compiler-owned schemas and validation rules.
     pub source_path: Option<PathBuf>,
@@ -106,12 +110,18 @@ pub struct CompileOptions {
     /// without an `import`, for every name the program does not declare or
     /// import itself. Off by default; interactive shells turn it on.
     pub data_prelude: bool,
+    /// `source_map` id stamped on every span of the source being compiled.
+    /// `0` (the default) is "the entry source"; aliased imports compile with
+    /// their own registered id so their errors name their own file.
+    pub file_id: u32,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             base_dir: PathBuf::from("."),
+            target_triple: None,
+            module_root: None,
             source_path: None,
             evaluate: true,
             allow_schema_file: true,
@@ -122,6 +132,7 @@ impl Default for CompileOptions {
             bundled_packages: BundledPackageRoots::default(),
             effect_ledger: None,
             data_prelude: false,
+            file_id: 0,
         }
     }
 }
@@ -159,6 +170,12 @@ pub struct Compilation {
     /// `program`/`symbols`/`result` and the task's bound parameter
     /// values, to render that command at run time.
     pub task_exprs: Vec<TaskExprEntry>,
+    /// Task name for each native `run{}` block, indexed by
+    /// `NativeCommand.id` — populated by `task_lowering::lower_tasks`.
+    /// Separate from `task_exprs` (which now only holds `run bash{}`
+    /// template interpolations that mention a task parameter without
+    /// being a bare reference to one).
+    pub native_task_names: Vec<String>,
     pub errors: Vec<SparError>,
 }
 
@@ -214,9 +231,13 @@ impl Compiler {
 
     fn import_loader(&self) -> ImportLoader {
         let loader = ImportLoader::new(&self.options.base_dir)
+            .with_target_triple(self.options.target_triple.clone())
             .with_bundled_packages(self.options.bundled_packages.clone())
             .with_data_prelude(self.options.data_prelude)
             .with_package_command(self.options.package_command.clone());
+        let loader = if let Some(root) = &self.options.module_root {
+            loader.with_module_root(root)
+        } else { loader };
         match &self.options.locator {
             Some(locator) => loader.with_locator(locator.clone()),
             None => loader,
@@ -231,12 +252,13 @@ impl Compiler {
             result: None,
             tasks: None,
             task_exprs: Vec::new(),
+            native_task_names: Vec::new(),
             errors: Vec::new(),
         };
 
         let lexer = Lexer::new(source);
         let shebang = lexer.shebang().map(str::to_owned);
-        let tokens = match lexer.tokenize() {
+        let tokens = match lexer.tokenize_file(self.options.file_id) {
             Ok(tokens) => tokens,
             Err(error) => {
                 compilation.errors.push(error);
@@ -256,6 +278,51 @@ impl Compiler {
             }
         };
         program.shebang = shebang;
+        if let Err(errors) = crate::attributes::filter_cfg(
+            &mut program,
+            self.options.target_triple.as_deref(),
+        ) {
+            compilation.errors.extend(errors);
+            compilation.program = Some(program);
+            return compilation;
+        }
+        // A named import can denote a loaded native module. Its functions already live in
+        // NativeRegistry, so no source file needs loading; a same-name local file wins.
+        let native_names: std::collections::HashSet<String> = self
+            .options
+            .natives
+            .signatures()
+            .into_keys()
+            .map(|(module, _)| module)
+            .collect();
+        program.items.retain(|item| {
+            let crate::ast::TopLevelItem::Import(decl) = item else {
+                return true;
+            };
+            let crate::ast::ImportKind::Bare(alias) = &decl.kind else {
+                return true;
+            };
+            if decl.package
+                || !native_names.contains(&decl.path)
+                || self
+                    .options
+                    .base_dir
+                    .join(format!("{}.spar", decl.path))
+                    .is_file()
+            {
+                return true;
+            }
+            if let Some(alias) = alias {
+                if alias != &decl.path {
+                    compilation.errors.push(SparError::ResolveError {
+                        message: format!("native module '{}' cannot be aliased yet", decl.path),
+                        hint: Some(format!("use `import {};`", decl.path)),
+                        span: decl.span.clone(),
+                    });
+                }
+            }
+            false
+        });
 
         let compiling_bundled_std = self
             .options
@@ -278,6 +345,7 @@ impl Compiler {
         }
 
         inject_exec_result_type(&mut program);
+        inject_native_types(&mut program, &self.options.natives);
 
         if let Some((path, kind)) = self
             .options
@@ -287,6 +355,12 @@ impl Compiler {
         {
             if let Err(error) = crate::package::metadata::validate_source(source, path, kind) {
                 compilation.errors.push(error);
+            }
+            if kind == crate::package::metadata::MetadataFileKind::Manifest {
+                // Package metadata is checked by its restricted AST validator.
+                // Never evaluate runtime env expressions while checking a manifest.
+                compilation.program = Some(program);
+                return compilation;
             }
             crate::package::metadata::inject_builtin_types(&mut program, kind);
         }
@@ -305,6 +379,11 @@ impl Compiler {
         let mut expand_loader = self.import_loader();
         if let Err(errors) = loader::expand_imports(&mut program, &mut expand_loader) {
             compilation.errors.extend(errors);
+        }
+        if let Err(errors) = crate::attributes::expand_derives(&mut program) {
+            compilation.errors.extend(errors);
+            compilation.program = Some(program);
+            return compilation;
         }
 
         let mut import_loader = self.import_loader();
@@ -327,16 +406,19 @@ impl Compiler {
             }
         };
 
+        let (attribute_registry, mut attribute_errors) =
+            crate::attributes::AttributeRegistry::collect_with_source(&program, Some(source));
+        attribute_errors.extend(attribute_registry.validate(&program, &symbols));
+        compilation.errors.extend(attribute_errors);
+
         symbols.top_level_await = self.interactive_expressions;
         if let Some(ty) = self.interactive_previous_type.clone() {
             symbols.globals.insert(
                 "_".into(),
                 GlobalEntry::Var {
                     ty,
-                    optional: false,
                     exported: false,
                     mutable: false,
-                    emit: false,
                     span: crate::Span::dummy(),
                 },
             );
@@ -352,6 +434,11 @@ impl Compiler {
             };
         if let Err(errors) = TypeChecker::check_with_schema(&program, &symbols, schema_bindings) {
             compilation.errors.extend(errors);
+        }
+        if program.items.iter().any(|item| matches!(item, crate::ast::TopLevelItem::Var(declaration) if matches!(declaration.ty, crate::ast::SparType::Function { .. }))) {
+            if let Err(error) = Evaluator::check_dependency_cycles(&program, &symbols) {
+                compilation.errors.push(error);
+            }
         }
 
         if self.options.evaluate && compilation.errors.is_empty() {
@@ -371,6 +458,7 @@ impl Compiler {
                         &result,
                         &self.options.base_dir,
                         &mut compilation.task_exprs,
+                        &mut compilation.native_task_names,
                     ) {
                         Ok(tasks) => compilation.tasks = tasks,
                         Err(errors) => compilation.errors.extend(errors),
@@ -387,6 +475,30 @@ impl Compiler {
     }
 }
 
+/// Declares the opaque types native modules registered (`module_add_type`) as empty structs.
+fn inject_native_types(program: &mut Program, natives: &crate::runtime::NativeRegistry) {
+    use crate::ast::{TopLevelItem, TypeDecl};
+    let span = crate::Span::new(0, 0, 1, 1);
+    for name in natives.declared_types() {
+        if program
+            .items
+            .iter()
+            .any(|i| matches!(i, TopLevelItem::Type(t) if &t.name == name))
+        {
+            continue;
+        }
+        program.items.push(TopLevelItem::Type(TypeDecl {
+            name: name.clone(),
+            name_span: span.clone(),
+            type_parameters: Vec::new(),
+            exported: false,
+            fields: Vec::new(),
+            span: span.clone(),
+            end_line: 0,
+        }));
+    }
+}
+
 pub(crate) fn inject_exec_result_type(program: &mut Program) {
     use crate::ast::{SparType, TopLevelItem, TypeDecl, TypeField, TypeFieldShape};
 
@@ -399,28 +511,24 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
         fields: vec![
             TypeField {
                 name: "success".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::Bool),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "exitCode".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::Int),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "stdout".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Int))),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "stderr".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Int))),
                 default: None,
                 span: span.clone(),
@@ -438,35 +546,33 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
         fields: vec![
             TypeField {
                 name: "code".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::Int),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "success".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::Bool),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "signal".to_string(),
-                optional: true,
-                shape: TypeFieldShape::Primitive(SparType::Int),
+                shape: TypeFieldShape::Applied {
+                    name: "Option".into(),
+                    arguments: vec![SparType::Int],
+                },
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "pid".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::Int),
                 default: None,
                 span: span.clone(),
             },
             TypeField {
                 name: "pipeline".to_string(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Named(
                     "ProcessStatus".into(),
                 )))),
@@ -483,7 +589,6 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
             "Bytes",
             vec![TypeField {
                 name: "values".into(),
-                optional: false,
                 shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Int))),
                 default: None,
                 span: span.clone(),
@@ -494,21 +599,18 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
             vec![
                 TypeField {
                     name: "code".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Int),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "success".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Bool),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "processes".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Named(
                         "ProcessStatus".into(),
                     )))),
@@ -522,14 +624,12 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
             vec![
                 TypeField {
                     name: "program".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Str),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "args".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::List(Box::new(SparType::Str))),
                     default: None,
                     span: span.clone(),
@@ -541,55 +641,70 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
             vec![
                 TypeField {
                     name: "source".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Str),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "bytes".into(),
-                    optional: false,
                     shape: TypeFieldShape::Named("Bytes".into()),
                     default: None,
                     span: span.clone(),
                 },
             ],
         ),
+        (
+            "ProcessPoll",
+            vec![
+                TypeField {
+                    name: "state".into(),
+                    shape: TypeFieldShape::Primitive(SparType::Str),
+                    default: None,
+                    span: span.clone(),
+                },
+                TypeField {
+                    name: "chunk".into(),
+                    shape: TypeFieldShape::Applied {
+                        name: "Option".into(),
+                        arguments: vec![SparType::Named("ProcessChunk".into())],
+                    },
+                    default: None,
+                    span: span.clone(),
+                },
+            ],
+        ),
         ("ProcessStream", vec![]),
+        // Opaque native-owned typed array (see native_module::NativeBuffer).
+        ("Buffer", vec![]),
         (
             "ProcessResult",
             vec![
                 TypeField {
                     name: "success".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Bool),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "exitCode".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Int),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "status".into(),
-                    optional: false,
                     shape: TypeFieldShape::Named("PipelineStatus".into()),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "stdout".into(),
-                    optional: false,
                     shape: TypeFieldShape::Named("Bytes".into()),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "stderr".into(),
-                    optional: false,
                     shape: TypeFieldShape::Named("Bytes".into()),
                     default: None,
                     span: span.clone(),
@@ -601,28 +716,24 @@ pub(crate) fn inject_exec_result_type(program: &mut Program) {
             vec![
                 TypeField {
                     name: "id".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Int),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "pid".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Int),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "processGroup".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Int),
                     default: None,
                     span: span.clone(),
                 },
                 TypeField {
                     name: "state".into(),
-                    optional: false,
                     shape: TypeFieldShape::Primitive(SparType::Str),
                     default: None,
                     span: span.clone(),
@@ -672,12 +783,16 @@ pub fn validate_entry_signature(program: &Program) -> Result<(), SparError> {
         });
     }
     if !matches!(
-        main.ret,
+        &main.ret,
         crate::ast::SparType::Int | crate::ast::SparType::Void | crate::ast::SparType::Shell
+    ) && !matches!(
+        &main.ret,
+        crate::ast::SparType::Applied { name, arguments }
+            if name == "ShellResult" && arguments.len() == 2
     ) {
         return Err(SparError::TypeError {
             message: format!(
-                "'main' must return 'int', 'void', or 'shell', found '{}'",
+                "'main' must return 'int', 'void', or 'ShellResult<T, E>', found '{}'",
                 crate::typechecker::display_type(&main.ret)
             ),
             hint: None,
@@ -713,7 +828,7 @@ mod tests {
     fn execute_entry_accepts_zero_argument_int_void_or_shell_main() {
         assert_entry_ok("function main() -> int { return 7; };");
         assert_entry_ok("function main() -> void {};");
-        assert_entry_ok("function main() -> shell { return shell { echo ok; }; };");
+        assert_entry_ok("function main() -> __shell { return __shell { echo ok; }; };");
         assert_entry_error(
             "function main(x: int) -> int { return x; };",
             "must not declare parameters",
@@ -722,7 +837,7 @@ mod tests {
 
     #[test]
     fn execute_entry_accepts_main_returning_shell() {
-        assert_entry_ok("function main() -> shell { return shell { true; }; };");
+        assert_entry_ok("function main() -> __shell { return __shell { true; }; };");
     }
 
     #[test]
@@ -734,11 +849,16 @@ mod tests {
     }
 
     #[test]
-    fn execute_entry_rejects_a_non_int_non_void_non_shell_return_type() {
+    fn execute_entry_rejects_a_non_int_non_void_non_shell_result_return_type() {
         assert_entry_error(
-            "function main() -> str { return \"ok\"; };",
-            "must return 'int', 'void', or 'shell'",
+            "function main() -> string { return \"ok\"; };",
+            "must return 'int', 'void', or 'ShellResult<T, E>'",
         );
+    }
+
+    #[test]
+    fn execute_entry_accepts_shell_result_main() {
+        assert_entry_ok("function main() -> ShellResult<int, string> { return ok(value: 0); };");
     }
 
     #[test]

@@ -2,8 +2,36 @@ pub fn is_pascal_case(name: &str) -> bool {
     matches!(name.chars().next(), Some(c) if c.is_uppercase()) && !name.contains('_')
 }
 
-pub fn is_camel_case(name: &str) -> bool {
-    matches!(name.chars().next(), Some(c) if c.is_lowercase()) && !name.contains('_')
+/// Value-level names (variables, fields, functions, params): Rust-style `snake_case` or `camelCase`.
+/// Only the first character is constrained; this keeps the rule easy to satisfy in either style.
+pub fn is_value_name(name: &str) -> bool {
+    matches!(name.chars().next(), Some(c) if c.is_lowercase())
+}
+
+/// `MAX_RETRIES`-style names, accepted for `const` declarations alongside camelCase.
+pub fn is_screaming_snake_case(name: &str) -> bool {
+    let name = strip_module_mangling(name);
+    matches!(name.chars().next(), Some(c) if c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Imports rename private declarations to `sparModule<hex><Name>` / `SparModule<hex><Name>`
+/// (see `loader_scope`). Naming rules apply to the original spelling, so look past the prefix.
+fn strip_module_mangling(mut name: &str) -> &str {
+    // A name imported through several modules is mangled once per hop.
+    while let Some(rest) = name
+        .strip_prefix("sparModule")
+        .or_else(|| name.strip_prefix("SparModule"))
+    {
+        let hex = rest.chars().take_while(|c| matches!(c, '0'..='9' | 'a'..='f')).count();
+        if hex == 0 {
+            break;
+        }
+        name = &rest[hex..];
+    }
+    name
 }
 
 pub fn to_pascal_case(name: &str) -> String {
@@ -35,8 +63,26 @@ pub fn pascal_case_hint(name: &str) -> String {
     format!("rename to '{}'", to_pascal_case(name))
 }
 
-pub fn camel_case_hint(name: &str) -> String {
-    format!("rename to '{}'", to_camel_case(name))
+pub fn to_snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if ch.is_uppercase() {
+            if prev_lower {
+                out.push('_');
+            }
+            out.extend(ch.to_lowercase());
+            prev_lower = false;
+        } else {
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn value_name_hint(name: &str) -> String {
+    format!("rename to '{}'", to_snake_case(name))
 }
 
 #[cfg(test)]
@@ -66,23 +112,23 @@ mod tests {
 
     #[test]
     fn camel_accepts_single_lowercase_word() {
-        assert!(is_camel_case("port"));
+        assert!(is_value_name("port"));
     }
     #[test]
     fn camel_accepts_multipart() {
-        assert!(is_camel_case("poolSize"));
+        assert!(is_value_name("poolSize"));
     }
     #[test]
     fn camel_rejects_uppercase_start() {
-        assert!(!is_camel_case("PoolSize"));
+        assert!(!is_value_name("PoolSize"));
     }
     #[test]
-    fn camel_rejects_snake_case() {
-        assert!(!is_camel_case("pool_size"));
+    fn value_name_accepts_snake_case() {
+        assert!(is_value_name("pool_size"));
     }
     #[test]
     fn camel_rejects_empty() {
-        assert!(!is_camel_case(""));
+        assert!(!is_value_name(""));
     }
 
     #[test]
@@ -112,11 +158,84 @@ mod tests {
     }
 
     #[test]
+    fn screaming_snake_accepts_module_mangled_names() {
+        assert!(is_screaming_snake_case("SparModuleceaf02011e9250b8DIGITS"));
+        assert!(!is_screaming_snake_case("SparModuleceaf02011e9250b8Digits"));
+        assert!(is_screaming_snake_case("SparModule43a23648dd15b01SparModuleceaf02011e9250b8DIGITS"));
+        assert!(!is_screaming_snake_case("Max_Retries"));
+    }
+    #[test]
     fn hint_pascal_suggests_renamed_form() {
         assert_eq!(pascal_case_hint("metaData"), "rename to 'MetaData'");
     }
     #[test]
     fn hint_camel_suggests_renamed_form() {
-        assert_eq!(camel_case_hint("MetaData"), "rename to 'metaData'");
+        assert_eq!(value_name_hint("MetaData"), "rename to 'meta_data'");
+        assert_eq!(to_snake_case("HTTPServer"), "httpserver");
+        assert_eq!(to_snake_case("poolSize"), "pool_size");
+    }
+}
+
+/// Reverses `loader_scope::isolate`'s mangling for display: `SparModule<hex>Name` -> `Name`,
+/// `sparModule<hex>Name` -> `name`. The mangled spelling is compiler plumbing and must never reach
+/// diagnostics, hovers or completions. Text without mangled names is returned unchanged.
+pub fn demangle(text: &str) -> String {
+    if !text.contains("arModule") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let lower = rest.starts_with("sparModule");
+        let upper = rest.starts_with("SparModule");
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if (lower || upper) && boundary {
+            let hex_start = i + "sparModule".len();
+            let mut j = hex_start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_digit() || (b'a'..=b'f').contains(&bytes[j]))
+            {
+                j += 1;
+            }
+            // The mangled name always continues with the (upper-cased) first letter of the original.
+            if j > hex_start && j < bytes.len() && bytes[j].is_ascii_uppercase() {
+                if lower {
+                    out.push(bytes[j].to_ascii_lowercase() as char);
+                } else {
+                    out.push(bytes[j] as char);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod demangle_tests {
+    use super::demangle;
+
+    #[test]
+    fn strips_mangled_prefixes() {
+        assert_eq!(
+            demangle("List<SparModulec5a597130d9698afShelve>"),
+            "List<Shelve>"
+        );
+        assert_eq!(demangle("sparModule1f2Request"), "request");
+        assert_eq!(
+            demangle("fn(a: SparModuleabcHttpClient) -> SparModuleabcHttpClient"),
+            "fn(a: HttpClient) -> HttpClient"
+        );
+        assert_eq!(
+            demangle("plain SparModule and MySparModule1aFoo"),
+            "plain SparModule and MySparModule1aFoo"
+        );
+        assert_eq!(demangle("héllo"), "héllo");
     }
 }

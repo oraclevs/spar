@@ -1,0 +1,104 @@
+// Direct execution of one program. Arguments never pass through a shell.
+export struct CommandStage {
+    code: int = 0;
+    success: bool = false;
+    signal: Option<int>;
+    pid: int = 0;
+};
+
+export struct CommandOutput {
+    stdout: string = "";
+    stderr: string = "";
+    exitCode: Option<int>;
+    success: bool = false;
+    durationMs: int = 0;
+    stages: [CommandStage] = [];
+};
+
+export struct CommandSpec {
+    program: string;
+    args: [string] = [];
+};
+
+export struct CommandError {
+    message: string = "";
+    kind: string = "";
+    exitCode: Option<int>;
+    stdout: string = "";
+    stderr: string = "";
+    durationMs: int = 0;
+};
+
+fn run(
+    program: string,
+    args: [string] = [],
+    stdin: string = "null",
+    input: string = "",
+    stdinFile: string = "",
+    stdout: string = "capture",
+    stderr: string = "capture",
+    stdoutFile: string = "",
+    stderrFile: string = "",
+    stdoutAppend: bool = false,
+    stderrAppend: bool = false,
+    check: bool = true,
+    cwd: string = "",
+    env: Map<string, string> = {},
+    unsetEnv: [string] = [],
+    clearEnv: bool = false,
+    timeoutMs: int = 0,
+    maxOutputBytes: int = 4194304,
+) -> ShellResult<CommandOutput, CommandError> {
+    return nativeCommand::run(
+        program: program, args: args, stdin: stdin, input: input,
+        stdinFile: stdinFile, stdout: stdout, stderr: stderr,
+        stdoutFile: stdoutFile, stderrFile: stderrFile,
+        stdoutAppend: stdoutAppend, stderrAppend: stderrAppend,
+        check: check, cwd: cwd, env: env, unsetEnv: unsetEnv,
+        clearEnv: clearEnv, timeoutMs: timeoutMs,
+        maxOutputBytes: maxOutputBytes,
+    );
+};
+
+// Runs every step at the same time (one thread each) and returns the results in input order.
+// Blocks until all finish, so ordinary functions can fan out without async/await.
+fn runAll(
+    steps: [CommandSpec], check: bool = true, cwd: string = "",
+    env: Map<string, string> = {}, clearEnv: bool = false,
+    timeoutMs: int = 0, maxOutputBytes: int = 4194304,
+) -> [ShellResult<CommandOutput, CommandError>] {
+    return nativeCommand::runAll(steps: steps, check: check, cwd: cwd,
+        env: env, clearEnv: clearEnv, timeoutMs: timeoutMs,
+        maxOutputBytes: maxOutputBytes);
+};
+
+fn runLine(
+    line: string, check: bool = true, cwd: string = "",
+    env: Map<string, string> = {}, clearEnv: bool = false,
+    timeoutMs: int = 0, maxOutputBytes: int = 4194304,
+) -> ShellResult<CommandOutput, CommandError> {
+    return nativeCommand::runLine(line: line, check: check, cwd: cwd,
+        env: env, clearEnv: clearEnv, timeoutMs: timeoutMs,
+        maxOutputBytes: maxOutputBytes);
+};
+
+fn pipeline(
+    steps: [CommandSpec], check: bool = true, cwd: string = "",
+    env: Map<string, string> = {}, clearEnv: bool = false,
+    timeoutMs: int = 0, maxOutputBytes: int = 4194304, input: string = "",
+    stdout: string = "capture", stderr: string = "capture",
+) -> ShellResult<CommandOutput, CommandError> {
+    return nativeCommand::pipeline(steps: steps, check: check, cwd: cwd,
+        env: env, clearEnv: clearEnv, timeoutMs: timeoutMs,
+        maxOutputBytes: maxOutputBytes, input: input,
+        stdout: stdout, stderr: stderr);
+};
+
+fn spawn(
+    program: string, args: [string] = [], cwd: string = "",
+    env: Map<string, string> = {}, clearEnv: bool = false,
+    writableStdin: bool = false,
+) -> ShellResult<ProcessStream, CommandError> {
+    return nativeCommand::spawn(program: program, args: args, cwd: cwd,
+        env: env, clearEnv: clearEnv, writableStdin: writableStdin);
+};

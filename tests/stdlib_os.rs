@@ -10,13 +10,13 @@ fn fs_path_env_and_time_modules_execute_against_runtime_context() {
     let program = engine
         .compile_source(
             r#"
-            import pkg { writeText, appendText, readText, exists, metadata } from "std/fs";
-            import pkg { join } from "std/path";
-            import pkg { set, get, has } from "std/env";
-            import pkg { nowMillis } from "std/time";
+            use pkg std::fs::{ writeText, appendText, readText, exists, metadata };
+            use pkg std::path::{ join };
+            use pkg std::env::{ set, get, has };
+            use pkg std::time::{ nowMillis };
 
             function main() -> int {
-                var file: str = join(left: ".", right: "hello.txt");
+                var file: string = join(left: ".", right: "hello.txt");
                 writeText(path: file, content: "hello");
                 appendText(path: file, content: " spar");
                 if !exists(path: file) { return 1; }
@@ -49,9 +49,9 @@ fn time_module_formats_parses_and_measures_elapsed_millis() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { formatIso8601, parseIso8601, elapsedMillis } from "std/time";
+            use pkg std::time::{ formatIso8601, parseIso8601, elapsedMillis };
             function main() -> int {
-                var stamp: str = formatIso8601(millis: 0);
+                var stamp: string = formatIso8601(millis: 0);
                 if stamp != "1970-01-01T00:00:00.000Z" { return 1; }
                 if parseIso8601(value: "2000-02-29T12:34:56.789Z") != 951827696789 { return 2; }
                 if formatIso8601(millis: 951827696789) != "2000-02-29T12:34:56.789Z" { return 3; }
@@ -69,7 +69,7 @@ fn time_module_rejects_invalid_iso_timestamp() {
     let errors = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { parseIso8601 } from "std/time";
+            use pkg std::time::{ parseIso8601 };
             function main() -> int {
                 return parseIso8601(value: "2026-02-30T00:00:00.000Z");
             };
@@ -86,7 +86,7 @@ fn random_module_returns_values_in_requested_range() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { randomInt } from "std/random";
+            use pkg std::random::{ randomInt };
             function main() -> int {
                 var value: int = randomInt(min: 10, max: 20);
                 if value < 10 || value > 20 { return 1; }
@@ -103,7 +103,7 @@ fn random_choose_selects_from_non_empty_list() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { choose } from "std/random";
+            use pkg std::random::{ choose };
             function main() -> int {
                 var picked: int = choose<int>(values: [11, 22, 33]);
                 if picked == 11 || picked == 22 || picked == 33 { return 0; }
@@ -120,7 +120,7 @@ fn random_choose_rejects_empty_list() {
     let errors = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { choose } from "std/random";
+            use pkg std::random::{ choose };
             function main() -> int {
                 var values: [int] = [];
                 return choose<int>(values: values);
@@ -139,7 +139,7 @@ fn imported_function_shares_runtime_environment_with_caller() {
     std::fs::write(
         temp.path().join("helper.spar"),
         r#"
-        import pkg { set } from "std/env";
+        use pkg std::env::{ set };
         function configure() -> void {
             set(name: "SPAR_IMPORTED_CONTEXT_TEST", value: "shared");
             return;
@@ -155,8 +155,8 @@ fn imported_function_shares_runtime_environment_with_caller() {
     let program = engine
         .compile_source(
             r#"
-            import "./helper" as helper;
-            import pkg { get } from "std/env";
+            use mod helper as helper;
+            use pkg std::env::{ get };
 
             function main() -> int {
                 helper::configure();

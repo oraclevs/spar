@@ -1,8 +1,10 @@
 pub mod ast;
+pub mod attributes;
 pub(crate) mod async_runtime;
 pub mod command;
 pub mod compiled;
 pub mod compiler;
+pub mod constants;
 pub mod de;
 pub mod depgraph;
 pub mod dotenv;
@@ -12,18 +14,29 @@ pub mod error;
 pub mod evaluator;
 pub mod formatter;
 pub mod host;
+pub mod intel;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod jit;
 pub mod lexer;
 pub mod loader;
 pub(crate) mod lowerer;
 pub mod naming;
+pub mod numeric;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_module;
 pub mod package;
 pub mod parser;
+mod recursion;
 pub mod renderer;
+pub mod repl_split;
 pub mod resolver;
 pub mod runner;
 pub(crate) mod runtime;
+pub mod runtime_config;
+pub mod semantics;
 pub mod session;
 mod shell_lang;
+pub mod source_map;
 pub(crate) mod stdlib;
 pub mod structured_codec;
 pub mod structured_input;
@@ -32,6 +45,7 @@ pub mod task_lowering;
 pub mod tests;
 pub mod token;
 pub mod typechecker;
+pub(crate) mod vm;
 
 pub use ast::Program;
 pub use command::parse_shell_plan;
@@ -40,7 +54,8 @@ pub use compiler::{Compilation, CompileOptions, Compiler};
 pub use de::{from_eval, from_str, SparDeserError};
 pub use emit::{emit_to_json, emit_to_toml, emit_to_yaml, EmitFormat};
 pub use engine::{Engine, ExecutionOutcome};
-pub use error::{Span, SparError};
+pub use runtime::PreparedRuntime;
+pub use error::{FrameLine, Span, SparError, StackFrame, StackTrace};
 pub use evaluator::{
     execute_shell_plan, execute_shell_plan_with_options, ConfigValue, EvalResult, Evaluator,
     PromiseHandle, ShellPlanOutcome,
@@ -51,10 +66,13 @@ pub use parser::Parser;
 pub use renderer::ErrorRenderer;
 pub use resolver::{Resolver, SymbolTable};
 pub use runtime::{
-    NativeExecutionKind, NativeFunction, NativeFunctionId, NativeMethod, NativeMethodId,
-    NativeMethodSignature, NativeRegistry, ResourceId, RuntimeContext, RuntimeInput, RuntimeOutput,
-    Schema, SchemaField, SchemaInferenceError, SchemaType, StreamResource, StreamState, TableValue,
-    Value,
+    ErrBox, ErrorValue, NativeExecutionKind, NativeFunction, NativeFunctionId, NativeMethod,
+    NativeMethodId, NativeMethodSignature, NativeRegistry, ReceiverMode, Record, ResourceId,
+    RuntimeContext, RuntimeInput, RuntimeOutput, Schema, SchemaField, SchemaInferenceError,
+    SchemaType, Shared, StreamResource, StreamState, TableValue, Value,
+};
+pub use semantics::{
+    SemanticCallable, SemanticField, SemanticMethod, SemanticParameter, SemanticSnapshot,
 };
 pub use session::{
     input_completeness, InputCompleteness, InteractiveEvalResult, InteractivePresentation,

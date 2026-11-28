@@ -1,7 +1,6 @@
-#[emit]
-export var name: str = "spar";
+export var name: string = "spar";
 
-#[emit]
 struct Server {
     port: int = 8080;
 };
+var sparOutput: Record = { name: name; Server: Server(); };

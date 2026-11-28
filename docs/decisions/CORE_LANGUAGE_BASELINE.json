@@ -1,0 +1,76 @@
+{
+  "spar": {
+    "revision": "5a756d91c117f1d8fbde98daf56beeaa0322af14",
+    "branch": "feat/native-abi",
+    "status_porcelain_v1": "M Cargo.lock\n M Cargo.toml\n M src/ast.rs\n M src/async_runtime.rs\n M src/command.rs\n M src/compiled.rs\n M src/compiler.rs\n M src/constants.rs\n M src/de.rs\n M src/depgraph.rs\n M src/emit.rs\n M src/engine.rs\n M src/error.rs\n M src/evaluator.rs\n M src/formatter.rs\n M src/host.rs\n M src/intel/chain.rs\n M src/intel/cursor.rs\n M src/intel/exports.rs\n M src/intel/member.rs\n M src/intel/mod.rs\n M src/intel/repair.rs\n M src/intel/scope.rs\n M src/intel/signature.rs\n M src/lexer.rs\n M src/lib.rs\n M src/loader.rs\n M src/loader_scope.rs\n M src/lowerer.rs\n M src/main.rs\n M src/naming.rs\n M src/native_module/loader.rs\n M src/package/app.rs\n M src/package/locator.rs\n M src/package/lockfile.rs\n M src/package/native.rs\n M src/package/store.rs\n M src/parser.rs\n M src/renderer.rs\n M src/repl_split.rs\n M src/resolver.rs\n M src/runtime.rs\n M src/runtime/bytecode.rs\n M src/runtime/native.rs\n M src/runtime/record.rs\n M src/runtime/scheduler.rs\n M src/runtime/schema.rs\n M src/runtime/value.rs\n M src/runtime_config.rs\n M src/semantics.rs\n M src/session.rs\n M src/shell_lang.rs\n M src/source_map.rs\n M src/stdlib/bundle.rs\n M src/stdlib/core.rs\n M src/stdlib/data.rs\n M src/stdlib/mod.rs\n M src/stdlib/process.rs\n M src/stdlib/support.rs\n M src/stdlib/text.rs\n M src/structured_codec.rs\n M src/task_lowering.rs\n M src/tests/evaluator_tests.rs\n M src/tests/parser_tests.rs\n M src/tests/resolver_tests.rs\n M src/tests/runtime_tests.rs\n M src/tests/typechecker_tests.rs\n M src/tests/vm_tests.rs\n M src/token.rs\n M src/typechecker.rs\n M src/vm.rs\n M tests/acceptance_plan1.rs\n M tests/compiler_facade.rs\n M tests/conformance_corpus.rs\n M tests/const_decl.rs\n M tests/core_collections.rs\n M tests/core_rehabilitation_acceptance.rs\n M tests/error_locations.rs\n M tests/http_client.rs\n M tests/modulo.rs\n M tests/mutable_native_methods.rs\n M tests/native_module.rs\n M tests/native_tcp.rs\n M tests/package_imports.rs\n M tests/run_app.rs\n M tests/runtime_regressions.rs\n M tests/shell_args.rs\n M tests/stdlib_http.rs\n M tests/structured_codecs.rs\n M tests/task_cli.rs\n M tests/typed_json.rs\n M tests/unified_struct_imports.rs\n M tests/value_rendering.rs\n M tests/while_loop.rs\n?? src/runtime/value_cache.rs\n?? src/stdlib/command.rs\n?? stdlib/src/command.spar\n?? tests/payload_enums.rs\n?? tests/prepared_runtime.rs\n?? tests/stdlib_command.rs\n?? tests/stdlib_command_phase2.rs"
+  },
+  "spar-command": {
+    "revision": "735dfa129ad98f0d2189a774b31f65530376febe",
+    "branch": "main",
+    "status_porcelain_v1": ""
+  },
+  "spar-process": {
+    "revision": "b04c4d55eb03aff5a9ba478e5aa8affb52d133c3",
+    "branch": "main",
+    "status_porcelain_v1": "M src/exec.rs\n M src/lib.rs\n M src/stream.rs\n M tests/streaming_output.rs\n?? src/direct.rs"
+  },
+  "sparsh": {
+    "revision": "468f09b175d93590c12c34dc9c67a406665769cd",
+    "branch": "work/unified-structs-atlas",
+    "status_porcelain_v1": "M crates/sparsh-core/src/completion.rs\n M crates/sparsh-core/src/config.rs\n M crates/sparsh-core/src/help_pages.rs\n M crates/sparsh-core/src/native_prompt.rs\n M crates/sparsh-core/src/session.rs\n M crates/sparsh-core/src/watchdog.rs\n M crates/sparsh-ui/src/editor.rs\n M crates/sparsh-ui/src/native_prompt.rs\n M crates/sparsh-ui/src/prompt.rs\n M crates/sparsh-ui/src/prompt_cmd.rs\n M examples/sparsh-types.spar\n M src/main.rs\n M tests/prompt_noninteractive.rs"
+  },
+  "spar-ls": {
+    "revision": "654b247e31e1f2a2b05e0069c68d5dfc25d38462",
+    "branch": "work/unified-structs-atlas",
+    "status_porcelain_v1": "M Cargo.lock\n M src/hover.rs\n M src/member_completion.rs\n M src/references.rs\n M src/rename.rs\n M src/semantic_tokens.rs\n M src/symbols.rs\n M src/workspace_index.rs"
+  },
+  "spar-wasm": {
+    "revision": "734e41722a15d773dbd46b6adc40779fdc8eefe9",
+    "branch": "work/unified-structs-atlas",
+    "status_porcelain_v1": ""
+  },
+  "spar-native": {
+    "revision": "46bd215ed37a06819f64b5fdfa8c8b14a458ded5",
+    "branch": "main",
+    "status_porcelain_v1": "M src/lib.rs"
+  },
+  "spar-native-sys": {
+    "revision": "273753d18a21e729f4b7df229899e7250d38aa77",
+    "branch": "main",
+    "status_porcelain_v1": "M docs/native-api/abi-v1.md\n M docs/native-api/guide.md\n M include/spar_native.h"
+  },
+  "spar-native-macros": {
+    "revision": "a99c31941860675d4456624a9ec1fbcfb55de940",
+    "branch": "main",
+    "status_porcelain_v1": "M src/lib.rs"
+  },
+  "spar-libraries": {
+    "revision": "a18014981fadabcdf078a6aee15118957dacde39",
+    "branch": "main",
+    "status_porcelain_v1": ""
+  },
+  "editors/tree-sitter-spar": {
+    "revision": "9c5abce15c590a09fdd3c449873ae287e467b7a8",
+    "branch": "work/unified-structs-atlas",
+    "status_porcelain_v1": ""
+  },
+  "editors/vscode-spar": {
+    "revision": "a19243115214ce5aa7ac1e42e5c81625b0cd8667",
+    "branch": "work/unified-structs-atlas",
+    "status_porcelain_v1": "?? vscode-spar-0.6.4.zip"
+  },
+  "site": {
+    "revision": "653276aeba96ec6579eb3dbc5e9ed8cc92bdb0af",
+    "branch": "main",
+    "status_porcelain_v1": ""
+  },
+  "spar-docs": {
+    "revision": null,
+    "branch": null,
+    "status_porcelain_v1": null
+  },
+  "toolchain": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)"
+  }
+}

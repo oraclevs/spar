@@ -1,43 +1,148 @@
-function isStdoutTty() -> bool {
+fn isStdinTty() -> bool {
+    return nativeTerminal::isStdinTty();
+};
+
+fn supportsColor() -> bool {
+    return nativeTerminal::supportsColor();
+};
+
+fn isStdoutTty() -> bool {
     return nativeTerminal::isStdoutTty();
 };
 
-function isStderrTty() -> bool {
+fn isStderrTty() -> bool {
     return nativeTerminal::isStderrTty();
 };
 
-function width() -> int {
+fn width() -> int {
     return nativeTerminal::width();
 };
 
-function height() -> int {
+fn height() -> int {
     return nativeTerminal::height();
 };
 
-function bold(text: str) -> str {
+fn bold(text: string) -> string {
     return nativeTerminal::style(code: 1, text: text);
 };
 
-function red(text: str) -> str {
+fn red(text: string) -> string {
     return nativeTerminal::style(code: 31, text: text);
 };
 
-function green(text: str) -> str {
+fn green(text: string) -> string {
     return nativeTerminal::style(code: 32, text: text);
 };
 
-function yellow(text: str) -> str {
+fn yellow(text: string) -> string {
     return nativeTerminal::style(code: 33, text: text);
 };
 
-function blue(text: str) -> str {
+fn blue(text: string) -> string {
     return nativeTerminal::style(code: 34, text: text);
 };
 
-function clearScreen() -> str {
+fn clearScreen() -> string {
     return nativeTerminal::clearScreen();
 };
 
-function moveCursor(row: int, column: int) -> str {
+fn moveCursor(row: int, column: int) -> string {
     return nativeTerminal::moveCursor(row: row, column: column);
+};
+
+fn dim(text: string) -> string {
+    return nativeTerminal::style(code: 2, text: text);
+};
+
+fn underline(text: string) -> string {
+    return nativeTerminal::style(code: 4, text: text);
+};
+
+fn cyan(text: string) -> string {
+    return nativeTerminal::style(code: 36, text: text);
+};
+
+fn magenta(text: string) -> string {
+    return nativeTerminal::style(code: 35, text: text);
+};
+
+fn reset() -> string {
+    return nativeTerminal::reset();
+};
+
+fn clearLine() -> string {
+    return nativeTerminal::clearLine();
+};
+
+fn hideCursor() -> string {
+    return nativeTerminal::hideCursor();
+};
+
+fn showCursor() -> string {
+    return nativeTerminal::showCursor();
+};
+
+fn saveCursor() -> string {
+    return nativeTerminal::saveCursor();
+};
+
+fn restoreCursor() -> string {
+    return nativeTerminal::restoreCursor();
+};
+
+fn enterAlternateScreen() -> string {
+    return nativeTerminal::enterAlternateScreen();
+};
+
+fn leaveAlternateScreen() -> string {
+    return nativeTerminal::leaveAlternateScreen();
+};
+
+fn prompt(message: string) -> Option<string> {
+    return nativeProcess::readLine(prompt: message);
+};
+
+fn clearToEnd() -> string {
+    return nativeTerminal::clearToEnd();
+};
+
+fn clearToLineEnd() -> string {
+    return nativeTerminal::clearToLineEnd();
+};
+
+fn bell() -> string {
+    return nativeTerminal::bell();
+};
+
+fn moveUp(count: int) -> string {
+    return nativeTerminal::moveUp(count: count);
+};
+
+fn moveDown(count: int) -> string {
+    return nativeTerminal::moveDown(count: count);
+};
+
+fn moveRight(count: int) -> string {
+    return nativeTerminal::moveRight(count: count);
+};
+
+fn moveLeft(count: int) -> string {
+    return nativeTerminal::moveLeft(count: count);
+};
+
+fn redIfColor(text: string) -> string {
+    if supportsColor() { return red(text: text); }
+    return text;
+};
+
+fn boldIfColor(text: string) -> string {
+    if supportsColor() { return bold(text: text); }
+    return text;
+};
+
+// Reads one key from a real terminal. -1 blocks; 0 polls immediately.
+// Returns none when input is redirected or the timeout expires. Raw mode
+// is restored before this function returns, including on read errors.
+fn readKey(timeoutMs: int = -1) -> Option<string> {
+    return nativeTerminal::readKey(timeoutMs: timeoutMs);
 };

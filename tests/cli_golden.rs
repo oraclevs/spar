@@ -78,7 +78,7 @@ fn emit_toml_preserves_int_vs_float_typing() {
     let input = temp.path().join("numbers.spar");
     fs::write(
         &input,
-        "#[emit]\nvar count: int = 2;\n#[emit]\nvar rate: float = 2.0;\n",
+        "var count: int = 2;\nvar rate: float = 2.0;\nvar sparOutput: Record = { count: count; rate: rate; };\n",
     )
     .unwrap();
     let stdout = run_emit(&input, &["-t"]);
@@ -87,7 +87,7 @@ fn emit_toml_preserves_int_vs_float_typing() {
 }
 
 #[test]
-fn emit_without_marked_items_exits_nonzero() {
+fn emit_without_output_root_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("plain.spar");
     fs::write(&file, "struct A { x: int = 1; };\n").unwrap();
@@ -98,7 +98,7 @@ fn emit_without_marked_items_exits_nonzero() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("nothing to emit: mark top-level structs or vars with #[emit]"),
+        stderr.contains("nothing to emit: declare `var sparOutput: Record"),
         "{stderr}"
     );
 }

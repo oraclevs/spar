@@ -1,0 +1,4 @@
+fn echo(value: string) -> string {
+    return value;
+};
+var result: string = echo("spar");

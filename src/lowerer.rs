@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, ClosureBody, Expr, FieldValue, ForBinding, FunctionDecl, Literal, ReturnValue,
-    SectionItem, ShellCommandExpr, ShellExpr, ShellFdRedirectTarget, ShellRedirect, ShellStep,
-    ShellWord, ShellWordPart, SparType, Statement, StringPart, UnOp,
+    BinOp, ClosureBody, Expr, FieldValue, ForBinding, FunctionDecl, Literal, ObjectItem,
+    ReturnValue, ShellCommandExpr, ShellExpr, ShellFdRedirectTarget, ShellRedirect, ShellStep,
+    ShellWord, ShellWordPart, SparType, Statement, StringPart, TypeParameter, UnOp,
 };
+use crate::ast::Pattern;
 use crate::compiled::{
-    CompiledDecoderArg, CompiledExpression, CompiledMethodTarget, CompiledObjectItem,
-    CompiledShellCommand, CompiledShellDecodeStage, CompiledShellExpr, CompiledShellMixedPipeline,
-    CompiledShellRedirect, CompiledShellStep, CompiledShellStructuredStage, CompiledShellWord,
-    CompiledShellWordPart, CompiledStatement, CompiledStringPart, FunctionId, FunctionKey,
-    LocalLayout, LocalSlot, ModuleId, TypedOperation,
+    CompiledMatchArm,
+    CompiledDecoderArg, CompiledExpression, CompiledLValue, CompiledMethodTarget,
+    CompiledObjectItem, CompiledShellCommand, CompiledShellDecodeStage, CompiledShellExpr,
+    CompiledShellMixedPipeline, CompiledShellRedirect, CompiledShellStep,
+    CompiledShellStructuredStage, CompiledShellWord, CompiledShellWordPart, CompiledStatement,
+    CompiledStringPart, FunctionId, FunctionKey, LocalLayout, LocalSlot, ModuleId, TypedOperation,
 };
 use crate::error::{Span, SparError};
 use crate::resolver::SymbolTable;
@@ -20,11 +22,16 @@ use crate::typechecker::{
 
 fn method_owner_name(ty: &SparType) -> Option<String> {
     match ty {
-        SparType::Named(name) => Some(name.clone()),
+        SparType::Named(name) | SparType::TypeParameter(name) => Some(name.clone()),
         SparType::Applied { name, .. } => Some(name.clone()),
-        SparType::Str => Some("str".into()),
+        SparType::Str => Some("string".into()),
+        SparType::Int => Some("int".into()),
+        SparType::Float => Some("float".into()),
+        SparType::Bool => Some("bool".into()),
         SparType::List(_) => Some("List".into()),
-        _ => None,
+        SparType::InlineRecord => Some("Record".into()),
+        SparType::Void => None,
+        _ => Some("Any".into()),
     }
 }
 
@@ -80,7 +87,8 @@ pub(crate) struct LoweringContext<'a> {
     pub module: ModuleId,
     pub imports: &'a HashMap<String, ModuleId>,
     pub functions: &'a HashMap<FunctionKey, FunctionId>,
-    pub parameters: &'a HashMap<FunctionId, Vec<String>>,
+    pub parameters: &'a HashMap<FunctionId, Vec<(String, SparType)>>,
+    pub returns: &'a HashMap<FunctionId, SparType>,
 }
 
 pub(crate) struct LoweredFunction {
@@ -95,9 +103,11 @@ pub(crate) fn lower_function(
     context: LoweringContext<'_>,
 ) -> Result<LoweredFunction, SparError> {
     let mut lowerer = FunctionLowerer {
+        constructor_stack: Vec::new(),
         locals: LocalAllocator::new(symbols),
         context,
         return_type: function.ret.clone(),
+        generic_parameters: function.type_parameters.clone(),
     };
     let parameter_slots = function
         .params
@@ -115,7 +125,7 @@ pub(crate) fn lower_function(
             parameter
                 .default
                 .as_ref()
-                .map(|value| lowerer.lower_expression(value))
+                .map(|value| lowerer.lower_expression_expected(value, Some(&parameter.ty)))
                 .transpose()
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -136,6 +146,40 @@ struct LocalAllocator<'a> {
     scopes: Vec<HashMap<String, (LocalSlot, SparType)>>,
     names: Vec<String>,
     types: Vec<SparType>,
+    /// Values of local `const` bindings, keyed by slot so shadowing is exact.
+    const_values: HashMap<LocalSlot, crate::ConfigValue>,
+}
+
+pub(crate) fn lower_default(
+    expression: &Expr,
+    expected: &SparType,
+    symbols: &SymbolTable,
+    context: LoweringContext<'_>,
+) -> Result<(CompiledExpression, usize), SparError> {
+    let mut lowerer = FunctionLowerer {
+        constructor_stack: Vec::new(),
+        locals: LocalAllocator::new(symbols),
+        context,
+        return_type: SparType::Void,
+        generic_parameters: Vec::new(),
+    };
+    let expression = lowerer.lower_expression_expected(expression, Some(expected))?;
+    Ok((expression, lowerer.locals.names.len()))
+}
+
+/// Whether a folded constant is representable as declared type `ty` without conversion.
+fn value_fits(value: &crate::ConfigValue, ty: &SparType) -> bool {
+    if let (crate::ConfigValue::Fixed(value), SparType::Fixed(kind)) = (value, ty) {
+        return value.kind() == *kind;
+    }
+    matches!(
+        (value, ty),
+        (crate::ConfigValue::Int(_), SparType::Int)
+            | (crate::ConfigValue::UInt(_), SparType::UInt)
+            | (crate::ConfigValue::Float(_), SparType::Float)
+            | (crate::ConfigValue::Bool(_), SparType::Bool)
+            | (crate::ConfigValue::Str(_), SparType::Str)
+    )
 }
 
 impl<'a> LocalAllocator<'a> {
@@ -145,6 +189,24 @@ impl<'a> LocalAllocator<'a> {
             scopes: vec![HashMap::new()],
             names: Vec::new(),
             types: Vec::new(),
+            const_values: HashMap::new(),
+        }
+    }
+
+    /// Constant value of bare name `name` as seen from the current scope: a local `const`
+    /// (found through its slot), or a top-level `const` not shadowed by any local.
+    fn const_lookup(&self, name: &str) -> Option<crate::ConfigValue> {
+        match self.lookup_typed(name) {
+            Some((slot, _)) => self.const_values.get(&slot).cloned(),
+            None => {
+                let value = self.symbols.constants.get(name)?;
+                match self.symbols.globals.get(name) {
+                    Some(crate::resolver::GlobalEntry::Var { ty, .. }) if value_fits(value, ty) => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -163,6 +225,13 @@ impl<'a> LocalAllocator<'a> {
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).map(|(slot, _)| *slot))
+    }
+
+    fn lookup_typed(&self, name: &str) -> Option<(LocalSlot, SparType)> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).map(|(slot, ty)| (*slot, ty.clone())))
     }
 
     fn visible_bindings(&self) -> Vec<(String, LocalSlot, SparType)> {
@@ -192,6 +261,36 @@ impl<'a> LocalAllocator<'a> {
         infer_expression_with_locals(expression, self.symbols, &self.visible_types())
     }
 
+    /// Names and types a pattern binds, in pattern order.
+    fn pattern_binding_types(
+        &self,
+        scrutinee_type: Option<&SparType>,
+        pattern: &Pattern,
+    ) -> Vec<(String, SparType)> {
+        let (Some(SparType::Named(enum_name)), Pattern::Variant { variant, bindings, .. }) =
+            (scrutinee_type, pattern)
+        else {
+            return Vec::new();
+        };
+        let Some(fields) = self
+            .symbols
+            .enums
+            .get(enum_name)
+            .and_then(|entry| entry.variant_fields.get(variant))
+        else {
+            return Vec::new();
+        };
+        bindings
+            .iter()
+            .filter_map(|binding| {
+                fields
+                    .iter()
+                    .find(|(name, _)| *name == binding.field)
+                    .map(|(_, ty)| (binding.local.clone(), ty.clone()))
+            })
+            .collect()
+    }
+
     fn with_scope(&mut self, visit: impl FnOnce(&mut Self)) {
         self.scopes.push(HashMap::new());
         visit(self);
@@ -201,6 +300,18 @@ impl<'a> LocalAllocator<'a> {
     fn visit_statements(&mut self, statements: &[Statement]) {
         for statement in statements {
             match statement {
+                Statement::TupleBinding {
+                    names, ty, value, ..
+                } => {
+                    self.visit_expression(value);
+                    if let Some(SparType::Tuple(items)) =
+                        ty.clone().or_else(|| self.expression_type(value))
+                    {
+                        for ((name, _), ty) in names.iter().zip(items) {
+                            self.allocate(name.clone(), ty);
+                        }
+                    }
+                }
                 Statement::LocalVar(local) => {
                     self.visit_expression(&local.value);
                     if let Some(ty) = local
@@ -247,6 +358,12 @@ impl<'a> LocalAllocator<'a> {
                         this.visit_statements(&statement.body);
                     });
                 }
+                Statement::While(statement) => {
+                    if let Some(condition) = &statement.condition {
+                        self.visit_expression(condition);
+                    }
+                    self.with_scope(|this| this.visit_statements(&statement.body));
+                }
                 Statement::Break(_) | Statement::Continue(_) => {}
                 Statement::Try(_) => {}
             }
@@ -257,11 +374,6 @@ impl<'a> LocalAllocator<'a> {
         match value {
             ReturnValue::Void => {}
             ReturnValue::Expr(expression) => self.visit_expression(expression),
-            ReturnValue::SectionBlock(fields) => {
-                for field in fields {
-                    self.visit_expression(&field.value);
-                }
-            }
         }
     }
 
@@ -300,19 +412,32 @@ impl<'a> LocalAllocator<'a> {
             }
             Expr::FnCall(call) => {
                 for argument in &call.args {
-                    self.visit_expression(argument);
+                    self.visit_expression(&argument.value);
                 }
             }
             Expr::BinaryOp(operation) => {
                 self.visit_expression(&operation.lhs);
                 self.visit_expression(&operation.rhs);
             }
-            Expr::List(items, _) => {
+            Expr::Match { scrutinee, arms, .. } => {
+                self.visit_expression(scrutinee);
+                let scrutinee_type = self.expression_type(scrutinee);
+                for arm in arms {
+                    self.with_scope(|this| {
+                        for (local, field_type) in this.pattern_binding_types(scrutinee_type.as_ref(), &arm.pattern) {
+                            this.allocate(local, field_type);
+                        }
+                        this.visit_expression(&arm.body);
+                    });
+                }
+            }
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.visit_expression(item);
                 }
             }
             Expr::Grouped(inner, _)
+            | Expr::TupleField { base: inner, .. }
             | Expr::Unary { operand: inner, .. }
             | Expr::Await { value: inner, .. } => {
                 self.visit_expression(inner);
@@ -329,7 +454,7 @@ impl<'a> LocalAllocator<'a> {
             Expr::MethodCall { receiver, args, .. } => {
                 self.visit_expression(receiver);
                 for argument in args {
-                    self.visit_expression(argument);
+                    self.visit_expression(&argument.value);
                 }
             }
             Expr::StructuredPipe { input, stage, .. } => {
@@ -340,11 +465,11 @@ impl<'a> LocalAllocator<'a> {
             Expr::Object(items, _) => {
                 for item in items {
                     match item {
-                        SectionItem::Field(field) => match &field.value {
+                        ObjectItem::Field(field) => match &field.value {
                             Some(FieldValue::Expr(value)) => self.visit_expression(value),
-                            Some(FieldValue::Nested(_)) | None => {}
+                            Some(FieldValue::Object(_)) | None => {}
                         },
-                        SectionItem::Spread(spread) => self.visit_expression(&spread.expr),
+                        ObjectItem::Spread(spread) => self.visit_expression(&spread.expr),
                     }
                 }
             }
@@ -365,9 +490,11 @@ impl<'a> LocalAllocator<'a> {
 }
 
 struct FunctionLowerer<'a> {
+    constructor_stack: Vec<String>,
     locals: LocalAllocator<'a>,
     context: LoweringContext<'a>,
     return_type: SparType,
+    generic_parameters: Vec<TypeParameter>,
 }
 
 impl FunctionLowerer<'_> {
@@ -393,6 +520,31 @@ impl FunctionLowerer<'_> {
 
     fn lower_statement(&mut self, statement: &Statement) -> Result<CompiledStatement, SparError> {
         Ok(match statement {
+            Statement::TupleBinding {
+                names,
+                ty,
+                value,
+                span,
+            } => {
+                let tuple_ty = ty
+                    .clone()
+                    .or_else(|| self.locals.expression_type(value))
+                    .ok_or_else(|| internal_lowering("missing checked tuple binding type", span))?;
+                let SparType::Tuple(items) = &tuple_ty else {
+                    return Err(internal_lowering("tuple binding source is not tuple", span));
+                };
+                let compiled_value = self.lower_expression_expected(value, Some(&tuple_ty))?;
+                let slots = names
+                    .iter()
+                    .zip(items)
+                    .map(|((name, _), ty)| self.locals.allocate(name.clone(), ty.clone()))
+                    .collect();
+                CompiledStatement::TupleBinding {
+                    slots,
+                    value: compiled_value,
+                    span: span.clone(),
+                }
+            }
             Statement::LocalVar(local) => {
                 let ty = local
                     .ty
@@ -400,7 +552,26 @@ impl FunctionLowerer<'_> {
                     .or_else(|| self.locals.expression_type(&local.value))
                     .ok_or_else(|| internal_lowering("missing checked local type", &local.span))?;
                 let value = self.lower_expression_expected(&local.value, Some(&ty))?;
+                // Evaluate a `const` before its own slot exists so it cannot see itself.
+                let folded = if local.is_const {
+                    crate::constants::eval(
+                        &local.value,
+                        &|name| self.locals.const_lookup(name),
+                        &local.span,
+                    )
+                    .ok()
+                    .filter(|value| value_fits(value, &ty))
+                } else {
+                    None
+                };
                 let slot = self.locals.allocate(local.name.clone(), ty);
+                let value = match folded {
+                    Some(folded) => {
+                        self.locals.const_values.insert(slot, folded.clone());
+                        CompiledExpression::Constant(folded, local.span.clone())
+                    }
+                    None => value,
+                };
                 CompiledStatement::StoreLocal {
                     slot,
                     value,
@@ -408,18 +579,27 @@ impl FunctionLowerer<'_> {
                 }
             }
             Statement::Assignment { name, value, span } => {
-                let value = self.lower_expression(value)?;
-                match self.locals.lookup(name) {
-                    Some(slot) => CompiledStatement::StoreLocal {
+                if let Some((slot, ty)) = self.locals.lookup_typed(name) {
+                    CompiledStatement::StoreLocal {
                         slot,
-                        value,
+                        value: self.lower_expression_expected(value, Some(&ty))?,
                         span: span.clone(),
-                    },
-                    None => CompiledStatement::StoreGlobal {
+                    }
+                } else {
+                    let expected =
+                        self.locals
+                            .symbols
+                            .globals
+                            .get(name)
+                            .and_then(|entry| match entry {
+                                crate::resolver::GlobalEntry::Var { ty, .. } => Some(ty.clone()),
+                                crate::resolver::GlobalEntry::Dynamic { .. } => None,
+                            });
+                    CompiledStatement::StoreGlobal {
                         name: name.clone(),
-                        value,
+                        value: self.lower_expression_expected(value, expected.as_ref())?,
                         span: span.clone(),
-                    },
+                    }
                 }
             }
             Statement::FieldAssignment {
@@ -428,7 +608,30 @@ impl FunctionLowerer<'_> {
                 value,
                 span,
             } => {
-                let value = self.lower_expression(value)?;
+                let mut expected = self
+                    .locals
+                    .lookup_typed(base)
+                    .map(|(_, ty)| ty)
+                    .or_else(|| {
+                        self.locals
+                            .symbols
+                            .globals
+                            .get(base)
+                            .and_then(|entry| match entry {
+                                crate::resolver::GlobalEntry::Var { ty, .. } => Some(ty.clone()),
+                                crate::resolver::GlobalEntry::Dynamic { .. } => None,
+                            })
+                    });
+                for field in fields {
+                    expected = expected.and_then(|owner| {
+                        crate::typechecker::TypeChecker::field_type(
+                            &owner,
+                            field,
+                            self.locals.symbols,
+                        )
+                    });
+                }
+                let value = self.lower_expression_expected(value, expected.as_ref())?;
                 match self.locals.lookup(base) {
                     Some(slot) => CompiledStatement::StoreFieldLocal {
                         slot,
@@ -460,18 +663,6 @@ impl FunctionLowerer<'_> {
                         let expected = self.return_type.clone();
                         Some(self.lower_expression_expected(expression, Some(&expected))?)
                     }
-                    ReturnValue::SectionBlock(fields) => Some(CompiledExpression::Object(
-                        fields
-                            .iter()
-                            .map(|field| {
-                                Ok(CompiledObjectItem::Field {
-                                    name: field.name.clone(),
-                                    value: self.lower_expression(&field.value)?,
-                                })
-                            })
-                            .collect::<Result<Vec<_>, SparError>>()?,
-                        span.clone(),
-                    )),
                 };
                 CompiledStatement::Return(value, span.clone())
             }
@@ -510,6 +701,20 @@ impl FunctionLowerer<'_> {
                     span: statement.span.clone(),
                 }
             }
+            Statement::While(statement) => {
+                let condition = match &statement.condition {
+                    Some(condition) => Some(self.lower_expression(condition)?),
+                    None => None,
+                };
+                self.locals.scopes.push(HashMap::new());
+                let body = self.lower_statements(&statement.body);
+                self.locals.scopes.pop();
+                CompiledStatement::While {
+                    condition,
+                    body: body?,
+                    span: statement.span.clone(),
+                }
+            }
             Statement::Break(span) => CompiledStatement::Break(span.clone()),
             Statement::Continue(span) => CompiledStatement::Continue(span.clone()),
             Statement::Try(ts) => {
@@ -540,10 +745,49 @@ impl FunctionLowerer<'_> {
         expected: Option<&SparType>,
     ) -> Result<CompiledExpression, SparError> {
         let span = expression_span(expression);
+        if let Expr::Unary { op: UnOp::Neg, operand, .. } = expression {
+            if matches!(operand.as_ref(), Expr::Literal(Literal::UInt(value)) if *value == (1u64 << 63)) {
+                return Ok(CompiledExpression::Constant(crate::ConfigValue::Int(i64::MIN), span));
+            }
+            let literal = match operand.as_ref() {
+                Expr::Literal(Literal::FixedInt(kind, value)) => Some((*kind, *value)),
+                Expr::Literal(Literal::Int(value)) => match expected {
+                    Some(SparType::Fixed(kind)) => Some((*kind, *value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((kind, magnitude)) = literal {
+                if kind.permits_negation() && kind.is_integer() {
+                    let value = crate::numeric::FixedValue::from_integer(kind, -i128::from(magnitude))
+                        .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                    return Ok(CompiledExpression::Constant(crate::ConfigValue::Fixed(value), span));
+                }
+            }
+        }
         Ok(match expression {
             Expr::Literal(value) => CompiledExpression::Constant(
                 match value {
+                    Literal::Int(value) if expected == Some(&SparType::UInt) && *value >= 0 => {
+                        crate::ConfigValue::UInt(*value as u64)
+                    }
+                    Literal::Int(value) if matches!(expected, Some(SparType::Fixed(kind)) if kind.is_integer()) => {
+                        let Some(SparType::Fixed(kind)) = expected else { unreachable!() };
+                        let fixed = crate::numeric::FixedValue::from_integer(*kind, i128::from(*value))
+                            .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                        crate::ConfigValue::Fixed(fixed)
+                    }
+                    Literal::Float(value) if expected == Some(&SparType::Fixed(crate::numeric::FixedKind::F32)) => {
+                        crate::ConfigValue::Fixed(crate::numeric::FixedValue::from_float(*value))
+                    }
                     Literal::Int(value) => crate::ConfigValue::Int(*value),
+                    Literal::UInt(value) => crate::ConfigValue::UInt(*value),
+                    Literal::FixedInt(kind, value) => {
+                        let fixed = crate::numeric::FixedValue::from_integer(*kind, i128::from(*value))
+                            .ok_or_else(|| SparError::TypeError { message: format!("integer literal is out of range for {}", kind.name()), hint: None, span: span.clone() })?;
+                        crate::ConfigValue::Fixed(fixed)
+                    }
+                    Literal::FixedFloat(value) => crate::ConfigValue::Fixed(crate::numeric::FixedValue::F32(*value)),
                     Literal::Float(value) => crate::ConfigValue::Float(*value),
                     Literal::Bool(value) => crate::ConfigValue::Bool(*value),
                 },
@@ -567,11 +811,18 @@ impl FunctionLowerer<'_> {
             Expr::NamespaceRef(reference) => {
                 if reference.segments.len() == 1 {
                     if let Some(slot) = self.locals.lookup(&reference.segments[0]) {
-                        CompiledExpression::Local(slot, reference.span.clone())
+                        match self.locals.const_values.get(&slot) {
+                            Some(value) => {
+                                CompiledExpression::Constant(value.clone(), reference.span.clone())
+                            }
+                            None => CompiledExpression::Local(slot, reference.span.clone()),
+                        }
+                    } else if let Some(value) = self.locals.const_lookup(&reference.segments[0]) {
+                        CompiledExpression::Constant(value, reference.span.clone())
                     } else if self
                         .locals
                         .symbols
-                        .lookup_section(&reference.segments)
+                        .lookup_struct(&reference.segments)
                         .is_some()
                     {
                         CompiledExpression::ImportedValue {
@@ -597,6 +848,17 @@ impl FunctionLowerer<'_> {
                             )
                         }
                     }
+                } else if reference.segments.len() == 2
+                    && self
+                        .locals
+                        .symbols
+                        .enums
+                        .contains_key(&reference.segments[0])
+                {
+                    CompiledExpression::Constant(
+                        crate::ConfigValue::Str(reference.segments[1].clone()),
+                        reference.span.clone(),
+                    )
                 } else if let Some(module) = self.context.imports.get(&reference.segments[0]) {
                     CompiledExpression::ImportedValue {
                         module: *module,
@@ -616,59 +878,54 @@ impl FunctionLowerer<'_> {
                 body,
                 span,
             } => self.lower_closure(params, return_type.as_ref(), body, span, expected)?,
+            Expr::Call { name, args, span, .. }
+                if self.locals.symbols.enum_constructor(name).is_some() =>
+            {
+                let (enum_name, variant, declared) = self
+                    .locals
+                    .symbols
+                    .enum_constructor(name)
+                    .expect("guarded by is_some");
+                let mut fields = Vec::with_capacity(declared.len());
+                for (field, ty) in &declared {
+                    let Some(argument) = args.iter().find(|argument| argument.param_name == *field) else {
+                        return Err(internal_lowering("missing checked variant field", span));
+                    };
+                    fields.push((field.clone(), self.lower_expression_expected(&argument.value, Some(ty))?));
+                }
+                CompiledExpression::Variant { enum_name, variant, fields, span: span.clone() }
+            }
             Expr::Call {
                 name, args, span, ..
-            } => self.lower_call(name, args, span)?,
-            Expr::FnCall(call) => {
-                if call.args.is_empty()
-                    && self
-                        .locals
-                        .symbols
-                        .lookup_section(std::slice::from_ref(&call.name))
-                        .is_some_and(|section| section.canonical)
-                {
-                    return Ok(CompiledExpression::StructConstruct {
-                        module: self.context.module,
-                        name: call.name.clone(),
-                        overrides: Vec::new(),
-                        span: call.span.clone(),
-                    });
-                }
-                let arguments = call
-                    .args
-                    .iter()
-                    .map(|argument| self.lower_expression(argument))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if let Some(slot) = self.locals.lookup(&call.name) {
-                    CompiledExpression::Invoke {
-                        callee: Box::new(CompiledExpression::Local(slot, call.span.clone())),
-                        arguments,
-                        span: call.span.clone(),
-                    }
-                } else {
-                    let key = FunctionKey {
-                        module: self.context.module,
-                        group: None,
-                        name: call.name.clone(),
+            } => {
+                let return_type = self
+                    .locals
+                    .expression_type(expression)
+                    .or_else(|| expected.cloned());
+                self.lower_call(name, args, span, return_type)?
+            }
+            Expr::FnCall(call) if self.locals.symbols.enum_constructor(&call.name).is_some() => {
+                let (enum_name, variant, declared) = self
+                    .locals
+                    .symbols
+                    .enum_constructor(&call.name)
+                    .expect("guarded by is_some");
+                let mut fields = Vec::with_capacity(declared.len());
+                for (name, ty) in &declared {
+                    let argument = call.args.iter().find(|argument| argument.param_name == *name);
+                    let Some(argument) = argument else {
+                        return Err(internal_lowering("missing checked variant field", &call.span));
                     };
-                    if let Some(function) = self.context.functions.get(&key).copied() {
-                        CompiledExpression::Invoke {
-                            callee: Box::new(CompiledExpression::FunctionRef {
-                                function,
-                                span: call.span.clone(),
-                            }),
-                            arguments,
-                            span: call.span.clone(),
-                        }
-                    } else {
-                        CompiledExpression::HostCall {
-                            namespace: String::new(),
-                            name: call.name.clone(),
-                            arguments,
-                            span: call.span.clone(),
-                        }
-                    }
+                    fields.push((name.clone(), self.lower_expression_expected(&argument.value, Some(ty))?));
                 }
+                CompiledExpression::Variant { enum_name, variant, fields, span: call.span.clone() }
+            }
+            Expr::FnCall(call) => {
+                let return_type = self
+                    .locals
+                    .expression_type(expression)
+                    .or_else(|| expected.cloned());
+                self.lower_call(&call.name, &call.args, &call.span, return_type)?
             }
             Expr::StructuredPipe { input, stage, span } => {
                 let input_value = self.lower_expression(input)?;
@@ -678,7 +935,11 @@ impl FunctionLowerer<'_> {
                         arguments.push(input_value);
                         // Closures with untyped parameters get them from the
                         // stage signature instantiated for the piped input.
-                        let inferred = if call.args.iter().any(is_untyped_closure) {
+                        let inferred = if call
+                            .args
+                            .iter()
+                            .any(|argument| is_untyped_closure(&argument.value))
+                        {
                             crate::typechecker::pipe_stage_parameters_with_locals(
                                 input,
                                 stage,
@@ -693,7 +954,8 @@ impl FunctionLowerer<'_> {
                                 .as_ref()
                                 .and_then(|parameters| parameters.get(index + 1))
                                 .map(|(_, ty)| ty);
-                            arguments.push(self.lower_expression_expected(argument, expected)?);
+                            arguments
+                                .push(self.lower_expression_expected(&argument.value, expected)?);
                         }
                         let callee = if let Some(slot) = self.locals.lookup(&call.name) {
                             CompiledExpression::Local(slot, call.span.clone())
@@ -727,46 +989,72 @@ impl FunctionLowerer<'_> {
                         span: call_span,
                         ..
                     } => {
-                        let entry = self.locals.symbols.lookup_function(name).ok_or_else(|| {
-                            internal_lowering(
-                                "structured pipe named stage has no local function signature",
+                        let visible_types = self.locals.visible_types();
+                        let input_type = self.locals.expression_type(input).ok_or_else(|| {
+                            internal_lowering("structured pipe input has no checked type", span)
+                        })?;
+                        let parameters = if let Some(parameters) =
+                            crate::typechecker::pipe_stage_parameters_with_locals(
+                                input,
+                                stage,
+                                self.locals.symbols,
+                                &visible_types,
+                            ) {
+                            parameters
+                        } else if let Some((_, SparType::Function { params, .. })) =
+                            self.locals.lookup_typed(name)
+                        {
+                            params
+                                .into_iter()
+                                .map(|parameter| (parameter.name, parameter.ty))
+                                .collect()
+                        } else {
+                            return Err(internal_lowering(
+                                "structured pipe named stage has no checked callable signature",
                                 span,
-                            )
-                        })?;
-                        let first = entry.params.first().ok_or_else(|| {
-                            internal_lowering("structured pipe stage has no first parameter", span)
-                        })?;
+                            ));
+                        };
+                        let supplied = args
+                            .iter()
+                            .map(|argument| argument.param_name.as_str())
+                            .collect::<std::collections::HashSet<_>>();
+                        let implicit = parameters
+                            .iter()
+                            .find(|(parameter_name, parameter_type)| {
+                                !supplied.contains(parameter_name.as_str())
+                                    && crate::typechecker::pipe_type_accepts(
+                                        parameter_type,
+                                        &input_type,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                internal_lowering(
+                                    "structured pipe has no checked compatible implicit parameter",
+                                    span,
+                                )
+                            })?;
                         let mut injected = Vec::with_capacity(args.len() + 1);
                         injected.push(crate::ast::CallArg {
-                            param_name: first.0.clone(),
+                            param_name: implicit.0.clone(),
                             param_name_span: span.clone(),
                             value: input.as_ref().clone(),
                             span: span.clone(),
                         });
                         injected.extend(args.iter().cloned());
                         if args.iter().any(|arg| is_untyped_closure(&arg.value)) {
-                            // Give each untyped closure its inferred type by
-                            // spelling it out, so `lower_call` sees a typed closure.
-                            let inferred = crate::typechecker::pipe_stage_parameters_with_locals(
-                                input,
-                                stage,
-                                self.locals.symbols,
-                                &self.locals.visible_types(),
-                            );
                             for arg in injected.iter_mut() {
-                                if let (true, Some(parameters)) =
-                                    (is_untyped_closure(&arg.value), inferred.as_ref())
-                                {
+                                if is_untyped_closure(&arg.value) {
                                     if let Some((_, SparType::Function { params, .. })) = parameters
                                         .iter()
-                                        .find(|(param, _)| param == &arg.param_name)
+                                        .find(|(parameter, _)| parameter == &arg.param_name)
                                     {
                                         annotate_closure_parameters(&mut arg.value, params);
                                     }
                                 }
                             }
                         }
-                        self.lower_call(name, &injected, call_span)?
+                        let return_type = self.locals.expression_type(stage);
+                        self.lower_call(name, &injected, call_span, return_type)?
                     }
                     _ => CompiledExpression::Invoke {
                         callee: Box::new(self.lower_expression(stage)?),
@@ -789,8 +1077,14 @@ impl FunctionLowerer<'_> {
                         .locals
                         .expression_type(&binary.rhs)
                         .is_some_and(|ty| is_dynamic(&ty)));
+                let structural_equality = matches!(binary.op, BinOp::Eq | BinOp::NotEq)
+                    && !matches!(
+                        left_type,
+                        SparType::Int | SparType::UInt | SparType::Fixed(_) | SparType::Float | SparType::Str | SparType::Bool
+                    )
+                    && !matches!(&left_type, SparType::Named(name) if self.locals.symbols.enums.contains_key(name));
                 CompiledExpression::Operation {
-                    operation: if dynamic_equality {
+                    operation: if dynamic_equality || structural_equality {
                         match binary.op {
                             BinOp::Eq => TypedOperation::DynamicEq,
                             BinOp::NotEq => TypedOperation::DynamicNotEq,
@@ -798,6 +1092,14 @@ impl FunctionLowerer<'_> {
                             BinOp::Gt => TypedOperation::DynamicGt,
                             BinOp::LtEq => TypedOperation::DynamicLtEq,
                             _ => TypedOperation::DynamicGtEq,
+                        }
+                    } else if matches!(&left_type, SparType::Named(name) if self.locals.symbols.enums.contains_key(name))
+                        && matches!(binary.op, BinOp::Eq | BinOp::NotEq)
+                    {
+                        if matches!(binary.op, BinOp::Eq) {
+                            TypedOperation::StringEq
+                        } else {
+                            TypedOperation::StringNotEq
                         }
                     } else {
                         typed_binary(&binary.op, &left_type).ok_or_else(|| {
@@ -827,14 +1129,49 @@ impl FunctionLowerer<'_> {
                 promise: Box::new(self.lower_expression(value)?),
                 span: span.clone(),
             },
-            Expr::List(items, span) => CompiledExpression::List(
-                items
-                    .iter()
-                    .map(|item| self.lower_expression(item))
-                    .collect::<Result<Vec<_>, _>>()?,
-                span.clone(),
-            ),
-            Expr::Grouped(inner, _) => self.lower_expression(inner)?,
+            Expr::List(items, span) => {
+                let element_type = match expected {
+                    Some(SparType::List(element)) => Some(element.as_ref()),
+                    _ => None,
+                };
+                CompiledExpression::List(
+                    items
+                        .iter()
+                        .map(|item| self.lower_expression_expected(item, element_type))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    span.clone(),
+                )
+            }
+            Expr::Tuple(items, span) => {
+                let expected_items = match expected {
+                    Some(SparType::Tuple(items)) => Some(items),
+                    _ => None,
+                };
+                CompiledExpression::List(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            self.lower_expression_expected(
+                                item,
+                                expected_items.and_then(|items| items.get(index)),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    span.clone(),
+                )
+            }
+            Expr::Grouped(inner, _) => self.lower_expression_expected(inner, expected)?,
+            Expr::TupleField {
+                base, index, span, ..
+            } => CompiledExpression::Index {
+                source: Box::new(self.lower_expression(base)?),
+                index: Box::new(CompiledExpression::Constant(
+                    crate::ConfigValue::Int(*index as i64),
+                    span.clone(),
+                )),
+                span: span.clone(),
+            },
             Expr::Index {
                 source,
                 index,
@@ -856,8 +1193,8 @@ impl FunctionLowerer<'_> {
                         && self
                             .locals
                             .symbols
-                            .lookup_section(&reference.segments)
-                            .is_some_and(|section| section.canonical)
+                            .lookup_struct(&reference.segments)
+                            .is_some()
                     {
                         (reference.segments[0].clone(), true)
                     } else {
@@ -882,10 +1219,10 @@ impl FunctionLowerer<'_> {
                         false,
                     )
                 };
-                let entry = self
-                    .locals
-                    .symbols
-                    .lookup_method(&owner, method)
+                let bound = if self.generic_parameters.iter().any(|parameter| parameter.name == owner) {
+                    crate::typechecker::bound_method_entry(self.locals.symbols, &self.generic_parameters, &owner, method, span)?
+                } else { None };
+                let entry = bound.as_ref().map(|(_, entry)| entry).or_else(|| self.locals.symbols.lookup_method(&owner, method))
                     .ok_or_else(|| internal_lowering("missing checked method metadata", span))?;
                 if is_static == entry.has_receiver {
                     return Err(internal_lowering(
@@ -893,7 +1230,9 @@ impl FunctionLowerer<'_> {
                         span,
                     ));
                 }
-                let target = if let Some(native_method) = entry.native_method {
+                let target = if let Some((trait_name, _)) = &bound {
+                    CompiledMethodTarget::Bound { parameter: owner.clone(), trait_name: trait_name.clone(), method: method.clone() }
+                } else if let Some(native_method) = entry.native_method {
                     CompiledMethodTarget::Native(native_method)
                 } else {
                     let key = FunctionKey {
@@ -922,62 +1261,45 @@ impl FunctionLowerer<'_> {
                         })?;
                     unify_generic(expected_receiver, &receiver_type, &mut substitution, span)?;
                 }
-                let arguments = args
-                    .iter()
-                    .zip(parameter_types.iter())
-                    .map(|(argument, (_, expected))| {
+                let mut arguments = Vec::with_capacity(parameter_types.len());
+                for (parameter_name, expected) in parameter_types {
+                    if let Some(argument) = args
+                        .iter()
+                        .find(|argument| &argument.param_name == parameter_name)
+                    {
                         let expected = substitute_type(expected, &substitution);
-                        self.lower_expression_expected(argument, Some(&expected))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let (receiver_expr, receiver_slot, receiver_global) = if entry.has_receiver {
-                    let slot = if entry.receiver_mutable {
-                        if let Expr::NamespaceRef(reference) = receiver.as_ref() {
-                            if reference.segments.len() == 1 {
-                                self.locals.lookup(&reference.segments[0])
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        arguments.push(
+                            self.lower_expression_expected(&argument.value, Some(&expected))?,
+                        );
                     } else {
-                        None
-                    };
-                    let global = if entry.receiver_mutable && slot.is_none() {
-                        if let Expr::NamespaceRef(reference) = receiver.as_ref() {
-                            if reference.segments.len() == 1 {
-                                Some(reference.segments[0].clone())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if entry.receiver_mutable && slot.is_none() && global.is_none() {
-                        return Err(internal_lowering(
-                            "mutable method receiver must be a binding",
-                            span,
-                        ));
+                        arguments.push(CompiledExpression::DefaultArgument(span.clone()));
                     }
-                    (
-                        Some(Box::new(self.lower_expression(receiver)?)),
-                        slot,
-                        global,
-                    )
+                }
+                let (receiver_expr, receiver_lvalue) = if entry.has_receiver {
+                    let lvalue = if entry.receiver_mutable {
+                        Some(self.mutable_receiver_target(receiver).ok_or_else(|| {
+                            internal_lowering(
+                                "mutable method receiver must be a mutable binding or field path",
+                                span,
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    (Some(Box::new(self.lower_expression(receiver)?)), lvalue)
                 } else {
-                    (None, None, None)
+                    (None, None)
                 };
                 CompiledExpression::MethodCall {
                     target,
                     receiver: receiver_expr,
-                    receiver_slot,
-                    receiver_global,
+                    receiver_lvalue,
                     arguments,
                     mutates_receiver: entry.receiver_mutable,
+                    return_type: self
+                        .locals
+                        .expression_type(expression)
+                        .or_else(|| expected.cloned()),
                     span: span.clone(),
                 }
             }
@@ -1005,7 +1327,11 @@ impl FunctionLowerer<'_> {
                 let source = Box::new(self.lower_expression(source)?);
                 self.locals.scopes.push(HashMap::new());
                 let binding = self.locals.allocate(var_name.clone(), *element_type);
-                let body = self.lower_expression(body);
+                let body_expected = match expected {
+                    Some(SparType::List(element)) => Some(element.as_ref()),
+                    _ => None,
+                };
+                let body = self.lower_expression_expected(body, body_expected);
                 self.locals.scopes.pop();
                 CompiledExpression::Comprehension {
                     binding,
@@ -1014,9 +1340,45 @@ impl FunctionLowerer<'_> {
                     span: span.clone(),
                 }
             }
-            Expr::Object(items, span) => {
-                CompiledExpression::Object(self.lower_object_items(items)?, span.clone())
+            Expr::Match { scrutinee, arms, span } => {
+                let scrutinee_type = self.locals.expression_type(scrutinee);
+                let scrutinee = Box::new(self.lower_expression(scrutinee)?);
+                let mut compiled_arms = Vec::new();
+                for arm in arms {
+                    self.locals.scopes.push(HashMap::new());
+                    let mut bindings = Vec::new();
+                    if let Pattern::Variant { bindings: pattern_bindings, .. } = &arm.pattern {
+                        let typed = self.locals.pattern_binding_types(scrutinee_type.as_ref(), &arm.pattern);
+                        for (binding, (local, ty)) in pattern_bindings.iter().zip(typed) {
+                            bindings.push((binding.field.clone(), self.locals.allocate(local, ty)));
+                        }
+                    }
+                    let body = self.lower_expression_expected(&arm.body, expected);
+                    self.locals.scopes.pop();
+                    compiled_arms.push(CompiledMatchArm {
+                        variant: match &arm.pattern {
+                            Pattern::Wildcard(_) => None,
+                            Pattern::Variant { variant, .. } => Some(variant.clone()),
+                        },
+                        bindings,
+                        body: body?,
+                    });
+                }
+                CompiledExpression::Match { scrutinee, arms: compiled_arms, span: span.clone() }
             }
+            Expr::Object(items, span) => match expected {
+                Some(SparType::Applied { name, arguments })
+                    if name == "Map" && arguments.len() == 2 =>
+                {
+                    CompiledExpression::Map(
+                        self.lower_object_items(items, Some(&arguments[1]))?,
+                        span.clone(),
+                    )
+                }
+                _ => {
+                    CompiledExpression::Object(self.lower_object_items(items, None)?, span.clone())
+                }
+            },
             Expr::Shell(shell)
                 if shell.statements.is_empty()
                     && !shell
@@ -1042,6 +1404,7 @@ impl FunctionLowerer<'_> {
 
     fn lower_shell(&mut self, shell: &ShellExpr) -> Result<CompiledShellExpr, SparError> {
         Ok(CompiledShellExpr {
+            run_now: shell.run_now,
             steps: shell
                 .steps
                 .iter()
@@ -1248,6 +1611,7 @@ impl FunctionLowerer<'_> {
                 })
                 .collect::<Result<Vec<_>, SparError>>()?,
             span: word.span.clone(),
+            glob: word.glob,
         })
     }
 
@@ -1268,8 +1632,10 @@ impl FunctionLowerer<'_> {
         };
         let captures = self.locals.visible_bindings();
         let mut nested = FunctionLowerer {
+            constructor_stack: self.constructor_stack.clone(),
             locals: LocalAllocator::new(self.locals.symbols),
             context: self.context,
+            generic_parameters: self.generic_parameters.clone(),
             return_type: explicit_return
                 .cloned()
                 .or_else(|| expected_signature.map(|(_, ret)| ret.clone()))
@@ -1288,7 +1654,10 @@ impl FunctionLowerer<'_> {
             let ty = param
                 .ty
                 .clone()
-                .or_else(|| expected_signature.and_then(|(types, _)| types.get(index).cloned()))
+                .or_else(|| {
+                    expected_signature
+                        .and_then(|(types, _)| types.get(index).map(|param| param.ty.clone()))
+                })
                 .ok_or_else(|| {
                     internal_lowering("missing checked closure parameter type", &param.span)
                 })?;
@@ -1314,35 +1683,161 @@ impl FunctionLowerer<'_> {
         })
     }
 
+    fn mutable_receiver_target(&self, receiver: &Expr) -> Option<CompiledLValue> {
+        match receiver {
+            Expr::NamespaceRef(reference) if reference.segments.len() == 1 => {
+                let name = &reference.segments[0];
+                if let Some(slot) = self.locals.lookup(name) {
+                    Some(CompiledLValue::Local(slot))
+                } else {
+                    Some(CompiledLValue::Global(name.clone()))
+                }
+            }
+            Expr::FieldAccess { base, field, .. } => Some(CompiledLValue::Field {
+                base: Box::new(self.mutable_receiver_target(base)?),
+                field: field.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     fn lower_call(
         &mut self,
         name: &str,
         arguments: &[crate::ast::CallArg],
         span: &Span,
+        return_type: Option<SparType>,
     ) -> Result<CompiledExpression, SparError> {
         if !name.contains("::") {
-            let path = vec![name.to_string()];
-            if self
-                .locals
-                .symbols
-                .lookup_section(&path)
-                .is_some_and(|section| section.canonical)
+            if let Some((slot, SparType::Function { params, .. })) = self.locals.lookup_typed(name)
             {
-                return Ok(CompiledExpression::StructConstruct {
-                    module: self.context.module,
-                    name: name.to_string(),
-                    overrides: arguments
+                let mut ordered = Vec::with_capacity(params.len());
+                for parameter in &params {
+                    let argument = arguments
                         .iter()
-                        .map(|argument| {
-                            Ok((
-                                argument.param_name.clone(),
-                                self.lower_expression(&argument.value)?,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, SparError>>()?,
+                        .find(|argument| argument.param_name == parameter.name)
+                        .ok_or_else(|| {
+                            internal_lowering(
+                                &format!(
+                                    "callable '{name}' is missing checked argument '{}'",
+                                    parameter.name
+                                ),
+                                span,
+                            )
+                        })?;
+                    ordered.push(
+                        self.lower_expression_expected(&argument.value, Some(&parameter.ty))?,
+                    );
+                }
+                return Ok(CompiledExpression::Invoke {
+                    callee: Box::new(CompiledExpression::Local(slot, span.clone())),
+                    arguments: ordered,
                     span: span.clone(),
                 });
             }
+            if let Some(crate::resolver::GlobalEntry::Var {
+                ty: SparType::Function { params, .. },
+                ..
+            }) = self.locals.symbols.lookup_global(name)
+            {
+                let mut ordered = Vec::with_capacity(params.len());
+                for parameter in params {
+                    let argument = arguments
+                        .iter()
+                        .find(|argument| argument.param_name == parameter.name)
+                        .ok_or_else(|| {
+                            internal_lowering(
+                                &format!(
+                                    "callable '{name}' is missing checked argument '{}'",
+                                    parameter.name
+                                ),
+                                span,
+                            )
+                        })?;
+                    ordered.push(
+                        self.lower_expression_expected(&argument.value, Some(&parameter.ty))?,
+                    );
+                }
+                return Ok(CompiledExpression::Invoke {
+                    callee: Box::new(CompiledExpression::Global(name.to_string(), span.clone())),
+                    arguments: ordered,
+                    span: span.clone(),
+                });
+            }
+        }
+        {
+            let path = vec![name.to_string()];
+            if self.locals.symbols.lookup_struct(&path).is_some() {
+                let owner = return_type
+                    .clone()
+                    .unwrap_or_else(|| SparType::Named(name.to_string()));
+                let (_, fields) =
+                    crate::typechecker::TypeChecker::fields_for_type(&owner, self.locals.symbols)
+                        .ok_or_else(|| internal_lowering("missing struct fields", span))?;
+                let mut values = Vec::new();
+                for field in fields {
+                    let expected = crate::typechecker::TypeChecker::field_type(
+                        &owner,
+                        &field.name,
+                        self.locals.symbols,
+                    );
+                    let value = if let Some(argument) = arguments
+                        .iter()
+                        .find(|argument| argument.param_name == field.name)
+                    {
+                        self.lower_expression_expected(&argument.value, expected.as_ref())?
+                    } else if let Some(default) = &field.default {
+                        // Defaults resolve in module scope, never the constructor caller's locals.
+                        if self.constructor_stack.iter().any(|owner| owner == name) {
+                            return Err(internal_lowering(
+                                "recursive struct defaults require an explicit optional boundary",
+                                span,
+                            ));
+                        }
+                        let mut stack = self.constructor_stack.clone();
+                        stack.push(name.to_string());
+                        let mut defaults = FunctionLowerer {
+                            constructor_stack: stack,
+                            locals: LocalAllocator::new(self.locals.symbols),
+                            context: self.context,
+                            return_type: SparType::Void,
+                            generic_parameters: self.generic_parameters.clone(),
+                        };
+                        // Share the frame's allocation range, but not its lexical names.
+                        defaults.locals.names = self.locals.names.clone();
+                        defaults.locals.types = self.locals.types.clone();
+                        let expression =
+                            defaults.lower_expression_expected(default, expected.as_ref())?;
+                        self.locals.names = defaults.locals.names;
+                        self.locals.types = defaults.locals.types;
+                        expression
+                    } else {
+                        return Err(internal_lowering(
+                            "missing required constructor argument",
+                            span,
+                        ));
+                    };
+                    values.push(CompiledObjectItem::Field {
+                        name: field.name,
+                        value,
+                    });
+                }
+                return Ok(CompiledExpression::Object(values, span.clone()));
+            }
+        }
+        if matches!(name, "str" | "int" | "float" | "bool" | "u64")
+            || crate::numeric::FixedKind::from_name(name).is_some() {
+            let argument = arguments
+                .iter()
+                .find(|argument| argument.param_name == "value")
+                .ok_or_else(|| {
+                    internal_lowering("conversion value argument is unavailable", span)
+                })?;
+            return Ok(CompiledExpression::Convert {
+                kind: name.to_string(),
+                value: Box::new(self.lower_expression(&argument.value)?),
+                span: span.clone(),
+            });
         }
         if name == "panic" {
             let message = arguments
@@ -1362,12 +1857,19 @@ impl FunctionLowerer<'_> {
                 name: (*function).to_string(),
             }),
             [namespace, function] => {
+                let static_method = FunctionKey {
+                    module: self.context.module,
+                    group: Some(format!("impl:{namespace}")),
+                    name: (*function).to_string(),
+                };
                 let local_group = FunctionKey {
                     module: self.context.module,
                     group: Some((*namespace).to_string()),
                     name: (*function).to_string(),
                 };
-                if self.context.functions.contains_key(&local_group) {
+                if self.context.functions.contains_key(&static_method) {
+                    Some(static_method)
+                } else if self.context.functions.contains_key(&local_group) {
                     Some(local_group)
                 } else {
                     self.context
@@ -1390,22 +1892,49 @@ impl FunctionLowerer<'_> {
             _ => None,
         };
         if let Some(function) = key.and_then(|key| self.context.functions.get(&key).copied()) {
-            let parameter_names =
+            let parameters =
                 self.context.parameters.get(&function).ok_or_else(|| {
                     internal_lowering("direct call target has no signature", span)
                 })?;
-            let mut ordered = Vec::new();
-            for parameter_name in parameter_names {
+            let mut ordered = Vec::with_capacity(parameters.len());
+            let mut substitutions = TypeSubstitution::new();
+            for (parameter_name, parameter_type) in parameters {
+                if let Some(argument) = arguments.iter().find(|argument| &argument.param_name == parameter_name) {
+                    if crate::typechecker::mentions_type_parameter(parameter_type) {
+                        if let Some(actual) = self.locals.expression_type(&argument.value) {
+                            unify_generic(parameter_type, &actual, &mut substitutions, span)?;
+                        }
+                    }
+                }
+            }
+            if let (Some(declared), Some(expected)) =
+                (self.context.returns.get(&function), return_type.as_ref())
+            {
+                let mut trial = substitutions.clone();
+                if unify_generic(declared, expected, &mut trial, span).is_ok() {
+                    substitutions = trial;
+                }
+            }
+            for (parameter_name, parameter_type) in parameters {
                 if let Some(argument) = arguments
                     .iter()
                     .find(|argument| &argument.param_name == parameter_name)
                 {
-                    ordered.push(self.lower_expression(&argument.value)?);
+                    let expected = substitute_type(parameter_type, &substitutions);
+                    ordered.push(
+                        self.lower_expression_expected(&argument.value, Some(&expected))?,
+                    );
+                } else {
+                    ordered.push(CompiledExpression::DefaultArgument(span.clone()));
                 }
             }
+            let mut type_bindings: Vec<_> = substitutions.into_iter().collect();
+            type_bindings.sort_by(|left, right| left.0.cmp(&right.0));
             return Ok(CompiledExpression::DirectCall {
                 function,
                 arguments: ordered,
+                type_bindings,
+                return_type: return_type.clone(),
                 span: span.clone(),
             });
         }
@@ -1418,7 +1947,7 @@ impl FunctionLowerer<'_> {
                 .cloned()
             {
                 let mut ordered = Vec::with_capacity(signature.params.len());
-                for (parameter_name, _) in &signature.params {
+                for (parameter_name, parameter_type) in &signature.params {
                     let argument = arguments
                         .iter()
                         .find(|argument| &argument.param_name == parameter_name)
@@ -1431,44 +1960,90 @@ impl FunctionLowerer<'_> {
                                 span,
                             )
                         })?;
-                    ordered.push(self.lower_expression(&argument.value)?);
+                    ordered.push(
+                        self.lower_expression_expected(&argument.value, Some(parameter_type))?,
+                    );
                 }
                 return Ok(CompiledExpression::NativeCall {
                     function: signature.id,
                     arguments: ordered,
+                    return_type,
                     span: span.clone(),
                 });
             }
         }
         let (namespace, function_name) = segments.split_at(segments.len().saturating_sub(1));
-        Ok(CompiledExpression::HostCall {
-            namespace: namespace.join("::"),
-            name: function_name.first().copied().unwrap_or(name).to_string(),
-            arguments: arguments
+        let host_namespace = namespace.join("::");
+        let host_name = function_name.first().copied().unwrap_or(name).to_string();
+        let host_signature = self
+            .locals
+            .symbols
+            .hosts
+            .get(&(host_namespace.clone(), host_name.clone()))
+            .cloned();
+        let lowered_arguments = if let Some(signature) = host_signature {
+            let mut lowered = Vec::with_capacity(signature.params.len());
+            for (parameter_name, parameter_type) in &signature.params {
+                let argument = arguments
+                    .iter()
+                    .find(|argument| &argument.param_name == parameter_name)
+                    .ok_or_else(|| {
+                        internal_lowering(
+                            &format!(
+                                "host call '{}::{}' is missing checked argument '{}'",
+                                host_namespace, host_name, parameter_name
+                            ),
+                            span,
+                        )
+                    })?;
+                lowered
+                    .push(self.lower_expression_expected(&argument.value, Some(parameter_type))?);
+            }
+            lowered
+        } else {
+            arguments
                 .iter()
                 .map(|argument| self.lower_expression(&argument.value))
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(CompiledExpression::HostCall {
+            namespace: host_namespace,
+            name: host_name,
+            arguments: lowered_arguments,
             span: span.clone(),
         })
     }
 
     fn lower_object_items(
         &mut self,
-        items: &[SectionItem],
+        items: &[ObjectItem],
+        value_type: Option<&SparType>,
     ) -> Result<Vec<CompiledObjectItem>, SparError> {
         items
             .iter()
             .map(|item| match item {
-                SectionItem::Spread(spread) => Ok(CompiledObjectItem::Spread(
+                ObjectItem::Spread(spread) => Ok(CompiledObjectItem::Spread(
                     self.lower_expression(&spread.expr)?,
                 )),
-                SectionItem::Field(field) => {
+                ObjectItem::Field(field) => {
                     let value = match &field.value {
-                        Some(FieldValue::Expr(value)) => self.lower_expression(value)?,
-                        Some(FieldValue::Nested(items)) => CompiledExpression::Object(
-                            self.lower_object_items(items)?,
-                            field.span.clone(),
-                        ),
+                        Some(FieldValue::Expr(value)) => {
+                            self.lower_expression_expected(value, value_type)?
+                        }
+                        Some(FieldValue::Object(items)) => match value_type {
+                            Some(SparType::Applied { name, arguments })
+                                if name == "Map" && arguments.len() == 2 =>
+                            {
+                                CompiledExpression::Map(
+                                    self.lower_object_items(items, Some(&arguments[1]))?,
+                                    field.span.clone(),
+                                )
+                            }
+                            _ => CompiledExpression::Object(
+                                self.lower_object_items(items, None)?,
+                                field.span.clone(),
+                            ),
+                        },
                         None => {
                             return Err(internal_lowering(
                                 "checked object field has no value",
@@ -1491,11 +2066,11 @@ fn is_untyped_closure(expression: &Expr) -> bool {
 }
 
 /// Fills in untyped closure parameters from an inferred parameter list.
-fn annotate_closure_parameters(expression: &mut Expr, types: &[SparType]) {
+fn annotate_closure_parameters(expression: &mut Expr, types: &[crate::ast::CallableParamType]) {
     if let Expr::Closure { params, .. } = expression {
         for (param, ty) in params.iter_mut().zip(types) {
             if param.ty.is_none() {
-                param.ty = Some(ty.clone());
+                param.ty = Some(ty.ty.clone());
             }
         }
     }
@@ -1503,6 +2078,12 @@ fn annotate_closure_parameters(expression: &mut Expr, types: &[SparType]) {
 
 fn typed_binary(operation: &BinOp, operand: &SparType) -> Option<TypedOperation> {
     Some(match (operation, operand) {
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        | BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq,
+        SparType::UInt) => TypedOperation::UInt(*operation),
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        | BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq,
+        SparType::Fixed(kind)) => TypedOperation::Fixed(*kind, *operation),
         (BinOp::Add, SparType::Int) => TypedOperation::IntAdd,
         (BinOp::Add, SparType::Float) => TypedOperation::FloatAdd,
         (BinOp::Add, SparType::Str) => TypedOperation::StringConcat,
@@ -1513,6 +2094,8 @@ fn typed_binary(operation: &BinOp, operand: &SparType) -> Option<TypedOperation>
         (BinOp::Mul, SparType::Float) => TypedOperation::FloatMul,
         (BinOp::Div, SparType::Int) => TypedOperation::IntDiv,
         (BinOp::Div, SparType::Float) => TypedOperation::FloatDiv,
+        (BinOp::Rem, SparType::Int) => TypedOperation::IntRem,
+        (BinOp::Rem, SparType::Float) => TypedOperation::FloatRem,
         (BinOp::Eq, SparType::Int) => TypedOperation::IntEq,
         (BinOp::Eq, SparType::Float) => TypedOperation::FloatEq,
         (BinOp::Eq, SparType::Str) => TypedOperation::StringEq,
@@ -1541,6 +2124,7 @@ fn typed_unary(operation: &UnOp, operand: &SparType) -> Option<TypedOperation> {
         (UnOp::Not, SparType::Bool) => Some(TypedOperation::BoolNot),
         (UnOp::Neg, SparType::Int) => Some(TypedOperation::IntNeg),
         (UnOp::Neg, SparType::Float) => Some(TypedOperation::FloatNeg),
+        (UnOp::Neg, SparType::Fixed(kind)) if kind.permits_negation() => Some(TypedOperation::FixedNeg(*kind)),
         _ => None,
     }
 }
@@ -1553,9 +2137,12 @@ fn expression_span(expression: &Expr) -> Span {
         Expr::FnCall(value) => value.span.clone(),
         Expr::BinaryOp(value) => value.span.clone(),
         Expr::List(_, span)
+        | Expr::Tuple(_, span)
+        | Expr::TupleField { span, .. }
         | Expr::Grouped(_, span)
         | Expr::Call { span, .. }
         | Expr::Closure { span, .. }
+        | Expr::Match { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Await { span, .. }
         | Expr::Comprehension { span, .. }

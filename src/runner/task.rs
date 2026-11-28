@@ -13,9 +13,10 @@ pub struct Task {
     pub private: bool,
     pub group: Option<String>,
     pub confirm: Option<String>,
-    pub dependencies: Vec<String>,
+    pub dependencies: Vec<TaskDependency>,
     pub parameters: Vec<TaskParameter>,
     pub environment: BTreeMap<String, String>,
+    pub no_env: bool,
     pub cwd: Option<PathBuf>,
     pub commands: Vec<TaskCommand>,
 }
@@ -62,7 +63,7 @@ pub enum TemplatePart {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoundValue {
     Scalar(String),
     Variadic(Vec<String>),
@@ -77,8 +78,9 @@ pub type ExprEval<'a> = dyn Fn(usize, &BTreeMap<String, BoundValue>) -> Result<S
 /// Runs a native run block: given its table `id`, the task's bound
 /// parameter values, its environment, and its resolved working directory,
 /// executes the block and returns its exit code. Supplied by the caller
-/// (the `spar` binary wires this to `Evaluator` + `spar-process`) since
-/// `runner` has no `Evaluator`/`ast` dependency of its own.
+/// (the `spar` binary wires this to the compiled `Runtime` via
+/// `Engine::call_function_with_context`) since `runner` has no
+/// `Runtime`/`Evaluator`/`ast` dependency of its own.
 pub type NativeEval<'a> = dyn Fn(
         usize,
         &BTreeMap<String, BoundValue>,
@@ -193,6 +195,25 @@ pub struct TaskParameter {
 pub struct TaskInvocation {
     pub task: String,
     pub arguments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependency {
+    pub task: String,
+    pub arguments: Vec<TaskDependencyArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependencyArg {
+    pub name: String,
+    pub value: PlanningExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanningExpr {
+    Literal(String),
+    Parameter(String),
+    Add(Box<PlanningExpr>, Box<PlanningExpr>),
 }
 
 /// Top-level CLI keywords that always win over bare task-name dispatch
@@ -313,6 +334,7 @@ mod tests {
             dependencies: Vec::new(),
             parameters: Vec::new(),
             environment: BTreeMap::new(),
+            no_env: false,
             cwd: None,
             commands: Vec::new(),
         }

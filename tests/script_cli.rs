@@ -146,7 +146,7 @@ fn exec_imports_a_sibling_module() {
     fs::write(
         dir.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "var result: int = values::answer();\n",
             "function main() -> int { return result; };\n",
         ),
@@ -161,9 +161,9 @@ fn fmt_then_exec_preserves_native_shell_loops_and_local_mutation() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("loop.spar"),
-        r#"function main() -> shell {
-    var files: [str] = ["one", "two"];
-    return shell {
+        r#"function main() -> __shell {
+    var files: [string] = ["one", "two"];
+    return __shell {
         var mut count: int = 0;
         for file in files {
             echo "${file}";

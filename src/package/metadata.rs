@@ -7,7 +7,32 @@ use crate::ast::{Program, SparType, TopLevelItem, TypeDecl, TypeField, TypeField
 use crate::error::{Span, SparError};
 use crate::package::{Lockfile, PackageManifest, PACKAGE_LOCK_FILE};
 
-pub const PACKAGE_MANIFEST_FILE: &str = "spar.package.spar";
+pub const PACKAGE_MANIFEST_FILE: &str = "SparManifest.spar";
+
+#[derive(Clone, Copy, Debug)]
+pub struct ManifestField {
+    pub name: &'static str,
+    pub ty: &'static str,
+    pub default: Option<&'static str>,
+    pub docs: &'static str,
+}
+
+/// Compiler-owned manifest schema, also consumed by editor tooling.
+pub const MANIFEST_FIELDS: &[ManifestField] = &[
+    ManifestField { name: "name", ty: "string", default: None, docs: "Lowercase package identity." },
+    ManifestField { name: "version", ty: "string", default: None, docs: "Semantic package version." },
+    ManifestField { name: "kind", ty: "string", default: None, docs: "application, library, or config." },
+    ManifestField { name: "entry", ty: "string", default: Some("src/main.spar"), docs: "Entry source path within this package." },
+    ManifestField { name: "dependencies", ty: "Record<string,string>", default: Some("{}"), docs: "Direct dependency aliases and source requests." },
+    ManifestField { name: "overrides", ty: "Record<string,string>", default: Some("{}"), docs: "Local path overrides for declared dependencies." },
+    ManifestField { name: "native", ty: "Record", default: None, docs: "Native module ABI and target artifacts." },
+    ManifestField { name: "runtime", ty: "Record", default: None, docs: "Runtime switches; see runtime setting schema." },
+    ManifestField { name: "env", ty: "Record", default: None, docs: "Late typed environment configuration. Never used for dependency resolution." },
+    ManifestField { name: "build", ty: "Record", default: None, docs: "Data-only build settings; no compiler action is implied." },
+    ManifestField { name: "hosting", ty: "Record", default: None, docs: "Data-only hosting settings; Spar does not deploy applications." },
+    ManifestField { name: "metadata", ty: "Record", default: None, docs: "Developer metadata preserved verbatim as declarative values." },
+    ManifestField { name: "tools", ty: "Record", default: None, docs: "Tool-specific declarative settings." },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataFileKind {
@@ -113,10 +138,17 @@ fn type_decl(name: &str, fields: Vec<TypeField>) -> TypeDecl {
 }
 
 fn primitive(name: &str, optional: bool, ty: SparType) -> TypeField {
+    let shape = if optional {
+        TypeFieldShape::Applied {
+            name: "Option".into(),
+            arguments: vec![ty],
+        }
+    } else {
+        TypeFieldShape::Primitive(ty)
+    };
     TypeField {
         name: name.into(),
-        optional,
-        shape: TypeFieldShape::Primitive(ty),
+        shape,
         default: None,
         span: builtin_span(),
     }

@@ -3,11 +3,17 @@ use spar::runner::{
 };
 use spar::{
     renderer::ErrorRenderer, Compilation, CompileOptions, Compiler, ConfigValue, EmitFormat,
-    Engine, Evaluator,
+    Engine, Evaluator, Value,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(any(feature = "runtime-stats", feature = "profile"))]
+mod stats;
+#[cfg(feature = "runtime-stats")]
+#[global_allocator]
+static ALLOC: stats::CountingAlloc = stats::CountingAlloc;
 
 /// Builds the `ExprEval` callback `runner::execute`/`CommandTemplate::render`
 /// use to resolve a `TemplatePart::Expr` (a `${...}` interpolation that
@@ -38,70 +44,110 @@ fn task_expr_evaluator(
 }
 
 /// Builds the `NativeEval` callback `runner::execute_with_native` uses to
-/// run a native `run { }` block: binds the task's parameters as locals,
-/// evaluates the block's `Expr::Shell` to a `ShellPlan`, and executes it
-/// through `spar-process`. `task_exprs` holds the block's expression (the
-/// same table parameter-dependent `${...}` interpolations use).
+/// run a native `run { }` block: binds the task's parameters as compiled
+/// function arguments and calls it through `Engine::call_function_with_context`,
+/// which executes any returned shell value live (so `$!`/`$?`/`lastJob`
+/// work, including across calls to other `-> shell` functions from inside
+/// the block). `id` indexes `compilation.native_task_names` to find the
+/// task's name, then `compiled.task_entry(name)` finds its compiled
+/// function.
 #[allow(clippy::type_complexity)]
-fn native_block_runner(
-    compilation: &Compilation,
+fn native_block_runner<'a>(
+    compilation: &'a Compilation,
+    compiled: &'a std::sync::Arc<spar::CompiledProgram>,
 ) -> impl Fn(
     usize,
     &BTreeMap<String, BoundValue>,
     &BTreeMap<String, String>,
     Option<&Path>,
 ) -> Result<i32, String>
-       + '_ {
-    let program = compilation.program.as_ref().expect("compiled program");
-    let symbols = compilation.symbols.as_ref().expect("compiled symbols");
-    let eval_result = compilation.result.as_ref().expect("compiled eval result");
-    let entries = &compilation.task_exprs;
+       + 'a {
     move |id, values, environment, cwd| {
-        let entry = entries
+        let task_name = compilation
+            .native_task_names
             .get(id)
-            .ok_or_else(|| format!("internal error: unknown native block #{id}"))?;
-        let mut local_scope = HashMap::new();
-        for (name, kind) in &entry.param_kinds {
-            if let Some(value) = values.get(name) {
-                local_scope.insert(name.clone(), bound_to_config(value, *kind));
-            }
+            .ok_or_else(|| format!("internal error: unknown native task #{id}"))?;
+        let function = compiled
+            .task_entry(task_name)
+            .ok_or_else(|| format!("internal error: task '{task_name}' has no compiled entry"))?;
+        let tasks = compilation
+            .tasks
+            .as_ref()
+            .ok_or_else(|| "internal error: no tasks were lowered".to_owned())?;
+        let task = tasks
+            .get(task_name)
+            .map_err(|e| format!("internal error: {e}"))?;
+
+        let mut arguments = Vec::with_capacity(task.parameters.len());
+        for param in &task.parameters {
+            let value = match values.get(&param.name) {
+                Some(BoundValue::Scalar(s)) => bound_scalar_to_value(s, param.kind),
+                // A variadic task parameter binds as a list of strings at
+                // runtime — the `...${tags}` spread syntax in a native run
+                // block's shell words expects `Value::List`, matching the
+                // old `Evaluator`-backed path's `ConfigValue::List` binding.
+                Some(BoundValue::Variadic(items)) => {
+                    Value::List(items.iter().cloned().map(Value::String).collect())
+                }
+                None => {
+                    return Err(format!(
+                        "internal error: task parameter '{}' was never bound",
+                        param.name
+                    ))
+                }
+            };
+            arguments.push(value);
         }
-        let (value, requested_exit) = Evaluator::eval_task_block(
-            program,
-            symbols,
-            eval_result,
-            &entry.expr,
-            &local_scope,
-            environment,
-        )
-        .map_err(|e| e.to_string())?;
-        let ConfigValue::Shell(plan) = value else {
-            return Err("native run block did not evaluate to a shell plan".to_owned());
-        };
-        let mut options = spar_process::ExecutionOptions::default();
-        let mut merged: Vec<(std::ffi::OsString, std::ffi::OsString)> =
-            std::env::vars_os().collect();
-        merged.extend(
-            environment
-                .iter()
-                .map(|(key, value)| (key.into(), value.into())),
-        );
-        options.environment = Some(merged);
-        // `spar-process` has no working-directory option, so switch the
-        // process directory around the call. The runner is sequential.
-        let previous = std::env::current_dir().ok();
+
+        // `for_base_dir` resolves a relative (including empty) base dir
+        // against the process cwd — `RuntimeContext::new` does not, and an
+        // empty `compiled.base_dir()` (a bare filename with no directory
+        // prefix, e.g. `-f tasks.spar`) would otherwise leave the runtime
+        // with an empty working directory.
+        let mut context = spar::RuntimeContext::for_base_dir(compiled.base_dir());
+        if task.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         if let Some(cwd) = cwd {
-            std::env::set_current_dir(cwd).map_err(|e| e.to_string())?;
+            context.set_cwd(cwd.to_path_buf());
         }
-        let outcome = spar::evaluator::execute_shell_plan_with_options(&plan, &options);
-        if let Some(previous) = previous {
-            let _ = std::env::set_current_dir(previous);
+        for (key, value) in environment {
+            context.env_set(key.clone(), value.clone());
         }
-        // `exit(code: N)` decides the block's status once its queued commands
-        // have run.
-        outcome
-            .map(|o| requested_exit.unwrap_or(o.exit_code))
-            .map_err(|e| e.to_string())
+        // Tasks predate the compiled runtime's `exec { }` (which captures
+        // output as data by design) — a task's `exec` statements write
+        // straight to the terminal, matching the pre-migration behavior.
+        context.set_inherit_exec_output(true);
+
+        let engine = spar::Engine::default();
+        engine
+            .call_function_with_context(compiled, function, arguments, context)
+            .map(|outcome| outcome.exit_status)
+            .map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    }
+}
+
+fn bound_scalar_to_value(s: &str, kind: ScalarKind) -> Value {
+    match kind {
+        ScalarKind::Str => Value::String(s.to_string()),
+        ScalarKind::Int => s
+            .parse()
+            .map(Value::Int)
+            .unwrap_or_else(|_| Value::String(s.to_string())),
+        ScalarKind::Float => s
+            .parse()
+            .map(Value::Float)
+            .unwrap_or_else(|_| Value::String(s.to_string())),
+        ScalarKind::Bool => s
+            .parse()
+            .map(Value::Bool)
+            .unwrap_or_else(|_| Value::String(s.to_string())),
     }
 }
 
@@ -132,6 +178,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match parse_args(&args) {
         Cmd::Check(path) => cmd_check(&path),
+        Cmd::Dis(path) => cmd_dis(&path),
         Cmd::Emit { path, format } => cmd_emit(&path, format),
         Cmd::Fmt { path, check } => cmd_fmt(&path, check),
         Cmd::Tasks { path, global, all } => cmd_tasks(path, global, all),
@@ -150,9 +197,19 @@ fn main() {
             args,
         } => cmd_show(path, global, task, args),
         Cmd::Dump { path, global } => cmd_dump(path, global),
-        Cmd::Exec { path, program_args } => cmd_exec(&path, program_args),
+        Cmd::Exec {
+            path,
+            program_args,
+            runtime,
+        } => cmd_exec(&path, program_args, runtime),
+        Cmd::RunApp {
+            name,
+            program_args,
+            runtime,
+        } => cmd_run_app(&name, program_args, runtime),
         Cmd::Repl => cmd_repl(),
         Cmd::PackageInit { name, kind } => cmd_package_init(name, kind),
+        Cmd::New { name, kind } => cmd_new(name, kind),
         Cmd::PackageAdd { alias, request } => cmd_package_add(&alias, &request),
         Cmd::PackageRemove { alias } => cmd_package_remove(&alias),
         Cmd::PackageInstall { offline } => cmd_package_install(offline),
@@ -172,6 +229,7 @@ fn main() {
 #[derive(Debug)]
 enum Cmd {
     Check(String),
+    Dis(String),
     Emit {
         path: String,
         format: EmitFormat,
@@ -206,10 +264,20 @@ enum Cmd {
     Exec {
         path: String,
         program_args: Vec<String>,
+        runtime: spar::runtime_config::RuntimeSettings,
+    },
+    RunApp {
+        name: String,
+        program_args: Vec<String>,
+        runtime: spar::runtime_config::RuntimeSettings,
     },
     Repl,
     PackageInit {
         name: Option<String>,
+        kind: spar::package::PackageKind,
+    },
+    New {
+        name: String,
         kind: spar::package::PackageKind,
     },
     PackageAdd {
@@ -237,6 +305,10 @@ fn parse_args(args: &[String]) -> Cmd {
             Some(p) => Cmd::Check(p.clone()),
             None => Cmd::BadArgs("`check` requires a file path".into()),
         },
+        Some("dis") => match args.get(2) {
+            Some(p) => Cmd::Dis(p.clone()),
+            None => Cmd::BadArgs("`dis` requires a file path".into()),
+        },
         Some("emit") => parse_emit_args(&args[2..]),
         Some("fmt") => match (args.get(2).map(String::as_str), args.get(3)) {
             (Some("--check"), Some(p)) => Cmd::Fmt {
@@ -255,6 +327,7 @@ fn parse_args(args: &[String]) -> Cmd {
         Some("dump") => parse_dump_args(&args[2..]),
         Some("exec") => parse_exec_args(&args[2..]),
         Some("repl") => Cmd::Repl,
+        Some("new") => parse_new_args(&args[2..]),
         Some("init") => parse_package_init_args(&args[2..]),
         Some("add") => parse_package_add_args(&args[2..]),
         Some("remove") => parse_package_remove_args(&args[2..]),
@@ -276,6 +349,7 @@ fn parse_args(args: &[String]) -> Cmd {
             Cmd::Exec {
                 path: name.to_string(),
                 program_args: args[2..].to_vec(),
+                runtime: Default::default(),
             }
         }
         // Anything else is treated as a task-runner shorthand: `spar <name> [args...]`
@@ -286,7 +360,35 @@ fn parse_args(args: &[String]) -> Cmd {
     }
 }
 
+/// Leading `--runtime key=value` / `-R key=value` flags. Returns the settings and the
+/// index of the first argument that is not one of them.
+fn parse_runtime_flags(
+    args: &[String],
+) -> Result<(spar::runtime_config::RuntimeSettings, usize), String> {
+    let mut settings = spar::runtime_config::RuntimeSettings::default();
+    let mut index = 0;
+    while matches!(
+        args.get(index).map(String::as_str),
+        Some("--runtime" | "-R")
+    ) {
+        let Some(pair) = args.get(index + 1) else {
+            return Err("`--runtime` requires key=value".into());
+        };
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(format!("`--runtime {pair}` must look like key=value"));
+        };
+        settings.set(key, value)?;
+        index += 2;
+    }
+    Ok((settings, index))
+}
+
 fn parse_exec_args(args: &[String]) -> Cmd {
+    let (runtime, skip) = match parse_runtime_flags(args) {
+        Ok(parsed) => parsed,
+        Err(message) => return Cmd::BadArgs(message),
+    };
+    let args = &args[skip..];
     let Some(path) = args.first() else {
         return Cmd::BadArgs("`exec` requires a file path".into());
     };
@@ -301,6 +403,38 @@ fn parse_exec_args(args: &[String]) -> Cmd {
     Cmd::Exec {
         path: path.clone(),
         program_args,
+        runtime,
+    }
+}
+
+fn parse_new_args(args: &[String]) -> Cmd {
+    let mut name = None;
+    let mut kind = spar::package::PackageKind::Application;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--lib" | "--library" => {
+                kind = spar::package::PackageKind::Library;
+                index += 1;
+            }
+            "--config" => {
+                kind = spar::package::PackageKind::Config;
+                index += 1;
+            }
+            "--app" | "--application" => {
+                kind = spar::package::PackageKind::Application;
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => {
+                name = Some(other.to_string());
+                index += 1;
+            }
+            other => return Cmd::BadArgs(format!("unexpected argument for `new`: {other}")),
+        }
+    }
+    match name {
+        Some(name) => Cmd::New { name, kind },
+        None => Cmd::BadArgs("`new` requires a project name: `spar new <name>`".into()),
     }
 }
 
@@ -428,6 +562,30 @@ fn parse_tasks_args(args: &[String]) -> Cmd {
 }
 
 fn parse_run_args(args: &[String]) -> Cmd {
+    // `spar run --app <name> [args...]`: run a package's `main` by name. Everything
+    // after the name goes to the program; a leading `--` is optional and dropped.
+    let (runtime, skip) = match parse_runtime_flags(args) {
+        Ok(parsed) => parsed,
+        Err(message) => return Cmd::BadArgs(message),
+    };
+    if args.get(skip).map(String::as_str) == Some("--app") {
+        let Some(name) = args.get(skip + 1) else {
+            return Cmd::BadArgs("`--app` requires a package name: `spar run --app <name>`".into());
+        };
+        let rest = &args[skip + 2..];
+        let program_args = match rest.first().map(String::as_str) {
+            Some("--") => rest[1..].to_vec(),
+            _ => rest.to_vec(),
+        };
+        return Cmd::RunApp {
+            name: name.clone(),
+            program_args,
+            runtime,
+        };
+    }
+    if skip > 0 {
+        return Cmd::BadArgs("`--runtime` is only valid with `run --app` and `exec`".into());
+    }
     let mut path = None;
     let mut global = false;
     let mut dry_run = false;
@@ -599,14 +757,18 @@ COMMANDS:
                                         List declared tasks
     run           [task] [args...] [-f FILE | -G] [--dry-run] [--choose]
                                         Run a task (default task if omitted); same as bare `spar <task>`
+    run [--runtime K=V]... --app <name> [args...]
+                                        Run the application package <name>'s `main` (entry from its manifest)
     show          <task> [args...] [-f FILE | -G]
                                         Show one task's resolved commands
     dump          [-f FILE | -G]        Dump the lowered task catalog as JSON
     exec          <file.spar> [-- args...]
                                         Run file.spar's `main` and exit with its status
     repl                                Start an interactive scripting session
+    new           <name> [--app|--lib|--config]
+                                        Create a new spar project directory (defaults to --app)
     init          [name] [--app|--lib|--config]
-                                        Create spar.package.spar in the current directory
+                                        Create SparManifest.spar in the current directory
     add           <alias> <request>     Add/update a dependency, resolve, and lock it
     remove        <alias>               Remove a dependency and re-lock
     install       [--offline]           Materialize every locked dependency into the store
@@ -631,6 +793,8 @@ EXAMPLES:
     spar fmt --check server.spar
     spar tasks -f server.spar
     spar run -f server.spar
+    spar run --runtime jit=false --app omatarasu   (override a `struct Runtime` setting)
+    spar run --app omatarasu arg1 arg2      (run package `omatarasu`'s main with args)
     spar run deploy production -f server.spar
     spar run test --dry-run -f server.spar
     spar deploy production -f server.spar   (same as `run` above)
@@ -672,17 +836,29 @@ fn compile_options_for_path(path: &Path) -> Result<CompileOptions, String> {
     let Some(project_dir) = absolute.parent().and_then(|parent| {
         parent
             .ancestors()
-            .find(|directory| directory.join("spar.package.spar").is_file())
+            .find(|directory| directory.join("SparManifest.spar").is_file())
     }) else {
         return Ok(options);
     };
     let lock_path = project_dir.join(spar::package::PACKAGE_LOCK_FILE);
+    let mut locked = None;
     if lock_path.is_file() {
         let lockfile =
             spar::package::Lockfile::read(&lock_path).map_err(|error| error.to_string())?;
         let store = spar::package::PackageStore::new(spar::package::StorePaths::from_env());
-        options.locator = Some(spar::package::ModuleLocator::for_root(lockfile, store));
+        options.locator = Some(spar::package::ModuleLocator::for_root(
+            lockfile.clone(),
+            store.clone(),
+        ));
+        locked = Some((lockfile, store));
     }
+    // Native extension packages (root project and locked dependencies).
+    spar::package::native::load_project_natives(
+        project_dir,
+        locked.as_ref().map(|(lock, store)| (lock, store)),
+        &mut options.natives,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(options)
 }
 
@@ -694,6 +870,22 @@ fn compile_options_for_path_or_exit(path: &Path) -> CompileOptions {
 }
 
 // ── `check` command ───────────────────────────────────────────────────────────
+
+/// Developer command: print the register bytecode of every function the VM
+/// tier lowered (functions not listed run on the tree-walking runtime).
+fn cmd_dis(path: &str) {
+    match Engine::new(compile_options_for_path_or_exit(Path::new(path)))
+        .compile_path(Path::new(path))
+    {
+        Ok(program) => print!("{}", program.disassemble()),
+        Err(errors) => {
+            let src = read_file(path);
+            let renderer = make_renderer(&src, path);
+            eprintln!("{}", renderer.render_all(&errors));
+            std::process::exit(1);
+        }
+    }
+}
 
 fn cmd_check(path: &str) {
     let src = read_file(path);
@@ -904,6 +1096,7 @@ fn cmd_run(
     let renderer = make_renderer(&src, &path_text);
     let options = compile_options_for_path_or_exit(&path);
     let base_dir = options.base_dir.clone();
+    let compiled_options = options.clone();
     let compilation = Compiler::new(options).compile(&src);
     if !compilation.errors.is_empty() {
         eprintln!("{}", renderer.render_all(&compilation.errors));
@@ -917,6 +1110,31 @@ fn cmd_run(
     for warning in tasks.reserved_name_warnings() {
         eprintln!("warning: {warning}");
     }
+
+    let compiled = {
+        let mut program_for_compiled = compilation
+            .program
+            .clone()
+            .expect("successful compilation has a program");
+        spar::task_lowering::inject_task_functions(&mut program_for_compiled);
+        let compiled_input = Compilation {
+            program: Some(program_for_compiled),
+            symbols: compilation.symbols.clone(),
+            imports: compilation.imports.clone(),
+            result: None,
+            tasks: None,
+            task_exprs: Vec::new(),
+            native_task_names: Vec::new(),
+            errors: Vec::new(),
+        };
+        match spar::CompiledProgram::from_compilation(compiled_input, compiled_options) {
+            Ok(program) => std::sync::Arc::new(program),
+            Err(errors) => {
+                eprintln!("{}", renderer.render_all(&errors));
+                std::process::exit(1);
+            }
+        }
+    };
 
     let task = if choose {
         match choose_task(tasks) {
@@ -964,7 +1182,7 @@ fn cmd_run(
 
     let exec_options = ExecutionOptions { dry_run, base_dir };
     let exprs = task_expr_evaluator(&compilation);
-    let native = native_block_runner(&compilation);
+    let native = native_block_runner(&compilation, &compiled);
     if let Err(e) = spar::runner::execute_with_native(&plan, &exec_options, &exprs, &native) {
         match e {
             RunnerError::QuietCommandFailed {
@@ -1095,16 +1313,46 @@ fn cmd_dump(path: Option<PathBuf>, global: bool) {
 
 // ── `exec` command ────────────────────────────────────────────────────────────
 
-fn cmd_exec(path: &str, program_args: Vec<String>) {
-    // Phase 0's `main` takes no parameters and there's no language-level API
-    // to read `program_args` yet (spec section 16) — accepted and parsed for
-    // the `--` boundary now so scripts/tooling can rely on it, exposed to
-    // Spar source itself once the runtime foundation grows one.
-    let _ = program_args;
+fn cmd_exec(path: &str, program_args: Vec<String>, runtime: spar::runtime_config::RuntimeSettings) {
+    // A script inside a package project picks up that project's `struct Runtime`.
+    let manifest_runtime = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join(path))
+        .and_then(|absolute| {
+            absolute.parent().and_then(|parent| {
+                parent
+                    .ancestors()
+                    .map(|dir| dir.join("SparManifest.spar"))
+                    .find(|manifest| manifest.is_file())
+            })
+        })
+        .map(|manifest| {
+            let text = std::fs::read_to_string(&manifest).unwrap_or_default();
+            spar::package::PackageManifest::parse(&text, &manifest)
+                .map(|parsed| parsed.runtime)
+                .unwrap_or_else(|error| {
+                    eprintln!("error: {error}");
+                    std::process::exit(1);
+                })
+        })
+        .unwrap_or_default();
+    spar::runtime_config::install_layers(runtime, manifest_runtime);
+    cmd_exec_installed(path, program_args);
+}
+
+fn cmd_exec_installed(path: &str, program_args: Vec<String>) {
+    #[cfg(feature = "profile")]
+    let profiler = stats::start_profiler();
     match Engine::new(compile_options_for_path_or_exit(Path::new(path)))
-        .execute_path(Path::new(path))
+        .execute_path_with_args(Path::new(path), program_args)
     {
-        Ok(outcome) => std::process::exit(outcome.exit_status),
+        Ok(outcome) => {
+            #[cfg(feature = "runtime-stats")]
+            stats::report();
+            #[cfg(feature = "profile")]
+            stats::report_profile(profiler);
+            std::process::exit(outcome.exit_status)
+        }
         Err(errors) => {
             let src = read_file(path);
             let renderer = make_renderer(&src, path);
@@ -1112,6 +1360,24 @@ fn cmd_exec(path: &str, program_args: Vec<String>) {
             std::process::exit(1);
         }
     }
+}
+
+fn cmd_run_app(
+    name: &str,
+    program_args: Vec<String>,
+    runtime: spar::runtime_config::RuntimeSettings,
+) {
+    let cwd = std::env::current_dir().unwrap_or_else(|error| {
+        eprintln!("error: cannot determine current directory: {error}");
+        std::process::exit(1);
+    });
+    let store = spar::package::PackageStore::new(spar::package::StorePaths::from_env());
+    let target = spar::package::resolve_app(name, &cwd, &store).unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    });
+    spar::runtime_config::install_layers(runtime, target.manifest.runtime.clone());
+    cmd_exec_installed(&target.entry.to_string_lossy(), program_args);
 }
 
 // ── `repl` command ────────────────────────────────────────────────────────────
@@ -1203,6 +1469,34 @@ fn package_exit_on_error<T>(result: Result<T, spar::package::PackageError>) -> T
     }
 }
 
+fn new_project(
+    base: &Path,
+    name: &str,
+    kind: spar::package::PackageKind,
+) -> Result<spar::package::PackageManifest, spar::package::PackageError> {
+    let dir = base.join(name);
+    if dir.exists() {
+        return Err(spar::package::PackageError::Conflict {
+            message: format!("{} already exists", dir.display()),
+        });
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| spar::package::PackageError::Io {
+        message: format!("failed to create {}: {e}", dir.display()),
+    })?;
+    spar::package::commands::init(&dir, name, kind)
+}
+
+fn cmd_new(name: String, kind: spar::package::PackageKind) {
+    let base = package_project_dir();
+    let manifest = package_exit_on_error(new_project(&base, &name, kind));
+    println!(
+        "created '{}/' ({}) — cd {} && spar run",
+        manifest.name,
+        kind.as_str(),
+        manifest.name
+    );
+}
+
 fn cmd_package_init(name: Option<String>, kind: spar::package::PackageKind) {
     let dir = package_project_dir();
     let name = name.unwrap_or_else(|| {
@@ -1212,7 +1506,7 @@ fn cmd_package_init(name: Option<String>, kind: spar::package::PackageKind) {
     });
     let manifest = package_exit_on_error(spar::package::commands::init(&dir, &name, kind));
     println!(
-        "created spar.package.spar for '{}' ({})",
+        "created SparManifest.spar for '{}' ({})",
         manifest.name,
         kind.as_str()
     );
@@ -1297,7 +1591,7 @@ fn task_json(task: &spar::runner::Task) -> serde_json::Value {
         .iter()
         .map(|parameter| {
             let kind = match parameter.kind {
-                spar::runner::ScalarKind::Str => "str",
+                spar::runner::ScalarKind::Str => "string",
                 spar::runner::ScalarKind::Int => "int",
                 spar::runner::ScalarKind::Float => "float",
                 spar::runner::ScalarKind::Bool => "bool",
@@ -1333,7 +1627,16 @@ fn task_json(task: &spar::runner::Task) -> serde_json::Value {
         "group": task.group,
         "private": task.private,
         "confirm": task.confirm,
-        "dependencies": task.dependencies,
+        "dependencies": task.dependencies.iter().map(|dependency| {
+            if dependency.arguments.is_empty() {
+                serde_json::json!(dependency.task)
+            } else {
+                serde_json::json!({
+                    "task": dependency.task,
+                    "arguments": dependency.arguments.iter().map(|argument| &argument.name).collect::<Vec<_>>()
+                })
+            }
+        }).collect::<Vec<_>>(),
         "parameters": parameters,
         // Keys only. Values come from `.env` files and `env:` blocks and are
         // often secrets; a catalog dump must never print them.
@@ -1486,6 +1789,74 @@ mod tests {
     fn parse_args_fmt_missing_path_is_bad_args() {
         let args = vec!["spar".to_string(), "fmt".to_string()];
         assert!(matches!(parse_args(&args), Cmd::BadArgs(_)));
+    }
+
+    #[test]
+    fn parse_args_new_requires_name() {
+        let args = vec!["spar".to_string(), "new".to_string()];
+        assert!(matches!(parse_args(&args), Cmd::BadArgs(_)));
+    }
+
+    #[test]
+    fn parse_args_new_defaults_to_application() {
+        let args = vec!["spar".to_string(), "new".to_string(), "myapp".to_string()];
+        match parse_args(&args) {
+            Cmd::New { name, kind } => {
+                assert_eq!(name, "myapp");
+                assert_eq!(kind, spar::package::PackageKind::Application);
+            }
+            other => panic!(
+                "expected Cmd::New, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    #[test]
+    fn parse_args_new_with_lib_flag() {
+        let args = vec![
+            "spar".to_string(),
+            "new".to_string(),
+            "mylib".to_string(),
+            "--lib".to_string(),
+        ];
+        match parse_args(&args) {
+            Cmd::New { name, kind } => {
+                assert_eq!(name, "mylib");
+                assert_eq!(kind, spar::package::PackageKind::Library);
+            }
+            other => panic!(
+                "expected Cmd::New, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    #[test]
+    fn new_project_creates_dir_manifest_and_entry_stub() {
+        let base = tempfile::tempdir().unwrap();
+        let manifest = new_project(
+            base.path(),
+            "myapp",
+            spar::package::PackageKind::Application,
+        )
+        .unwrap();
+        assert_eq!(manifest.name, "myapp");
+        let project_dir = base.path().join("myapp");
+        assert!(project_dir.join("SparManifest.spar").is_file());
+        assert!(project_dir.join(&manifest.entry).is_file());
+    }
+
+    #[test]
+    fn new_project_fails_when_dir_already_exists() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("myapp")).unwrap();
+        let result = new_project(
+            base.path(),
+            "myapp",
+            spar::package::PackageKind::Application,
+        );
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1788,7 +2159,9 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
     fn parse_args_exec_preserves_arguments_after_double_dash() {
         let args = ["spar", "exec", "app.spar", "--", "one", "two", "--flag"].map(str::to_owned);
         match parse_args(&args) {
-            Cmd::Exec { path, program_args } => {
+            Cmd::Exec {
+                path, program_args, ..
+            } => {
                 assert_eq!(path, "app.spar");
                 assert_eq!(program_args, vec!["one", "two", "--flag"]);
             }
@@ -1800,7 +2173,9 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
     fn parse_args_exec_without_double_dash_still_collects_trailing_args() {
         let args = ["spar", "exec", "app.spar", "one"].map(str::to_owned);
         match parse_args(&args) {
-            Cmd::Exec { path, program_args } => {
+            Cmd::Exec {
+                path, program_args, ..
+            } => {
                 assert_eq!(path, "app.spar");
                 assert_eq!(program_args, vec!["one"]);
             }
@@ -1908,8 +2283,8 @@ task Deploy { group: "release"; description: "Ship it"; run { true; }; };
         ));
         // A `;` inside a string must not be mistaken for the statement
         // terminator.
-        assert!(!repl_fragment_complete("var x: str = \"a;b\""));
-        assert!(repl_fragment_complete("var x: str = \"a;b\";"));
+        assert!(!repl_fragment_complete("var x: string = \"a;b\""));
+        assert!(repl_fragment_complete("var x: string = \"a;b\";"));
     }
 
     #[test]
@@ -1949,7 +2324,7 @@ mod emit_tests {
 
     #[test]
     fn plain_var_not_in_emit_output() {
-        let json = emit_src("#[emit]\nvar shown: int = 1;\nvar secret: str = \"hidden\";");
+        let json = emit_src("var shown: int = 1;\nvar secret: string = \"hidden\";\nvar sparOutput: Record = { shown: shown; };");
         assert!(
             json.get("secret").is_none(),
             "unmarked var must not appear in emit output"
@@ -1958,22 +2333,23 @@ mod emit_tests {
     }
 
     #[test]
-    fn emit_marked_var_in_emit_output() {
-        let json = emit_src("#[emit]\nvar name: str = \"keel\";");
+    fn selected_var_in_emit_output() {
+        let json = emit_src("var name: string = \"keel\";\nvar sparOutput: Record = { name: name; };");
         assert_eq!(json["name"], "keel");
     }
 
     #[test]
     fn regular_section_in_emit_output() {
-        let json = emit_src("#[emit]\n[Server]{ port: int = 8080; };");
+        let json = emit_src("struct Server { port: int = 8080; };\nvar sparOutput: Record = { Server: Server(); };");
         assert!(json.get("Server").is_some());
         assert_eq!(json["Server"]["port"], 8080);
     }
 
     #[test]
     fn unmarked_section_not_in_emit_output() {
-        let json =
-            emit_src("#[emit]\nvar keep: int = 1;\nprivate [Defaults]{ timeout: int = 30; };");
+        let json = emit_src(
+            "var keep: int = 1;\nprivate struct Defaults { timeout: int = 30; };\nvar sparOutput: Record = { keep: keep; };",
+        );
         assert!(
             json.get("Defaults").is_none(),
             "unmarked section must not appear in emit"
@@ -1983,9 +2359,9 @@ mod emit_tests {
     #[test]
     fn private_section_still_resolvable_by_public_section() {
         let src = r#"
-private [Defaults]{ timeout: int = 30; };
-#[emit]
-[Server]{ timeout: int = Defaults.timeout; };
+private struct Defaults { timeout: int = 30; };
+struct Server { timeout: int = Defaults().timeout; };
+var sparOutput: Record = { Server: Server(); };
 "#;
         let json = emit_src(src);
         assert!(json.get("Defaults").is_none());
@@ -1995,11 +2371,11 @@ private [Defaults]{ timeout: int = 30; };
     #[test]
     fn nested_section_embedded_in_parent() {
         let src = r#"
-#[emit]
-[MetaData]{
-    tool: str = "stackforge";
-    manual: section = { author: str = "occ"; };
+struct MetaData {
+    tool: string = "stackforge";
+    manual: Record = { author: "occ"; };
 };
+var sparOutput: Record = { MetaData: MetaData(); };
 "#;
         let json = emit_src(src);
         assert!(
@@ -2022,20 +2398,19 @@ private [Defaults]{ timeout: int = 30; };
     #[test]
     fn full_example_matches_expected_output() {
         let src = r#"
-var options: [str] = ["one","two","three"];
-#[emit]
-[Man]{ aster: int = 6; };
-#[emit]
-[MetaData]{
-    tool:    str = "stackforge";
-    version: int = Man.aster;
+var options: [string] = ["one","two","three"];
+struct Man { aster: int = 6; };
+struct MetaData {
+    tool:    string = "stackforge";
+    version: int = Man().aster;
     askter:  bool = false;
-    manual: section = {
-        main: str = "MainMan";
-        more: section = { see: int = 5; };
-        options: [str] = options;
+    manual: Record = {
+        main: "MainMan";
+        more: { see: 5; };
+        options: options;
     };
 };
+var sparOutput: Record = { Man: Man(); MetaData: MetaData(); };
 "#;
         let json = emit_src(src);
 

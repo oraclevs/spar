@@ -8,6 +8,37 @@ fn parse_ok(src: &str) -> crate::ast::Program {
 }
 
 #[test]
+fn parses_any_and_preserves_callable_parameter_names() {
+    use crate::ast::{CallableParamType, SparType, TopLevelItem};
+
+    let program = parse_ok("var value: Any = 1; var callback: fn(value: int, label: string) -> bool;");
+    let TopLevelItem::Var(value) = &program.items[0] else {
+        panic!("expected Any variable");
+    };
+    assert_eq!(value.ty, SparType::Any);
+
+    let TopLevelItem::Var(callback) = &program.items[1] else {
+        panic!("expected callback variable");
+    };
+    assert_eq!(
+        callback.ty,
+        SparType::Function {
+            params: vec![
+                CallableParamType {
+                    name: "value".into(),
+                    ty: SparType::Int
+                },
+                CallableParamType {
+                    name: "label".into(),
+                    ty: SparType::Str
+                },
+            ],
+            return_type: Box::new(SparType::Bool),
+        }
+    );
+}
+
+#[test]
 fn parses_async_function_and_await_expression() {
     use crate::ast::{Expr, ReturnValue, Statement, TopLevelItem};
 
@@ -42,7 +73,7 @@ fn parses_async_function_group_member() {
 
 #[test]
 fn rejects_async_without_function() {
-    assert!(parse_err("async var value: int = 1;").contains("'function'"));
+    assert!(parse_err("async var value: int = 1;").contains("'fn'"));
 }
 
 fn parse_err(src: &str) -> String {
@@ -58,12 +89,12 @@ fn parses_generic_function_type_and_explicit_call() {
     use crate::ast::{Expr, SparType, TopLevelItem, TypeFieldShape};
 
     let program = parse_ok(
-        "type [Pair<T, U>] { left: T; right: U; }; \
+        "struct Pair<T, U> { left: T; right: U; }; \
          function identity<T>(value: T) -> T { return value; }; \
          var answer: int = identity<int>(value: 7);",
     );
 
-    let TopLevelItem::Type(pair) = &program.items[0] else {
+    let TopLevelItem::Struct(pair) = &program.items[0] else {
         panic!("expected generic type")
     };
     assert_eq!(
@@ -73,7 +104,9 @@ fn parses_generic_function_type_and_explicit_call() {
             .collect::<Vec<_>>(),
         ["T", "U"]
     );
-    assert!(matches!(pair.fields[0].shape, TypeFieldShape::TypeParameter(ref name) if name == "T"));
+    assert!(
+        matches!(pair.type_decl().fields[0].shape, TypeFieldShape::Primitive(SparType::TypeParameter(ref name)) if name == "T")
+    );
 
     let TopLevelItem::Function(identity) = &program.items[1] else {
         panic!("expected generic function")
@@ -96,7 +129,7 @@ fn nested_applied_types_and_comparisons_are_unambiguous() {
     use crate::ast::{BinOp, Expr, SparType, TopLevelItem};
 
     let program = parse_ok(
-        "function wrap<T>(value: T) -> Box<Pair<T, str>> { return { value: value; }; }; \
+        "function wrap<T>(value: T) -> Box<Pair<T, string>> { return { value: value; }; }; \
          var less: bool = 1 < 2; var greater: bool = 3 > 2;",
     );
     let TopLevelItem::Function(function) = &program.items[0] else {
@@ -128,7 +161,7 @@ fn empty_generic_parameter_list_is_rejected() {
 #[test]
 fn parse_function_decl_str_return() {
     let src = r#"
-        function greet(name: str) -> str {
+        function greet(name: string) -> string {
             return name;
         };
     "#;
@@ -202,7 +235,7 @@ fn parse_module_if_for_and_call_statements() {
 #[test]
 fn parse_indexed_for_binding() {
     let program = parse_ok(
-        "function first(xs: [str]) -> int { for (index, value) in xs { return index; } return 0; };",
+        "function first(xs: [string]) -> int { for (index, value) in xs { return index; } return 0; };",
     );
     let crate::ast::TopLevelItem::Function(function) = &program.items[0] else {
         panic!("expected function");
@@ -281,7 +314,7 @@ fn leading_shebang_is_preserved_and_ignored_by_parser() {
 
 #[test]
 fn parse_function_parameter_default() {
-    let prog = parse_ok(r#"function greet(name: str = "world") -> str { return name; };"#);
+    let prog = parse_ok(r#"function greet(name: string = "world") -> string { return name; };"#);
     let crate::ast::TopLevelItem::Function(function) = &prog.items[0] else {
         panic!("expected Function");
     };
@@ -295,7 +328,7 @@ fn parse_function_parameter_default() {
 #[test]
 fn rejects_required_function_parameter_after_defaulted_parameter() {
     let error =
-        parse_err(r#"function greet(prefix: str = "hello", name: str) -> str { return name; };"#);
+        parse_err(r#"function greet(prefix: string = "hello", name: string) -> string { return name; };"#);
     assert!(
         error.contains("a required function parameter cannot follow a parameter with a default"),
         "{error}"
@@ -303,44 +336,22 @@ fn rejects_required_function_parameter_after_defaulted_parameter() {
 }
 
 #[test]
-fn parse_function_decl_section_return() {
+fn rejects_section_return_types_with_named_type_migration_hint() {
     let src = r#"
-        function makeServer(host: str, port: int) -> section {
-            return { host: str = host; port: int = port; };
+        function makeServer(host: string, port: int) -> section {
+            return { host: host; port: port; };
         };
     "#;
-    let prog = parse_ok(src);
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::Function(f) => {
-            assert_eq!(f.params.len(), 2);
-            assert!(matches!(f.ret, crate::ast::SparType::Section));
-            // The return statement is now a FuncStmt::Return in body.stmts
-            let ret_stmt = f
-                .body
-                .stmts
-                .iter()
-                .find_map(|s| {
-                    if let crate::ast::FuncStmt::Return(rv, _) = s {
-                        Some(rv)
-                    } else {
-                        None
-                    }
-                })
-                .expect("should have a Return stmt");
-            match ret_stmt {
-                crate::ast::ReturnValue::SectionBlock(fields) => {
-                    assert_eq!(fields.len(), 2);
-                }
-                _ => panic!("expected SectionBlock"),
-            }
-        }
-        _ => panic!("expected Function"),
-    }
+    let error = parse_err(src);
+    assert!(
+        error.contains("section") && (error.contains("named type") || error.contains("Record")),
+        "{error}"
+    );
 }
 
 #[test]
 fn parse_named_call() {
-    let src = r#"var x: str = greet(name: "world");"#;
+    let src = r#"var x: string = greet(name: "world");"#;
     let prog = parse_ok(src);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Var(v) => match v.value.as_ref().unwrap() {
@@ -386,7 +397,7 @@ fn parse_unary_not() {
 
 #[test]
 fn parse_shell_block_expression() {
-    let program = parse_ok("var x: shell = shell { echo hi; };");
+    let program = parse_ok("var x: __shell = __shell { echo hi; };");
     let crate::ast::TopLevelItem::Var(declaration) = &program.items[0] else {
         panic!("expected variable declaration")
     };
@@ -397,33 +408,9 @@ fn parse_shell_block_expression() {
 }
 
 #[test]
-fn parse_command_sugar_equals_a_single_statement_shell_block() {
-    fn command_shape(program: crate::ast::Program) -> (String, Vec<String>) {
-        let crate::ast::TopLevelItem::Var(declaration) = &program.items[0] else {
-            panic!("expected variable declaration")
-        };
-        let Some(crate::ast::Expr::Shell(expression)) = &declaration.value else {
-            panic!("expected shell expression")
-        };
-        let crate::ast::ShellStep::Command(command) = &expression.steps[0].1 else {
-            panic!("expected command")
-        };
-        (
-            command.program.text.clone(),
-            command.args.iter().map(|arg| arg.text.clone()).collect(),
-        )
-    }
-
-    assert_eq!(
-        command_shape(parse_ok("var x: shell = command echo hi;")),
-        command_shape(parse_ok("var x: shell = shell { echo hi; };"))
-    );
-}
-
-#[test]
 fn parse_exec_shell_expression() {
     let program =
-        parse_ok("function f() -> int { var r: ExecResult = exec shell { true; }; return 0; };");
+        parse_ok("function f() -> int { var r: ExecResult = exec __shell { true; }; return 0; };");
     let crate::ast::TopLevelItem::Function(function) = &program.items[0] else {
         panic!("expected function")
     };
@@ -436,7 +423,7 @@ fn parse_exec_shell_expression() {
 #[test]
 fn parse_local_var_can_infer_exec_shell_result_type() {
     let program = parse_ok(
-        "function run() -> int { var result = exec shell { true; }; return result.exitCode; };",
+        "function run() -> int { var result = exec __shell { true; }; return result.exitCode; };",
     );
     let crate::ast::TopLevelItem::Function(function) = &program.items[0] else {
         panic!("expected function");
@@ -458,7 +445,7 @@ fn parse_bare_exec_without_shell_is_an_error() {
 
 #[test]
 fn parse_main_returning_shell() {
-    let program = parse_ok("function main() -> shell { return shell { echo hi; }; };");
+    let program = parse_ok("function main() -> __shell { return __shell { echo hi; }; };");
     let crate::ast::TopLevelItem::Function(function) = &program.items[0] else {
         panic!("expected function")
     };
@@ -467,7 +454,7 @@ fn parse_main_returning_shell() {
 
 #[test]
 fn parse_comprehension() {
-    let src = r#"var y: [str] = for x in items { x };"#;
+    let src = r#"var y: [string] = for x in items { x };"#;
     let prog = parse_ok(src);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Var(v) => match v.value.as_ref().unwrap() {
@@ -507,8 +494,8 @@ fn parse_bare_if_without_else_is_valid() {
 #[test]
 fn parse_if_else() {
     let src = r#"
-        function f(x: bool) -> str {
-            if x { var r: str = "yes"; } else { var r: str = "no"; }
+        function f(x: bool) -> string {
+            if x { var r: string = "yes"; } else { var r: string = "no"; }
             return r;
         };
     "#;
@@ -536,24 +523,24 @@ fn parse_ok_result(src: &str) -> Result<crate::ast::Program, crate::error::SparE
 }
 
 #[test]
-fn bool_type_in_return_section_parses() {
+fn record_object_return_parses_without_section_syntax() {
     let src = r#"
-        function builderFunc(major: int) -> section {
+        function builderFunc(major: int) -> Record {
             if major <= 0 {
-                return { error: bool = true; message: str = "bad"; };
+                return { error: true; message: "bad"; };
             }
-            return { error: bool = false; };
+            return { error: false; };
         };
     "#;
     assert!(
         parse_ok_result(src).is_ok(),
-        "bool as type in return block must parse"
+        "record object return must parse"
     );
 }
 
 #[test]
 fn bool_builtin_call_in_expression_position_still_works() {
-    let src = r#"function f(s: str) -> bool { return bool(s); };"#;
+    let src = r#"function f(s: string) -> bool { return bool(value: s); };"#;
     assert!(parse_ok_result(src).is_ok());
 }
 
@@ -562,10 +549,10 @@ fn int_float_str_bool_as_types_in_all_positions() {
     let src = r#"
         var a: int = 1;
         var b: float = 1.0;
-        var c: str = "x";
+        var c: string = "x";
         var d: bool = true;
-        function f(x: float, y: bool) -> str { return str(x); };
-        [S]{ n: int = 0; flag: bool = false; };
+        function f(x: float, y: bool) -> string { return string(value: x); };
+        struct S { n: int = 0; flag: bool = false; };
     "#;
     assert!(parse_ok_result(src).is_ok());
 }
@@ -616,7 +603,7 @@ fn nested_for_loops_parse() {
 
 #[test]
 fn comprehension_expression_still_parses() {
-    let src = r#"var tagged: [str] = for n in nums { n };"#;
+    let src = r#"var tagged: [string] = for n in nums { n };"#;
     assert!(parse_ok_result(src).is_ok());
 }
 
@@ -669,81 +656,69 @@ fn parses_required_schema_section() {
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
     assert_eq!(prog.items.len(), 1);
     match &prog.items[0] {
-        crate::ast::TopLevelItem::SchemaSection(s) => {
+        crate::ast::TopLevelItem::Schema(s) => {
             assert_eq!(s.name, "X");
-            assert!(!s.marker.optional);
             assert_eq!(s.fields.len(), 1);
             assert_eq!(s.fields[0].name, "a");
         }
-        other => panic!(
-            "expected SchemaSection, got {:?}",
-            std::mem::discriminant(other)
-        ),
+        other => panic!("expected Schema, got {:?}", std::mem::discriminant(other)),
     }
 }
 
 #[test]
-fn parses_optional_schema_section() {
-    let src = "schema? Y { b: str; };";
+fn rejects_optional_schema_marker() {
+    let error = parse_err("schema? Y { b: string; };");
+    assert!(
+        error.contains("Option<T>") && error.contains("removed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn schema_optional_fields_use_option_type() {
+    let src = "schema X { a: int; b: Option<string>; };";
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
     match &prog.items[0] {
-        crate::ast::TopLevelItem::SchemaSection(s) => {
-            assert!(s.marker.optional);
+        crate::ast::TopLevelItem::Schema(s) => {
+            assert!(matches!(
+                &s.fields[1].shape,
+                crate::ast::SchemaFieldShape::Type(crate::ast::SparType::Applied { name, arguments })
+                    if name == "Option" && arguments == &vec![crate::ast::SparType::Str]
+            ));
         }
-        _ => panic!("expected SchemaSection"),
+        _ => panic!("expected Schema"),
     }
 }
 
 #[test]
-fn parses_optional_schema_field() {
-    let src = "schema X { a: int; b?: str; };";
-    let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-    let prog = crate::parser::Parser::new(tokens).parse().unwrap();
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::SchemaSection(s) => {
-            assert!(!s.fields[0].optional);
-            assert!(s.fields[1].optional);
-        }
-        _ => panic!("expected SchemaSection"),
-    }
+fn rejects_legacy_optional_schema_field_marker() {
+    let error = parse_err("schema X { a: int; b?: string; };");
+    assert!(
+        error.contains("Option<T>") && error.contains("removed"),
+        "{error}"
+    );
 }
 
 #[test]
-fn parses_nested_section_schema_field() {
-    let src = r#"schema X {
-    x: section = { host: str; port?: int; };
-};"#;
-    let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-    let prog = crate::parser::Parser::new(tokens).parse().unwrap();
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::SchemaSection(s) => {
-            assert_eq!(s.fields.len(), 1);
-            assert_eq!(s.fields[0].name, "x");
-            match &s.fields[0].shape {
-                crate::ast::SchemaFieldShape::Section(nested) => {
-                    assert_eq!(nested.len(), 2);
-                    assert_eq!(nested[0].name, "host");
-                    assert_eq!(nested[1].name, "port");
-                    assert!(nested[1].optional);
-                }
-                _ => panic!("expected Section shape"),
-            }
-        }
-        _ => panic!("expected SchemaSection"),
-    }
+fn rejects_nested_section_schema_field() {
+    let error = parse_err(r#"schema X { x: section = { host: string; port?: int; }; };"#);
+    assert!(
+        error.contains("section") && error.contains("removed"),
+        "{error}"
+    );
 }
 
 #[test]
 fn parses_import_schema() {
-    let src = r#"import schema "s.spar";"#;
+    let src = r#"use mod s;"#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
     assert_eq!(prog.items.len(), 1);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(matches!(d.kind, crate::ast::ImportKind::Schema));
-            assert_eq!(d.path, "s.spar");
+            assert!(matches!(d.kind, crate::ast::ImportKind::Bare(None)));
+            assert_eq!(d.path, "s");
         }
         _ => panic!("expected Import"),
     }
@@ -751,19 +726,19 @@ fn parses_import_schema() {
 
 #[test]
 fn import_schema_and_aliased_import_coexist() {
-    let src = r#"import schema "s.spar"; import "c.spar" as c;"#;
+    let src = r#"use mod s; use mod c as c;"#;
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
     assert_eq!(prog.items.len(), 2);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(matches!(d.kind, crate::ast::ImportKind::Schema))
+            assert!(matches!(d.kind, crate::ast::ImportKind::Bare(None)))
         }
         _ => panic!(),
     }
     match &prog.items[1] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(!matches!(d.kind, crate::ast::ImportKind::Schema))
+            assert!(matches!(d.kind, crate::ast::ImportKind::Bare(Some(_))))
         }
         _ => panic!(),
     }
@@ -785,67 +760,50 @@ fn non_schema_file_with_lt_gt_comparison_still_parses() {
 }
 
 #[test]
-fn parse_type_decl_with_named_and_nested_fields() {
+fn parse_type_decl_with_named_fields_and_option() {
     let src = r#"
-        type [Border]{
-            width?: int;
+        struct Border {
+            width: Option<int> = none();
         };
-        export type [Decoration]{
-            color?: str;
-            border?: Border;
-            boxShadow: section = {
-                blurRadius: int;
-            };
+        struct Shadow {
+            blurRadius: int;
+        };
+        export struct Decoration {
+            color: Option<string> = none();
+            border: Option<Border> = none();
+            boxShadow: Shadow;
         };
     "#;
     let prog = parse_ok(src);
-    assert_eq!(prog.items.len(), 2);
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::Type(t) => {
-            assert_eq!(t.name, "Border");
-            assert!(!t.exported);
-            assert_eq!(t.fields.len(), 1);
-        }
-        other => panic!("expected TopLevelItem::Type, got {:?}", other),
-    }
-    match &prog.items[1] {
-        crate::ast::TopLevelItem::Type(t) => {
-            assert_eq!(t.name, "Decoration");
-            assert!(t.exported);
-            assert_eq!(t.fields.len(), 3);
-            assert!(
-                matches!(t.fields[1].shape, crate::ast::TypeFieldShape::Named(ref n) if n == "Border")
-            );
-            assert!(matches!(
-                t.fields[2].shape,
-                crate::ast::TypeFieldShape::Section(_)
-            ));
-        }
-        other => panic!("expected TopLevelItem::Type, got {:?}", other),
-    }
+    assert_eq!(prog.items.len(), 3);
+    let crate::ast::TopLevelItem::Struct(decoration) = &prog.items[2] else {
+        panic!("expected Decoration type");
+    };
+    assert_eq!(decoration.name, "Decoration");
+    assert!(decoration.exported);
+    assert_eq!(decoration.items.len(), 3);
+    assert!(matches!(
+        decoration.type_decl().fields[2].shape,
+        crate::ast::TypeFieldShape::Primitive(crate::ast::SparType::Named(ref n)) if n == "Shadow"
+    ));
 }
 
 #[test]
-fn parse_section_with_type_binding() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-            image: str = "postgres:16";
-        };
-    "#;
-    let prog = parse_ok(src);
-    match &prog.items[1] {
-        crate::ast::TopLevelItem::Section(s) => {
-            let binding = s.type_binding.as_ref().expect("expected a type_binding");
-            assert_eq!(
-                binding.ty,
-                crate::ast::SparType::Named("PostgresType".into())
-            );
-        }
-        other => panic!("expected TopLevelItem::Section, got {:?}", other),
-    }
+fn rejects_inline_section_type_fields() {
+    let error = parse_err(r#"struct Decoration { boxShadow: section = { blurRadius: int; }; };"#);
+    assert!(
+        error.contains("section") && error.contains("named"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_removed_struct_type_binding() {
+    let error = parse_err("struct Postgres: Shape { image = \"postgres:16\"; };");
+    assert!(
+        error.contains("struct type bindings were removed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -860,7 +818,7 @@ fn parse_angle_bracket_schema_no_longer_parses() {
 
 #[test]
 fn parse_selective_import() {
-    let src = r#"import { A, B as C } from "shared.spar";"#;
+    let src = r#"use mod shared::{ A, B as C };"#;
     let prog = parse_ok(src);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Import(d) => match &d.kind {
@@ -878,55 +836,41 @@ fn parse_selective_import() {
 }
 
 #[test]
-fn parse_import_type_selective() {
-    let src = r#"import type { PostgresType, Border as B } from "shared.spar";"#;
-    let prog = parse_ok(src);
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::Import(d) => match &d.kind {
-            crate::ast::ImportKind::TypeSelective(items) => {
-                assert_eq!(items.len(), 2);
-                assert_eq!(items[0].name, "PostgresType");
-            }
-            other => panic!("expected TypeSelective, got {:?}", other),
-        },
-        other => panic!("expected TopLevelItem::Import, got {:?}", other),
-    }
+fn rejects_removed_import_type_selective() {
+    let error = parse_err(r#"import type { PostgresType, Border as B } from "shared.spar";"#);
+    assert!(error.contains("`import` source syntax was removed"), "{error}");
 }
 
 #[test]
 fn parse_import_as_part_of_reports_removed_syntax() {
     let err = parse_err(r#"import asPartOf "common.spar";"#);
-    assert!(
-        err.contains("asPartOf") && err.contains("removed"),
-        "got: {err}"
-    );
-    assert!(err.contains("import {"), "got: {err}");
+    assert!(err.contains("`import` source syntax was removed"), "got: {err}");
 }
 
 #[test]
-fn parse_aliased_and_schema_imports_unchanged() {
+fn parse_module_imports_with_and_without_aliases() {
     let src = r#"
-        import "db.spar" as db;
-        import "nodb.spar";
-        import schema "s.spar";
+        use mod db as db;
+        use mod nodb;
+        use mod s;
     "#;
     let prog = parse_ok(src);
     assert_eq!(prog.items.len(), 3);
     match &prog.items[0] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(matches!(&d.kind, crate::ast::ImportKind::Aliased(Some(a)) if a == "db"));
+            assert!(matches!(&d.kind, crate::ast::ImportKind::Bare(Some(a)) if a == "db"));
         }
         other => panic!("expected Import, got {:?}", other),
     }
     match &prog.items[1] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(matches!(&d.kind, crate::ast::ImportKind::Aliased(None)));
+            assert!(matches!(&d.kind, crate::ast::ImportKind::Bare(None)));
         }
         other => panic!("expected Import, got {:?}", other),
     }
     match &prog.items[2] {
         crate::ast::TopLevelItem::Import(d) => {
-            assert!(matches!(d.kind, crate::ast::ImportKind::Schema));
+            assert!(matches!(d.kind, crate::ast::ImportKind::Bare(None)));
         }
         other => panic!("expected Import, got {:?}", other),
     }
@@ -934,7 +878,7 @@ fn parse_aliased_and_schema_imports_unchanged() {
 
 #[test]
 fn parse_selective_import_rejects_empty_braces() {
-    let src = r#"import { } from "shared.spar";"#;
+    let src = r#"use mod shared::{ };"#;
     let err = parse_err(src);
     assert!(err.contains("at least one"), "got: {err}");
 }
@@ -951,26 +895,25 @@ fn parse_schema_from_decl() {
     // type {...}` isn't legal until Task 5, so this test sticks to plain
     // `SchemaFrom` declarations (parsing them doesn't require the
     // referenced type to actually exist; that's a Task 6 semantic check).
-    let src = concat!(
-        "schema Postgres from PostgresType;\n",
-        "schema? Cache from CacheType;\n",
-    );
+    let src = "schema Postgres from PostgresType;\n";
     let prog = parse_ok(src);
-    assert_eq!(prog.items.len(), 2);
+    assert_eq!(prog.items.len(), 1);
     match &prog.items[0] {
         crate::ast::TopLevelItem::SchemaFrom(sf) => {
             assert_eq!(sf.name, "Postgres");
             assert_eq!(sf.source_type, "PostgresType");
-            assert!(!sf.marker.optional);
         }
         other => panic!("expected SchemaFrom, got {:?}", other),
     }
-    match &prog.items[1] {
-        crate::ast::TopLevelItem::SchemaFrom(sf) => {
-            assert!(sf.marker.optional);
-        }
-        other => panic!("expected SchemaFrom, got {:?}", other),
-    }
+}
+
+#[test]
+fn rejects_optional_schema_from_marker() {
+    let error = parse_err("schema? Cache from CacheType;\n");
+    assert!(
+        error.contains("Option<T>") && error.contains("removed"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -978,27 +921,27 @@ fn parse_schema_file_still_rejects_non_type_imports() {
     // Task 5 flips `import type` to legal inside @SchemaFile; every OTHER
     // import form must stay rejected there — asserted now so a regression
     // in Task 5 is caught by an already-passing Task 1 test.
-    let src = concat!("schema Y { a: int; };\n", "import \"x.spar\" as x;\n",);
+    let src = concat!("schema Y { a: int; };\n", "use mod x as x;\n",);
     let _ = parse_err(src);
 }
 
 #[test]
-fn parse_schema_file_allows_import_type() {
+fn parse_schema_file_allows_ordinary_import() {
     let src = concat!(
-        "import type { PostgresType } from \"types.spar\";\n",
-        "schema Postgres { image: str; };\n",
+        "use mod types::{ PostgresType };\n",
+        "schema Postgres { image: string; };\n",
     );
     let prog = parse_ok(src);
     assert_eq!(prog.items.len(), 2);
 }
 
 #[test]
-fn parse_schema_file_still_rejects_selective_import() {
+fn parse_schema_file_allows_selective_import() {
     let src = concat!(
         "schema Y { a: int; };\n",
-        "import { PostgresType } from \"types.spar\";\n",
+        "use mod types::{ PostgresType };\n",
     );
-    let _ = parse_err(src);
+    let _ = parse_ok(src);
 }
 
 #[test]
@@ -1011,73 +954,67 @@ fn parse_schema_file_rejects_removed_as_part_of_syntax() {
 }
 
 #[test]
-fn parse_spread_inside_nested_field_body() {
+fn parse_spread_inside_dynamic_record_field() {
     let src = r#"
-        [Postgres] -> PostgresType {
-            image: "postgres:16";
-            environment: { ...ProductionEnvironment; };
+        struct Postgres {
+            image: string = "postgres:16";
+            environment: Record = { ...ProductionEnvironment; };
         };
     "#;
     let prog = parse_ok(src);
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::Section(sd) => {
-            let env_field = sd
-                .items
-                .iter()
-                .find_map(|it| {
-                    if let crate::ast::SectionItem::Field(f) = it {
-                        if f.name == "environment" {
-                            return Some(f);
-                        }
-                    }
-                    None
-                })
-                .expect("expected an environment field");
-            match &env_field.value {
-                Some(crate::ast::FieldValue::Nested(items)) => {
-                    assert_eq!(items.len(), 1);
-                    assert!(matches!(items[0], crate::ast::SectionItem::Spread(_)));
-                }
-                other => panic!("expected FieldValue::Nested, got {:?}", other),
-            }
-        }
-        other => panic!("expected TopLevelItem::Section, got {:?}", other),
-    }
+    let crate::ast::TopLevelItem::Struct(sd) = &prog.items[0] else {
+        panic!("expected struct")
+    };
+    let env_field = sd
+        .items
+        .iter()
+        .find_map(|item| match item {
+            crate::ast::ObjectItem::Field(field) if field.name == "environment" => Some(field),
+            _ => None,
+        })
+        .expect("environment field");
+    let Some(crate::ast::FieldValue::Expr(crate::ast::Expr::Object(items, _))) = &env_field.value
+    else {
+        panic!(
+            "expected dynamic object expression, got {:?}",
+            env_field.value
+        );
+    };
+    assert_eq!(items.len(), 1);
+    assert!(matches!(items[0], crate::ast::ObjectItem::Spread(_)));
 }
 
 #[test]
-fn parse_spread_mixed_with_fields_inside_nested_body() {
+fn parse_spread_mixed_with_fields_inside_dynamic_record() {
     let src = r#"
-        [Postgres] -> PostgresType {
-            image: "postgres:16";
-            environment: {
+        struct Postgres {
+            image: string = "postgres:16";
+            environment: Record = {
                 ...ProductionEnvironment;
                 port: "3000";
             };
         };
     "#;
     let prog = parse_ok(src);
-    match &prog.items[0] {
-        crate::ast::TopLevelItem::Section(sd) => {
-            let env_field = sd
-                .items
-                .iter()
-                .find_map(|it| {
-                    if let crate::ast::SectionItem::Field(f) = it {
-                        if f.name == "environment" {
-                            return Some(f);
-                        }
-                    }
-                    None
-                })
-                .expect("expected an environment field");
-            match &env_field.value {
-                Some(crate::ast::FieldValue::Nested(items)) => assert_eq!(items.len(), 2),
-                other => panic!("expected FieldValue::Nested, got {:?}", other),
-            }
-        }
-        other => panic!("expected TopLevelItem::Section, got {:?}", other),
-    }
+    let crate::ast::TopLevelItem::Struct(sd) = &prog.items[0] else {
+        panic!("expected struct")
+    };
+    let env_field = sd
+        .items
+        .iter()
+        .find_map(|item| match item {
+            crate::ast::ObjectItem::Field(field) if field.name == "environment" => Some(field),
+            _ => None,
+        })
+        .expect("environment field");
+    let Some(crate::ast::FieldValue::Expr(crate::ast::Expr::Object(items, _))) = &env_field.value
+    else {
+        panic!(
+            "expected dynamic object expression, got {:?}",
+            env_field.value
+        );
+    };
+    assert_eq!(items.len(), 2);
 }
 
 // ── SparType::Named ──────────────────────────────────────────────────────────
@@ -1123,40 +1060,27 @@ fn parse_function_param_and_return_with_named_type() {
 }
 
 #[test]
-fn parse_section_field_with_explicit_named_type_and_eq_disambiguates_as_type() {
-    let src = "[Tree]{ root: Leaf = someExpr; };";
+fn parse_struct_field_with_explicit_named_type_and_eq_disambiguates_as_type() {
+    let src = "struct Tree { root: Leaf = someExpr; };";
     let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
     let program = crate::parser::Parser::new(tokens).parse().unwrap();
-    let crate::ast::TopLevelItem::Section(s) = &program.items[0] else {
-        panic!("expected section")
+    let crate::ast::TopLevelItem::Struct(s) = &program.items[0] else {
+        panic!("expected struct")
     };
-    let crate::ast::SectionItem::Field(f) = &s.items[0] else {
+    let crate::ast::ObjectItem::Field(f) = &s.items[0] else {
         panic!("expected field")
     };
     assert_eq!(f.ty, Some(crate::ast::SparType::Named("Leaf".to_string())));
 }
 
 #[test]
-fn parse_section_field_bare_ident_no_eq_is_still_untyped_value_regression() {
-    let src = "[Man] -> Human { name: someVar; };";
-    let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-    let program = crate::parser::Parser::new(tokens).parse().unwrap();
-    let crate::ast::TopLevelItem::Section(s) = &program.items[0] else {
-        panic!("expected section")
-    };
-    let crate::ast::SectionItem::Field(f) = &s.items[0] else {
-        panic!("expected field")
-    };
-    assert_eq!(f.ty, None);
-    assert!(matches!(
-        &f.value,
-        Some(crate::ast::FieldValue::Expr(
-            crate::ast::Expr::NamespaceRef(_)
-        ))
-    ));
+fn rejects_bound_struct_field_bare_ident() {
+    let error = parse_err("struct Man: Human { name: someVar; };");
+    assert!(
+        error.contains("struct type bindings were removed"),
+        "{error}"
+    );
 }
-
-// ── Expr::Object ──────────────────────────────────────────────────────────────
 
 #[test]
 fn parse_bare_object_literal_as_var_value() {
@@ -1199,8 +1123,8 @@ fn parse_object_literal_with_spread() {
     let Some(crate::ast::Expr::Object(items, _)) = &v.value else {
         panic!("expected object literal")
     };
-    assert!(matches!(&items[0], crate::ast::SectionItem::Spread(_)));
-    assert!(matches!(&items[1], crate::ast::SectionItem::Field(_)));
+    assert!(matches!(&items[0], crate::ast::ObjectItem::Spread(_)));
+    assert!(matches!(&items[1], crate::ast::ObjectItem::Field(_)));
 }
 
 // ── enum declarations ─────────────────────────────────────────────────────────
@@ -1215,7 +1139,8 @@ fn parse_enum_decl_basic() {
     };
     assert_eq!(e.name, "Devices");
     assert!(!e.exported);
-    assert_eq!(e.variants, vec!["Ios", "Android", "Windows", "MacOs"]);
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, vec!["Ios", "Android", "Windows", "MacOs"]);
 }
 
 #[test]
@@ -1237,7 +1162,8 @@ fn parse_enum_decl_trailing_comma_allowed() {
     let crate::ast::TopLevelItem::Enum(e) = &program.items[0] else {
         panic!("expected enum")
     };
-    assert_eq!(e.variants, vec!["Ios", "Android"]);
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, vec!["Ios", "Android"]);
 }
 
 #[test]
@@ -1311,7 +1237,7 @@ fn parse_function_group_rejects_nested_function_group() {
 
 #[test]
 fn parse_dot_field_access() {
-    let src = "var x: str = person.name;";
+    let src = "var x: string = person.name;";
     let prog = parse_ok(src);
     let crate::ast::TopLevelItem::Var(v) = &prog.items[0] else {
         panic!("expected var")
@@ -1326,7 +1252,7 @@ fn parse_dot_field_access() {
 fn parse_dot_after_index() {
     // The bug this redesign fixes as a side effect: chaining a field
     // access after an index used to be a parse error.
-    let src = "var x: str = people[0].name;";
+    let src = "var x: string = people[0].name;";
     let prog = parse_ok(src);
     let crate::ast::TopLevelItem::Var(v) = &prog.items[0] else {
         panic!("expected var")
@@ -1344,7 +1270,7 @@ fn parse_dot_after_index() {
 
 #[test]
 fn parse_dot_chain_multi_hop() {
-    let src = "var x: str = a.b.c;";
+    let src = "var x: string = a.b.c;";
     let prog = parse_ok(src);
     let crate::ast::TopLevelItem::Var(v) = &prog.items[0] else {
         panic!("expected var")
@@ -1391,30 +1317,25 @@ fn parses_try_catch_without_binding() {
 #[test]
 fn parses_canonical_struct_and_list_types() {
     use crate::ast::{SparType, TopLevelItem};
-
     let program = parse_ok(
-        "type Pair<T, V> { left: T; right: V; }; \
-         struct Example: Pair<str, int> { left = \"hello\"; right = 42; }; \
-         var values: List<str> = [\"a\", \"b\"];",
+        r#"struct Pair<T, V> { left: T; right: V; }; var example: Pair<string, int> = Pair<string, int>(left: "hello", right: 42); var values: List<string> = ["a", "b"];"#,
     );
-
-    let TopLevelItem::Type(pair) = &program.items[0] else {
-        panic!("expected type")
+    let TopLevelItem::Struct(pair) = &program.items[0] else {
+        panic!("expected struct");
     };
-    assert_eq!(pair.name, "Pair");
-    let TopLevelItem::Section(example) = &program.items[1] else {
-        panic!("expected unified struct section")
+    assert_eq!(pair.type_parameters.len(), 2);
+    let TopLevelItem::Var(example) = &program.items[1] else {
+        panic!("expected variable");
     };
-    assert_eq!(example.path, ["Example"]);
     assert_eq!(
-        example.type_binding.as_ref().map(|binding| &binding.ty),
-        Some(&SparType::Applied {
+        example.ty,
+        SparType::Applied {
             name: "Pair".into(),
-            arguments: vec![SparType::Str, SparType::Int],
-        })
+            arguments: vec![SparType::Str, SparType::Int]
+        }
     );
     let TopLevelItem::Var(values) = &program.items[2] else {
-        panic!("expected var")
+        panic!("expected variable");
     };
     assert_eq!(values.ty, SparType::List(Box::new(SparType::Str)));
 }
@@ -1425,14 +1346,14 @@ fn parses_private_export_struct_and_ignored_catch() {
 
     let program = parse_ok(
         "private struct Internal { debug: bool = true; }; \
-         export struct Public { name: str = \"spar\"; }; \
+         export struct Public { name: string = \"spar\"; }; \
          function main() -> void { try { return; } catch { return; } };",
     );
-    let TopLevelItem::Section(internal) = &program.items[0] else {
+    let TopLevelItem::Struct(internal) = &program.items[0] else {
         panic!()
     };
     assert!(internal.private);
-    let TopLevelItem::Section(public) = &program.items[1] else {
+    let TopLevelItem::Struct(public) = &program.items[1] else {
         panic!()
     };
     assert!(public.exported);
@@ -1446,125 +1367,117 @@ fn parses_private_export_struct_and_ignored_catch() {
 }
 
 #[test]
-fn parses_legacy_sections_and_list_types_to_compatibility_nodes() {
+fn canonical_struct_and_legacy_list_type_parse_together() {
     use crate::ast::{SparType, TopLevelItem};
 
-    let program = parse_ok("[Legacy] { ports: [int] = [1, 2]; };");
-    let TopLevelItem::Section(section) = &program.items[0] else {
+    let program = parse_ok("struct Legacy { ports: [int] = [1, 2]; };");
+    let TopLevelItem::Struct(struct_decl) = &program.items[0] else {
         panic!()
     };
-    let crate::ast::SectionItem::Field(field) = &section.items[0] else {
+    let crate::ast::ObjectItem::Field(field) = &struct_decl.items[0] else {
         panic!()
     };
     assert_eq!(field.ty, Some(SparType::List(Box::new(SparType::Int))));
 }
 
 #[test]
-fn rejects_generic_struct_declarations_with_actionable_message() {
-    let error = parse_err("struct BoxValue<T> { value: T; };");
-    assert!(
-        error.contains("structs are concrete values and cannot declare type parameters"),
-        "{error}"
-    );
-    assert!(error.contains("generic `type`"), "{error}");
+fn accepts_generic_struct_declarations() {
+    let program = parse_ok("struct BoxValue<T> { value: T; };");
+    let crate::ast::TopLevelItem::Struct(decl) = &program.items[0] else {
+        panic!("expected struct");
+    };
+    assert_eq!(decl.type_parameters.len(), 1);
+    assert_eq!(decl.type_parameters[0].name, "T");
 }
 
 #[test]
 fn native_shell_words_are_contextual_names_outside_construct_position() {
     let program = parse_ok(
         r#"
-        type Tool {
-            command: str;
-            exec: str;
-            shell: str;
+        struct Tool {
+            command: string;
+            exec: string;
+            shell: string;
         };
-        var command: str = "run";
-        var exec: str = command;
-        var shell: str = exec;
+        var command: string = "run";
+        var exec: string = command;
+        var shell: string = exec;
         var tool: Tool = { command: command; exec: exec; shell: shell; };
-        function echoFields(command: str, exec: str, shell: str) -> str {
+        function echoFields(command: string, exec: string, shell: string) -> string {
             return command;
         };
-        var result: str = echoFields(command: tool.command, exec: tool.exec, shell: tool.shell);
+        var result: string = echoFields(command: tool.command, exec: tool.exec, shell: tool.shell);
         "#,
     );
     assert!(!program.items.is_empty());
 }
 
 #[test]
-fn command_exec_and_shell_construct_forms_remain_reserved_in_construct_position() {
+fn exec_and_shell_construct_forms_remain_reserved_in_construct_position() {
     let program = parse_ok(
         r#"
-        var one: shell = command echo one;
-        var two: shell = shell { echo two; };
-        function run() -> section { return exec { echo three; }; };
+        var two: __shell = __shell { echo two; };
+        function run() -> __shell { return exec { echo three; }; };
         "#,
     );
-    assert_eq!(program.items.len(), 3);
+    assert_eq!(program.items.len(), 2);
 }
 
 #[test]
-fn emit_attribute_attaches_to_struct_and_var() {
-    use crate::ast::TopLevelItem;
-    let program = parse_ok(
-        "#[emit]\nstruct Server { port: int = 1; };\n#[emit]\nvar version: str = \"1\";\nstruct Plain { a: int = 1; };\n",
-    );
-    let TopLevelItem::Section(server) = &program.items[0] else {
-        panic!("section")
-    };
-    assert!(server.is_emit());
-    let TopLevelItem::Var(version) = &program.items[1] else {
-        panic!("var")
-    };
-    assert!(version.is_emit());
-    let TopLevelItem::Section(plain) = &program.items[2] else {
-        panic!("section")
-    };
-    assert!(!plain.is_emit());
+fn emit_attribute_is_rejected_with_migration_hint() {
+    for declaration in [
+        "var version: string = \"1\";",
+        "struct Server { port: int = 1; };",
+    ] {
+        let error = parse_ok_result(&format!("#[emit]\n{declaration}")).unwrap_err();
+        assert!(
+            error.to_string().contains("`#[emit]` was removed"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("sparOutput: Record"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
-fn emit_attribute_works_with_export_and_private_and_stacking() {
-    use crate::ast::TopLevelItem;
-    let program = parse_ok(
-        "#[emit]\n#[emit]\nexport var a: int = 1;\n#[emit]\nprivate struct B { x: int = 1; };\n",
-    );
-    let TopLevelItem::Var(a) = &program.items[0] else {
-        panic!("var")
-    };
-    assert_eq!(a.attributes.len(), 2);
-    let TopLevelItem::Section(b) = &program.items[1] else {
-        panic!("section")
-    };
-    assert!(b.is_emit() && b.private);
+fn old_emit_is_rejected_even_on_exported_or_private_items() {
+    for declaration in [
+        "export var a: int = 1;",
+        "private struct B { x: int = 1; };",
+    ] {
+        let error = parse_ok_result(&format!("#[emit]\n{declaration}")).unwrap_err();
+        assert!(
+            error.to_string().contains("`#[emit]` was removed"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
 fn unknown_attribute_is_rejected_with_valid_names() {
-    let err = parse_ok_result("#[serialize]\nstruct A { x: int = 1; };").unwrap_err();
-    let text = err.to_string();
-    assert!(text.contains("unknown attribute `#[serialize]`"), "{text}");
-    assert!(text.contains("valid attributes: emit"), "{text}");
+    let source = "#[serialize]\nstruct A { x: int = 1; };";
+    assert!(parse_ok_result(source).is_ok());
+    let errors = crate::Compiler::new(crate::CompileOptions {
+        evaluate: false,
+        ..crate::CompileOptions::default()
+    })
+    .compile(source)
+    .errors;
+    assert!(errors.iter().any(|error| error.to_string().contains("unknown attribute `#[serialize]`")), "{errors:#?}");
 }
 
 #[test]
 fn attribute_on_function_is_rejected() {
     let err = parse_ok_result("#[emit]\nfunction f() -> int { return 1; };").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only valid on top-level structs and vars"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("`#[emit]` was removed"), "{err}");
 }
 
 #[test]
 fn dangling_attribute_at_end_of_file_is_rejected() {
     let err = parse_ok_result("var a: int = 1;\n#[emit]\n").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only valid on top-level structs and vars"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("`#[emit]` was removed"), "{err}");
 }
 
 #[test]
@@ -1575,4 +1488,352 @@ fn attribute_on_field_is_rejected() {
             .contains("only valid on top-level structs and vars"),
         "{err}"
     );
+}
+
+#[test]
+fn rejects_legacy_nullable_question_mark_with_option_migration_hint() {
+    for source in [
+        "var name?: string;",
+        "struct UserType { sex?: string; };",
+        "struct User { sex?: string = \"male\"; };",
+    ] {
+        let error = parse_err(source);
+        assert!(error.contains("Option<T>"), "{source}: {error}");
+        assert!(error.contains("none()"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn fallback_operator_remains_independent_from_removed_nullable_syntax() {
+    use crate::ast::{BinOp, Expr, TopLevelItem};
+
+    let program = parse_ok("var value: int = maybe ?? 7;");
+    let TopLevelItem::Var(value) = &program.items[0] else {
+        panic!("expected var");
+    };
+    let Some(Expr::BinaryOp(binary)) = &value.value else {
+        panic!("expected fallback expression");
+    };
+    assert_eq!(binary.op, BinOp::Fallback);
+}
+
+#[test]
+fn legacy_sections_and_section_type_annotations_are_rejected() {
+    let legacy = parse_err("[Server] { port: int = 8080; };");
+    assert!(legacy.contains("struct"), "{legacy}");
+
+    let annotation = parse_err("var config: section = { port: 8080; };");
+    assert!(
+        annotation.contains("section") && annotation.contains("Record"),
+        "{annotation}"
+    );
+
+    let field_shape = parse_err("struct Root { server: section; };");
+    assert!(
+        field_shape.contains("named") || field_shape.contains("type"),
+        "{field_shape}"
+    );
+}
+
+#[test]
+fn dynamic_object_literals_remain_expressions_not_sections() {
+    use crate::ast::{Expr, TopLevelItem};
+
+    let program = parse_ok("var config: Record = { key: \"value\"; };");
+    let TopLevelItem::Var(config) = &program.items[0] else {
+        panic!("expected variable");
+    };
+    assert!(matches!(config.value, Some(Expr::Object(_, _))));
+}
+
+#[test]
+fn named_type_constructor_is_the_typed_nesting_surface() {
+    use crate::ast::{Expr, TopLevelItem};
+
+    let program = parse_ok(
+        "struct Address { city: string = \"\"; }; var address: Address = Address(city: \"Awka\");",
+    );
+    let TopLevelItem::Var(address) = &program.items[1] else {
+        panic!("expected address variable");
+    };
+    let Some(Expr::Call { name, args, .. }) = &address.value else {
+        panic!("expected constructor call");
+    };
+    assert_eq!(name, "Address");
+    assert_eq!(args.len(), 1);
+    assert_eq!(args[0].param_name, "city");
+}
+
+#[test]
+fn fn_is_the_canonical_function_declaration_keyword() {
+    let program = parse_ok("fn answer(value: int) -> int { return value; };");
+    assert!(matches!(
+        program.items[0],
+        crate::ast::TopLevelItem::Function(_)
+    ));
+}
+
+#[test]
+fn function_remains_a_compatibility_alias() {
+    let program = parse_ok("function answer(value: int) -> int { return value; };");
+    assert!(matches!(
+        program.items[0],
+        crate::ast::TopLevelItem::Function(_)
+    ));
+}
+
+#[test]
+fn pipe_closures_parse_for_zero_and_multiple_parameters() {
+    use crate::ast::{ClosureBody, Expr, TopLevelItem};
+
+    let program = parse_ok(
+        "var zero: fn() -> int = || 42;\n\
+         var add: fn(left: int, right: int) -> int = |left: int, right: int| left + right;",
+    );
+    let TopLevelItem::Var(zero) = &program.items[0] else {
+        panic!("expected zero closure")
+    };
+    assert!(
+        matches!(zero.value, Some(Expr::Closure { ref params, body: ClosureBody::Expr(_), .. }) if params.is_empty())
+    );
+    let TopLevelItem::Var(add) = &program.items[1] else {
+        panic!("expected add closure")
+    };
+    assert!(
+        matches!(add.value, Some(Expr::Closure { ref params, body: ClosureBody::Expr(_), .. }) if params.len() == 2)
+    );
+}
+
+#[test]
+fn pipe_closure_block_body_and_return_type_parse() {
+    let program =
+        parse_ok("var clamp: fn(value: int) -> int = |value: int| -> int { return value; };");
+    assert!(matches!(
+        &program.items[0],
+        crate::ast::TopLevelItem::Var(crate::ast::VarDecl {
+            value: Some(crate::ast::Expr::Closure {
+                return_type: Some(crate::ast::SparType::Int),
+                ..
+            }),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn positional_ordinary_calls_are_rejected_with_named_argument_hint() {
+    let error = parse_err("var value: int = parseInt(\"42\");");
+    assert!(
+        error.contains("by name") || error.contains("parameter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn named_method_calls_preserve_argument_names() {
+    let program = parse_ok("var value: int = items.insert(index: 0, value: 7);");
+    let crate::ast::TopLevelItem::Var(var) = &program.items[0] else {
+        panic!("expected var")
+    };
+    let Some(crate::ast::Expr::MethodCall { args, .. }) = &var.value else {
+        panic!("expected method call")
+    };
+    assert_eq!(args.len(), 2);
+    assert_eq!(args[0].param_name, "index");
+    assert_eq!(args[1].param_name, "value");
+}
+
+#[test]
+fn marker_is_not_an_identifier_or_call_head() {
+    for src in [
+        "var x: int = ~ foo;",
+        "function f() -> int { ~(1); return 0; };",
+        "function f() -> int { var a: int = 1; a.~; return 0; };",
+        "function f() -> int { return ~ foo; };",
+    ] {
+        assert!(
+            crate::lexer::Lexer::new(src).tokenize().is_err()
+                || crate::parser::Parser::new(crate::lexer::Lexer::new(src).tokenize().unwrap())
+                    .parse()
+                    .is_err(),
+            "{src} must not parse"
+        );
+    }
+}
+
+#[test]
+fn command_is_an_ordinary_call_name_and_struct_field() {
+    parse_ok(
+        r#"
+        struct Tool { command: string = "x"; };
+        function command(name: string) -> string { return name; };
+        var out: string = command(name: "x");
+        "#,
+    );
+}
+
+#[test]
+fn user_source_cannot_spell_the_shell_type() {
+    for src in [
+        "function main() -> shell { return 0; };",
+        "var x: shell = 1;",
+        "var p: int = shell { echo hi; };",
+    ] {
+        let err = crate::parser::Parser::new(crate::lexer::Lexer::new(src).tokenize().unwrap())
+            .parse()
+            .unwrap_err();
+        let text = format!("{err:?}");
+        assert!(text.contains("ShellResult"), "{src}: {text}");
+    }
+}
+
+#[test]
+fn internal_spelling_still_parses() {
+    let src = "function main() -> int { var p: __shell = __shell { echo hi; }; return 0; };";
+    assert!(
+        crate::parser::Parser::new(crate::lexer::Lexer::new(src).tokenize().unwrap())
+            .parse()
+            .is_ok()
+    );
+}
+
+fn parse_src(src: &str) -> Result<crate::ast::Program, String> {
+    let tokens = crate::lexer::Lexer::new(src)
+        .tokenize()
+        .map_err(|e| format!("{e:?}"))?;
+    crate::parser::Parser::new(tokens)
+        .parse()
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn shell_variable_is_legal_before_a_block() {
+    for src in [
+        "function f() -> int { var shell: bool = true; if shell { return 1; } return 0; };",
+        "function f() -> int { var shell: [int] = [1]; for x in shell { return x; } return 0; };",
+        "function f() -> int { var shell: int = 1; while shell > 0 { break; } return 0; };",
+        "function f() -> int { var shell: int = 1; while shell { break; } return 0; };",
+        "function f() -> [int] { var shell: [int] = [1]; return for x in shell { x }; };",
+        "function f() -> int { var shell: bool = false; if shell { return 1; } else if shell { return 2; } return 0; };",
+    ] {
+        parse_src(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+#[test]
+fn shell_block_at_statement_start_gives_migration_error() {
+    for src in [
+        "function f() -> int { shell { echo hi; }; return 0; };",
+        "function f() -> int { var r: int = shell { echo hi; }; return 0; };",
+        "function f() -> int { var r: shell = 1; return 0; };",
+    ] {
+        let err = parse_src(src).unwrap_err();
+        assert!(err.contains("ShellResult"), "{src}: {err}");
+    }
+}
+
+#[test]
+fn exec_shell_gives_migration_error() {
+    let err =
+        parse_src("function f() -> int { var r: ExecResult = exec shell { true; }; return 0; };")
+            .unwrap_err();
+    assert!(err.contains("ShellResult") && err.contains('~'), "{err}");
+}
+
+#[test]
+fn bare_command_in_a_plain_function_suggests_the_marker() {
+    let error = parse_err("function main() -> int {\n    echo hi;\n    return 0;\n};");
+    assert!(
+        error.contains("only function calls may be used as expression statements"),
+        "{error}"
+    );
+    assert!(
+        error.contains("~ echo hi") && error.contains("ShellResult"),
+        "{error}"
+    );
+}
+
+#[test]
+fn bare_command_hint_is_not_attached_to_other_expression_statements() {
+    let error = parse_err("function main() -> int { 42; return 0; };");
+    assert!(!error.contains("ShellResult"), "{error}");
+}
+
+#[test]
+fn bare_command_with_flag_uses_actual_command_text_in_hint() {
+    let error = parse_err("function main() -> int {\n    ls -la;\n    return 0;\n};");
+    assert!(error.contains("`~ ls -la`"), "{error}");
+}
+
+#[test]
+fn bare_command_hint_never_fabricates_command_text() {
+    for src in [
+        "echo \"hi\";",
+        "ls --color=auto;",
+        "grep a *.txt;",
+        "echo 007;",
+    ] {
+        let error = parse_err(&format!(
+            "function main() -> int {{\n    {src}\n    return 0;\n}};"
+        ));
+        assert!(error.contains("ShellResult"), "{src}: {error}");
+        assert!(error.contains("`~ <command>`"), "{src}: {error}");
+    }
+}
+
+#[test]
+fn bare_command_hint_is_tentative_and_exact_when_given() {
+    let error = parse_err("function main() -> int {\n    x y;\n    return 0;\n};");
+    assert!(
+        error.contains("if you meant to run a shell command"),
+        "{error}"
+    );
+    let error = parse_err("function main() -> int {\n    echo hi;\n    return 0;\n};");
+    assert!(error.contains("`~ echo hi`"), "{error}");
+    let error = parse_err("function main() -> int {\n    a / b;\n    return 0;\n};");
+    assert!(!error.contains("ShellResult"), "{error}");
+}
+
+#[test]
+fn the_removed_command_keyword_is_named_and_dropped_from_the_hint() {
+    let error = parse_err("function main() -> int {\n    command echo hi;\n    return 0;\n};");
+    assert!(error.contains("`command` keyword was removed"), "{error}");
+    assert!(error.contains("`~ echo hi`"), "{error}");
+    assert!(!error.contains("~ command"), "{error}");
+}
+
+#[test]
+fn enum_variants_may_carry_named_fields() {
+    let tokens = crate::lexer::Lexer::new("enum Rule { File(name: string), Env(name: string, value: int), Always };")
+        .tokenize()
+        .unwrap();
+    let program = crate::parser::Parser::new(tokens).parse().unwrap();
+    let crate::ast::TopLevelItem::Enum(e) = &program.items[0] else {
+        panic!("expected enum")
+    };
+    assert_eq!(e.variants[0].name, "File");
+    assert_eq!(e.variants[0].fields.len(), 1);
+    assert_eq!(e.variants[1].fields.len(), 2);
+    assert!(e.variants[2].fields.is_empty());
+}
+
+#[test]
+fn match_expression_parses_bindings_renames_and_wildcard() {
+    let src = "fn f(r: Rule) -> int { return match r { Rule::File(name) => 1, Rule::Env(name: n, value) => 2, _ => 3, }; };";
+    let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
+    let program = crate::parser::Parser::new(tokens).parse().unwrap();
+    let crate::ast::TopLevelItem::Function(f) = &program.items[0] else {
+        panic!("expected function")
+    };
+    let crate::ast::Statement::Return(crate::ast::ReturnValue::Expr(crate::ast::Expr::Match { arms, .. }), _) =
+        &f.body.stmts[0]
+    else {
+        panic!("expected return match")
+    };
+    assert_eq!(arms.len(), 3);
+    let crate::ast::Pattern::Variant { bindings, .. } = &arms[1].pattern else {
+        panic!("expected variant pattern")
+    };
+    assert_eq!((bindings[0].field.as_str(), bindings[0].local.as_str()), ("name", "n"));
+    assert!(matches!(arms[2].pattern, crate::ast::Pattern::Wildcard(_)));
 }

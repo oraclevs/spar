@@ -38,7 +38,7 @@ pub struct ResolvedNode {
 #[derive(Debug)]
 pub struct ResolvedGraph {
     /// alias → `PackageId`, for the resolved root project's own
-    /// `[Dependencies]` (after applying its own `[Overrides]`).
+    /// `struct Dependencies` (after applying its own `struct Overrides`).
     pub root: BTreeMap<String, PackageId>,
     pub nodes: BTreeMap<PackageId, ResolvedNode>,
 }
@@ -165,11 +165,11 @@ impl<'a> DependencyResolver<'a> {
                     .provider
                     .fetch_github(owner, repo, selector, self.network)?;
                 let id = github_package_id(owner, repo, &fetched.commit);
-                let manifest_path = fetched.directory.path().join("spar.package.spar");
+                let manifest_path = fetched.directory.path().join("SparManifest.spar");
                 let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|e| {
                     PackageError::NotFound {
                         message: format!(
-                            "github:{owner}/{repo}@{}: no spar.package.spar: {e}",
+                            "github:{owner}/{repo}@{}: no SparManifest.spar: {e}",
                             fetched.commit
                         ),
                     }

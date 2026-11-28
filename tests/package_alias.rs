@@ -12,7 +12,7 @@ fn hyphenated_alias_is_rejected_before_anything_is_written() {
     let project = temp.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
     commands::init(&project, "app", PackageKind::Application).unwrap();
-    let manifest_before = std::fs::read_to_string(project.join("spar.package.spar")).unwrap();
+    let manifest_before = std::fs::read_to_string(project.join("SparManifest.spar")).unwrap();
 
     let error = commands::add(
         &project,
@@ -34,7 +34,7 @@ fn hyphenated_alias_is_rejected_before_anything_is_written() {
         "suggests a valid spelling: {text}"
     );
     assert_eq!(
-        std::fs::read_to_string(project.join("spar.package.spar")).unwrap(),
+        std::fs::read_to_string(project.join("SparManifest.spar")).unwrap(),
         manifest_before
     );
 }

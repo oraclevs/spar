@@ -70,7 +70,7 @@ fn execute_never_invokes_an_imported_modules_main() {
     fs::write(
         directory.path().join("app.spar"),
         r#"
-            import "library.spar" as library;
+            use mod library as library;
             var importedValue: int = library.value;
             function main() -> int { return importedValue; };
         "#,
@@ -87,10 +87,10 @@ fn execute_never_invokes_an_imported_modules_main() {
 #[test]
 fn shell_main_maps_the_plan_status() {
     let success = Engine::default()
-        .execute_source("function main() -> shell { return shell { true; }; };")
+        .execute_source("function main() -> __shell { return __shell { true; }; };")
         .unwrap();
     let failure = Engine::default()
-        .execute_source("function main() -> shell { return shell { false; }; };")
+        .execute_source("function main() -> __shell { return __shell { false; }; };")
         .unwrap();
 
     assert_eq!(success.exit_status, 0);
@@ -104,12 +104,11 @@ fn emit_keeps_public_configuration_and_hides_internal_values() {
         directory.path().join("config.spar"),
         r#"
             var internal: int = 1;
-            #[emit]
             var visible: int = 2;
             export var exportedButUnmarked: int = 3;
-            #[emit]
-            [Public] { name: str = "spar"; };
-            private [Private] { token: str = "hidden"; };
+            struct Public { name: string = "spar"; };
+            private struct Private { token: string = "hidden"; };
+            var sparOutput: Record = { visible: visible; Public: Public(); };
         "#,
     )
     .unwrap();
@@ -165,8 +164,8 @@ fn unix_shell_pipe_keeps_existing_process_semantics() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            function main() -> shell {
-                return shell { printf spar | cat; };
+            function main() -> __shell {
+                return __shell { printf spar | cat; };
             };
             "#,
         )

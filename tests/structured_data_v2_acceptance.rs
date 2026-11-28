@@ -1,3 +1,4 @@
+use spar::Shared;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -9,14 +10,14 @@ use spar::{CompileOptions, Engine, SchemaType, StreamResource, TableValue, Value
 #[test]
 fn v2_runtime_acceptance_covers_record_schema_table_and_lazy_stream() {
     let rows = vec![
-        Value::Object(indexmap::IndexMap::from([
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Obi".into())),
             ("age".into(), Value::Int(24)),
-        ])),
-        Value::Object(indexmap::IndexMap::from([
+        ]))),
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Ada".into())),
             ("age".into(), Value::Int(31)),
-        ])),
+        ]))),
     ];
 
     let table = TableValue::from_records(rows).expect("record rows should infer a table schema");
@@ -43,9 +44,9 @@ fn v2_language_acceptance_composes_data_functions_and_value_methods() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { collectTable, filter, groupBy, get, select } from "std/data";
+            use pkg std::data::{ collectTable, filter, groupBy, get, select };
 
-            struct User { name: str = ""; team: str = ""; active: bool = false; };
+            struct User { name: string = ""; team: string = ""; active: bool = false; };
 
             function main() -> int {
                 var users: Table<User> = [
@@ -55,15 +56,15 @@ fn v2_language_acceptance_composes_data_functions_and_value_methods() {
                 ] |> collectTable();
 
                 var active: Table<User> = users
-                    |> filter(fn(user: User) -> bool => user.active);
-                var projected: Table<Record> = active |> select(["name", "team"]);
-                var groups: Map<str, Table<User>> = users
-                    |> groupBy(fn(user: User) -> str => user.team);
+                    |> filter(predicate: |value: User| value.active);
+                var projected: Table<Record> = active |> select(fields: ["name", "team"]);
+                var groups: Map<string, Table<User>> = users
+                    |> groupBy(key: |value: User| value.team);
 
                 if projected.count() != 2 { return 1; }
-                if active.take(1).count() != 1 { return 2; }
-                if get(source: groups, key: "red").count() != groups.get("red").count() { return 3; }
-                if !"  spar  ".trim().upper().contains("SPAR") { return 4; }
+                if active.take(count: 1).count() != 1 { return 2; }
+                if get(source: groups, key: "red").count() != groups.get(key: "red").unwrap().count() { return 3; }
+                if !"  spar  ".trim().upper().contains(needle: "SPAR") { return 4; }
                 return 0;
             };
             "#,
@@ -78,18 +79,18 @@ fn v2_language_acceptance_covers_option_and_result_values() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { some, none, ok, err } from "std";
+            use pkg std::{ some, none, ok, err };
 
             function main() -> int {
                 var someValue: Option<int> = some<int>(value: 7);
                 var noneValue: Option<int> = none<int>();
-                var okValue: Result<int, str> = ok<int, str>(value: 11);
-                var errValue: Result<int, str> = err<int, str>(error: "boom");
+                var okValue: Result<int, string> = ok<int, string>(value: 11);
+                var errValue: Result<int, string> = err<int, string>(error: "boom");
 
-                if someValue.unwrapOr(0) != 7 { return 1; }
-                if noneValue.unwrapOr(9) != 9 { return 2; }
-                if okValue.unwrapOr(0) != 11 { return 3; }
-                if errValue.unwrapOr(13) != 13 { return 4; }
+                if someValue.unwrapOr(fallback: 0) != 7 { return 1; }
+                if noneValue.unwrapOr(fallback: 9) != 9 { return 2; }
+                if okValue.unwrapOr(fallback: 0) != 11 { return 3; }
+                if errValue.unwrapOr(fallback: 13) != 13 { return 4; }
                 if !errValue.isErr() || !okValue.isOk() { return 5; }
                 return 0;
             };

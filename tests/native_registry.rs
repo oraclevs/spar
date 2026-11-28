@@ -75,7 +75,7 @@ fn public_native_arguments_are_typechecked_from_registry_signature() {
 
     assert!(errors.iter().any(|error| {
         let text = error.to_string();
-        text.contains("expects int") && text.contains("got str")
+        text.contains("expects int") && text.contains("got string")
     }));
 }
 
@@ -110,7 +110,7 @@ fn registered_native_method_uses_common_method_resolution_and_runtime_dispatch()
     let mut natives = NativeRegistry::new();
     natives
         .register_method(NativeMethod::sync(
-            "str",
+            "string",
             "nativeLength",
             SparType::Str,
             vec![],
@@ -165,4 +165,5 @@ fn native_method_signature_preserves_origin_privacy_and_generic_receiver_metadat
     );
     assert!(signature.private);
     assert!(signature.native);
+    assert_eq!(signature.receiver_mode, spar::ReceiverMode::Shared);
 }

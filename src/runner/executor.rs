@@ -184,6 +184,9 @@ fn execute_with_io(
                     child
                 }
             };
+            if bound_task.task.no_env {
+                child.env_clear();
+            }
             super::environment::apply(&mut child, &bound_task.task.environment);
             if let Some(cwd) = &bound_task.task.cwd {
                 child.current_dir(if cwd.is_relative() {
@@ -246,6 +249,7 @@ mod tests {
                     dependencies: Vec::new(),
                     parameters: Vec::new(),
                     environment: BTreeMap::new(),
+                    no_env: false,
                     cwd: None,
                     commands: vec![TaskCommand::Bash(CommandTemplate {
                         parts: vec![TemplatePart::Literal(command)],

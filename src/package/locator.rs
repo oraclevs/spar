@@ -1,6 +1,6 @@
 //! Routes an explicit `import pkg` request through a
 //! project's already-resolved `Lockfile` and `PackageStore` — the piece
-//! that makes `import pkg "http" as http;` resolve the `http` dependency
+//! that makes `use pkg http as http;` resolve the `http` dependency
 //! declared by the current package scope. Ordinary `import` never reaches
 //! this locator; it remains a source-module/file import.
 //!
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::package::lockfile::{LockedSource, Lockfile, PackageId};
 use crate::package::store::PackageStore;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModuleLocator {
     /// The package whose dependency-alias edges apply to an explicit
     /// `import pkg` resolved through this locator — `None` for the root
@@ -38,7 +38,7 @@ impl ModuleLocator {
 
     /// A locator for resolving imports *inside* an already-resolved
     /// dependency (`id`), so its own `import pkg` requests follow its own
-    /// `[Dependencies]` edges, not the root project's.
+    /// `struct Dependencies` edges, not the root project's.
     pub fn for_package(id: PackageId, lockfile: Lockfile, store: PackageStore) -> Self {
         Self {
             current: Some(id),
@@ -104,6 +104,14 @@ impl ModuleLocator {
             LockedSource::Github { .. } => self.store.snapshot_path(&target_id),
             LockedSource::Path { path } => PathBuf::from(path),
         };
+        if matches!(package.source, LockedSource::Github { .. }) && package_root.is_dir() {
+            self.store.verify(&package_root).ok()?;
+            if self.store.read_integrity(&package_root).ok()?.as_str()
+                != package.integrity.as_deref()?
+            {
+                return None;
+            }
+        }
 
         let path = match submodule {
             None => package_root.join(&package.entry),
@@ -131,6 +139,19 @@ impl ModuleLocator {
                 }
                 package_root.join(module)
             }
+        };
+
+        let path = match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let root = package_root.canonicalize().ok()?;
+                let target = path.canonicalize().ok()?;
+                if !target.starts_with(root) {
+                    return None;
+                }
+                target
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path,
+            Err(_) => return None,
         };
 
         Some((path, self.for_dependency(target_id)))
@@ -215,6 +236,45 @@ mod tests {
         assert!(locator
             .resolve_import(Path::new("."), "http/../secret")
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_submodule_cannot_escape_through_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("package");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(package.join("src/lib.spar"), "").unwrap();
+        std::fs::write(outside.join("secret.spar"), "").unwrap();
+        symlink(outside.join("secret.spar"), package.join("src/escape.spar")).unwrap();
+
+        let mut lockfile = Lockfile::default();
+        lockfile.root.insert("pkg".into(), "pkg-v1".into());
+        lockfile.packages.insert(
+            "pkg-v1".into(),
+            LockedPackage {
+                name: "pkg".into(),
+                version: "1.0.0".into(),
+                source: LockedSource::Path {
+                    path: package.to_string_lossy().into_owned(),
+                },
+                integrity: None,
+                entry: "src/lib.spar".into(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        let locator = ModuleLocator::for_root(lockfile, test_store());
+        assert!(locator
+            .resolve_import(Path::new("."), "pkg/escape")
+            .is_none());
+        assert_eq!(
+            locator.resolve_import(Path::new("."), "pkg"),
+            Some(package.join("src/lib.spar"))
+        );
     }
 
     #[test]

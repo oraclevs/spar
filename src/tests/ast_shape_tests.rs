@@ -15,6 +15,7 @@ fn ast_new_types_compile() {
     let _fd = FunctionDecl {
         name: "f".into(),
         name_span: Span::dummy(),
+        attributes: vec![],
         type_parameters: vec![],
         params: vec![],
         ret: SparType::Bool,
@@ -41,6 +42,7 @@ fn ast_new_types_compile() {
     };
     let _parameter = TypeParameter {
         name: "T".into(),
+        bounds: Vec::new(),
         span: Span::dummy(),
     };
     let _applied = SparType::Applied {
@@ -61,4 +63,20 @@ fn function_control_flow_uses_shared_statement_type() {
         crate::Span::dummy(),
     );
     accepts_shared_statement(&statement);
+}
+
+#[test]
+fn canonical_struct_has_a_dedicated_top_level_ast_node() {
+    use crate::ast::{ObjectItem, TopLevelItem};
+
+    let tokens = crate::lexer::Lexer::new("struct User { name: string = \"Mike\"; };")
+        .tokenize()
+        .expect("lex");
+    let program = crate::parser::Parser::new(tokens).parse().expect("parse");
+
+    let TopLevelItem::Struct(user) = &program.items[0] else {
+        panic!("expected TopLevelItem::Struct");
+    };
+    assert_eq!(user.name, "User");
+    assert!(matches!(user.items.as_slice(), [ObjectItem::Field(_)]));
 }

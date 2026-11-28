@@ -1,3 +1,4 @@
+use spar::Shared;
 use std::fs;
 
 use spar::Engine;
@@ -52,7 +53,7 @@ fn async_main_preserves_void_and_shell_result_mapping() {
     assert_eq!(void_outcome.exit_status, 0);
 
     let shell_outcome = Engine::default()
-        .execute_source("async function main() -> shell { return shell { false; }; };")
+        .execute_source("async function main() -> __shell { return __shell { false; }; };")
         .expect("async shell main should execute");
     assert_ne!(shell_outcome.exit_status, 0);
 }
@@ -68,7 +69,7 @@ fn execute_path_awaits_an_imported_async_function() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "async function main() -> int { return await values::answer(); };\n",
         ),
     )
@@ -91,7 +92,7 @@ fn execute_path_drives_imported_promise_created_during_initialization() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "var pending: Promise<int> = values::answer();\n",
             "async function main() -> int { return await pending; };\n",
         ),
@@ -128,10 +129,10 @@ fn canonical_struct_uses_generic_defaults_and_field_access() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            type Config<T> { name: str = "default"; value: T; };
-            struct App: Config<int> { value = 7; };
-            function main() -> int {
-                if App.name == "default" { return App.value; }
+            struct Config<T> { name: string = "default"; value: T; };
+            fn main() -> int {
+                var app: Config<int> = Config<int>(value: 7);
+                if app.name == "default" { return app.value; }
                 return 0;
             };
             "#,
@@ -151,7 +152,7 @@ fn execute_path_runs_a_multi_file_projects_main() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "var result: int = values::answer();\n",
             "function main() -> int { return result; };\n",
         ),
@@ -175,7 +176,7 @@ fn check_path_never_evaluates_a_multi_file_project() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"broken.spar\" as broken;\n",
+            "use mod broken as broken;\n",
             "var result: int = broken::answer;\n",
             "function main() -> int { return result; };\n",
         ),
@@ -195,18 +196,18 @@ fn execute_path_reports_import_cycles_the_same_way_check_does() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("a.spar"),
-        concat!("import \"b.spar\" as b;\n", "export var a: int = b::b;\n",),
+        concat!("use mod b as b;\n", "export var a: int = b::b;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("b.spar"),
-        concat!("import \"a.spar\" as a;\n", "export var b: int = a::a;\n",),
+        concat!("use mod a as a;\n", "export var b: int = a::a;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"a.spar\" as a;\n",
+            "use mod a as a;\n",
             "var result: int = a::a;\n",
             "function main() -> int { return result; };\n",
         ),
@@ -235,7 +236,7 @@ fn execute_path_runs_imported_generic_functions() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import \"generic.spar\" as generic;\n",
+            "use mod generic as generic;\n",
             "function main() -> int { return generic::identity<int>(value: 11); };\n",
         ),
     )
@@ -253,7 +254,7 @@ fn execute_path_preserves_generics_through_selective_imports() {
     fs::write(
         temp.path().join("generic.spar"),
         concat!(
-            "export type [Box<T>] { value: T; };\n",
+            "export struct Box<T> { value: T; };\n",
             "function identity<T>(value: T) -> T { return value; };\n",
         ),
     )
@@ -261,10 +262,10 @@ fn execute_path_preserves_generics_through_selective_imports() {
     fs::write(
         temp.path().join("main.spar"),
         concat!(
-            "import { identity } from \"generic.spar\";\n",
-            "import type { Box } from \"generic.spar\";\n",
+            "use mod generic::{ identity };\n",
+            "use mod generic::{ Box };\n",
             "function main() -> int {\n",
-            "    var boxed: Box<int> = { value: identity(value: 19); };\n",
+            "    var boxed: Box<int> = Box<int>(value: identity(value: 19));\n",
             "    return boxed.value;\n",
             "};\n",
         ),
@@ -282,12 +283,12 @@ fn closure_outlives_defining_function_and_invokes_positionally() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            function make(min: int) -> fn(int) -> bool {
-                return fn(value) => value >= min;
+            fn make(min: int) -> fn(value: int) -> bool {
+                return |value: int| value >= min;
             };
             function main() -> int {
-                var check: fn(int) -> bool = make(min: 10);
-                if check(11) { return 1; }
+                var check: fn(value: int) -> bool = make(min: 10);
+                if check(value: 11) { return 1; }
                 return 0;
             };
             "#,
@@ -303,9 +304,9 @@ fn closure_capture_is_by_value() {
             r#"
             function main() -> int {
                 var mut threshold: int = 10;
-                var check: fn(int) -> bool = fn(value) => value > threshold;
+                var check: fn(value: int) -> bool = |value: int| value > threshold;
                 threshold = 20;
-                if check(11) { return 1; }
+                if check(value: 11) { return 1; }
                 return 0;
             };
             "#,
@@ -321,8 +322,8 @@ fn named_function_can_be_stored_and_invoked_as_callable_value() {
             r#"
             function double(value: int) -> int { return value * 2; };
             function main() -> int {
-                var callback: fn(int) -> int = double;
-                return callback(7);
+                var callback: fn(value: int) -> int = double;
+                return callback(value: 7);
             };
             "#,
         )
@@ -335,7 +336,7 @@ fn struct_constructor_clones_defaults_and_applies_named_overrides() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; active: bool = true; };
+            struct User { name: string = "Unknown"; age: int = 18; active: bool = true; };
             function main() -> int {
                 var user = User(name: "Obi", age: 24);
                 if user.name == "Obi" && user.active { return user.age; }
@@ -352,7 +353,7 @@ fn mutable_struct_binding_allows_field_assignment() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var mut user = User();
                 user.age = 25;
@@ -369,15 +370,15 @@ fn impl_methods_static_factories_and_mut_self_execute() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; active: bool = true; };
+            struct User { name: string = "Unknown"; age: int = 18; active: bool = true; };
             impl User {
                 function isAdult(self) -> bool { return self.age >= 18; };
                 function deactivate(mut self) -> void { self.active = false; };
-                function adult(name: str) -> User { return User(name: name, age: 18); };
-                private function normalized(self) -> str { return self.name; };
+                function adult(name: string) -> User { return User(name: name, age: 18); };
+                private function normalized(self) -> string { return self.name; };
             };
             function main() -> int {
-                var mut user = User.adult("Obi");
+                var mut user = User.adult(name: "Obi");
                 if !user.isAdult() { return 1; }
                 user.deactivate();
                 if user.active { return 2; }
@@ -394,8 +395,8 @@ fn multiple_impl_blocks_merge_into_one_method_set() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            struct User { name: str = "Obi"; age: int = 24; };
-            impl User { function name(self) -> str { return self.name; }; };
+            struct User { name: string = "Obi"; age: int = 24; };
+            impl User { function name(self) -> string { return self.name; }; };
             impl User { function age(self) -> int { return self.age; }; };
             function main() -> int {
                 var user = User();
@@ -416,10 +417,10 @@ fn structured_pipe_executes_calls_bare_callables_and_closures() {
             function add(value: int, amount: int) -> int { return value + amount; };
             function double(value: int) -> int { return value * 2; };
             function main() -> int {
-                var a: int = 5 |> add(3);
-                var transform: fn(int) -> int = double;
+                var a: int = 5 |> add(amount: 3);
+                var transform: fn(value: int) -> int = double;
                 var b: int = a |> transform;
-                var c: int = b |> fn(value: int) -> int => value + 1;
+                var c: int = b |> |value: int| value + 1;
                 return c;
             };
             "#,
@@ -448,14 +449,14 @@ fn schema_inference_over_records_is_public_and_deterministic() {
     use spar::{Schema, SchemaField, SchemaType, Value};
 
     let rows = vec![
-        Value::Object(indexmap::IndexMap::from([
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Obi".into())),
             ("age".into(), Value::Int(24)),
-        ])),
-        Value::Object(indexmap::IndexMap::from([
+        ]))),
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Ada".into())),
             ("active".into(), Value::Bool(true)),
-        ])),
+        ]))),
     ];
 
     let schema = Schema::infer_records(&rows).unwrap();
@@ -495,14 +496,14 @@ fn materialized_table_preserves_rows_schema_and_slice_operations() {
     use spar::{SchemaType, TableValue, Value};
 
     let rows = vec![
-        Value::Object(indexmap::IndexMap::from([
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Obi".into())),
             ("age".into(), Value::Int(24)),
-        ])),
-        Value::Object(indexmap::IndexMap::from([
+        ]))),
+        Value::Object(Shared::from(indexmap::IndexMap::from([
             ("name".into(), Value::String("Ada".into())),
             ("age".into(), Value::Int(31)),
-        ])),
+        ]))),
     ];
     let table = TableValue::from_records(rows.clone()).unwrap();
 

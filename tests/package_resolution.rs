@@ -35,23 +35,38 @@ fn tag(dir: &Path, name: &str) {
 fn write_manifest(dir: &Path, name: &str, version: &str, deps: &[(&str, &str)]) {
     let mut deps_block = String::new();
     for (alias, request) in deps {
-        deps_block.push_str(&format!("    {alias}: str = \"{request}\";\n"));
+        deps_block.push_str(&format!("        {alias}: \"{request}\";\n"));
     }
     let deps_section = if deps.is_empty() {
         String::new()
     } else {
-        format!("[Dependencies] {{\n{deps_block}}};\n")
+        format!("    dependencies: {{\n{deps_block}    }};\n")
     };
     fs::create_dir_all(dir).unwrap();
     fs::write(
-        dir.join("spar.package.spar"),
+        dir.join("SparManifest.spar"),
         format!(
-            "[Package] {{\n    name: str = \"{name}\";\n    version: str = \"{version}\";\n    kind: str = \"library\";\n}};\n{deps_section}",
+            "var sparConfig: Record = {{\n    name: \"{name}\";\n    version: \"{version}\";\n    kind: \"library\";\n{deps_section}}};\n",
         ),
     )
     .unwrap();
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.spar"), "export var loaded: bool = true;").unwrap();
+}
+
+fn root_manifest(dependencies: &[(&str, &str)], overrides: &[(&str, &str)]) -> String {
+    let mut source = String::from("var sparConfig: Record = { name: \"root\"; version: \"1.0.0\"; kind: \"config\";");
+    for (field, entries) in [("dependencies", dependencies), ("overrides", overrides)] {
+        if !entries.is_empty() {
+            source.push_str(&format!(" {field}: {{"));
+            for (alias, request) in entries {
+                source.push_str(&format!(" {alias}: \"{request}\";"));
+            }
+            source.push_str(" };");
+        }
+    }
+    source.push_str(" };");
+    source
 }
 
 /// A `PackageProvider` that panics if it's ever called — used to prove a
@@ -114,9 +129,9 @@ fn transitive_graph_supports_two_versions_of_same_package() {
     commit_all(&app_b, "initial");
     tag(&app_b, "v1.0.0");
 
-    let root_manifest_src = "[Package] {\n    name: str = \"root\";\n    version: str = \"1.0.0\";\n    kind: str = \"config\";\n};\n[Dependencies] {\n    a: str = \"github:owner/app-a@1.0.0\";\n    b: str = \"github:owner/app-b@1.0.0\";\n};\n".to_string();
+    let root_manifest_src = root_manifest(&[("a", "github:owner/app-a@1.0.0"), ("b", "github:owner/app-b@1.0.0")], &[]);
     let root_manifest =
-        PackageManifest::parse(&root_manifest_src, &root.path().join("spar.package.spar")).unwrap();
+        PackageManifest::parse(&root_manifest_src, &root.path().join("SparManifest.spar")).unwrap();
 
     let provider = GitCommandProvider::with_remote_base(
         root.path().join("remote").to_string_lossy().into_owned(),
@@ -148,9 +163,9 @@ fn dependency_cycle_is_detected_and_reported() {
     write_manifest(&a_dir, "a", "1.0.0", &[("b", "path:../b")]);
     write_manifest(&b_dir, "b", "1.0.0", &[("a", "path:../a")]);
 
-    let root_manifest_src = "[Package] {\n    name: str = \"root\";\n    version: str = \"1.0.0\";\n    kind: str = \"config\";\n};\n[Dependencies] {\n    a: str = \"path:a\";\n};\n";
+    let root_manifest_src = root_manifest(&[("a", "path:a")], &[]);
     let root_manifest =
-        PackageManifest::parse(root_manifest_src, &root.path().join("spar.package.spar")).unwrap();
+        PackageManifest::parse(&root_manifest_src, &root.path().join("SparManifest.spar")).unwrap();
 
     let provider = PanicOnFetchProvider;
     let resolver = DependencyResolver::new(&provider, NetworkPolicy::Offline);
@@ -168,9 +183,9 @@ fn local_override_is_used_without_any_network_access() {
     let http_override = root.path().join("http-dev");
     write_manifest(&http_override, "http", "9.9.9", &[]);
 
-    let root_manifest_src = "[Package] {\n    name: str = \"root\";\n    version: str = \"1.0.0\";\n    kind: str = \"config\";\n};\n[Dependencies] {\n    http: str = \"github:owner/http@1.0.0\";\n};\n[Overrides] {\n    http: str = \"path:http-dev\";\n};\n";
+    let root_manifest_src = root_manifest(&[("http", "github:owner/http@1.0.0")], &[("http", "path:http-dev")]);
     let root_manifest =
-        PackageManifest::parse(root_manifest_src, &root.path().join("spar.package.spar")).unwrap();
+        PackageManifest::parse(&root_manifest_src, &root.path().join("SparManifest.spar")).unwrap();
 
     // PanicOnFetchProvider proves the override short-circuited before any
     // github fetch was attempted.
@@ -187,9 +202,9 @@ fn local_override_is_used_without_any_network_access() {
 #[test]
 fn offline_network_policy_rejects_a_github_fetch_before_touching_git() {
     let root = tempfile::tempdir().unwrap();
-    let root_manifest_src = "[Package] {\n    name: str = \"root\";\n    version: str = \"1.0.0\";\n    kind: str = \"config\";\n};\n[Dependencies] {\n    http: str = \"github:owner/http@1.0.0\";\n};\n";
+    let root_manifest_src = root_manifest(&[("http", "github:owner/http@1.0.0")], &[]);
     let root_manifest =
-        PackageManifest::parse(root_manifest_src, &root.path().join("spar.package.spar")).unwrap();
+        PackageManifest::parse(&root_manifest_src, &root.path().join("SparManifest.spar")).unwrap();
 
     let provider = GitCommandProvider::default();
     let resolver = DependencyResolver::new(&provider, NetworkPolicy::Offline);
@@ -209,9 +224,9 @@ fn resolves_a_branch_selector_to_its_current_commit() {
     write_manifest(&repo, "http", "1.0.0", &[]);
     commit_all(&repo, "initial");
 
-    let root_manifest_src = "[Package] {\n    name: str = \"root\";\n    version: str = \"1.0.0\";\n    kind: str = \"config\";\n};\n[Dependencies] {\n    http: str = \"github:owner/http#main\";\n};\n";
+    let root_manifest_src = root_manifest(&[("http", "github:owner/http#main")], &[]);
     let root_manifest =
-        PackageManifest::parse(root_manifest_src, &root.path().join("spar.package.spar")).unwrap();
+        PackageManifest::parse(&root_manifest_src, &root.path().join("SparManifest.spar")).unwrap();
 
     let provider = GitCommandProvider::with_remote_base(
         root.path().join("remote").to_string_lossy().into_owned(),

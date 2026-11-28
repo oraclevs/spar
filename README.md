@@ -10,12 +10,11 @@ Write your configuration in `.spar` files — with types, computed values, cross
 
 ```spar
 // server.spar
-var host: str = env("HOST") ?? "localhost";
+var host: string = env(name: "HOST") ?? "localhost";
 var port: int = 8080;
 
-#[emit]
 struct Server {
-    host:  str  = host;
+    host:  string  = host;
     port:  int  = port;
     debug: bool = false;
 };
@@ -25,11 +24,12 @@ private struct Defaults {
     retries: int = 3;
 };
 
-#[emit]
 struct Database {
-    url:     str = env("DATABASE_URL") ?? "postgres://localhost:5432/myapp";
-    timeout: int = Defaults.timeout;
+    url:     string = env(name: "DATABASE_URL") ?? "postgres://localhost:5432/myapp";
+    timeout: int = Defaults().timeout;
 };
+
+var sparOutput: Record = { Server: Server(); Database: Database(); };
 ```
 
 ```rust
@@ -108,7 +108,7 @@ Spar is designed around a different idea: config files should behave more like c
 - **Composable** — import other `.spar` files and reference their sections and exported variables
 - **Computable** — arithmetic, string interpolation, functions with control flow, environment variable lookups
 - **Schema-validated** — declare the expected shape of a config in a schema file; `spar check` and `spar emit` both validate against it
-- **Explicit output** — nothing is written by `spar emit` unless a top-level struct or var carries `#[emit]`, so a value read with `env()` can never leak by accident; `export` and `private` only control what other files can import or spread
+- **Explicit output** — `spar emit` writes only fields selected in `sparOutput: Record`; other globals stay out of the output
 - **Rust-native** — the `spar` crate exposes `from_str::<T>()` and `from_eval::<T>()`: parse, evaluate, and deserialize a config file directly into any `serde::Deserialize` type, the same way `toml::from_str` works
 - **Deterministic output** — `spar emit` always produces keys in sorted order, so diffs are clean
 - **Formattable** — `spar fmt` canonicalizes your source; `spar fmt --check` works in CI
@@ -122,39 +122,39 @@ Canonical v1 syntax and migration behavior are specified in [Struct, Type, List,
 ### Variables and types
 
 ```spar
-var name:    str   = "myapp";
+var name:    string   = "myapp";
 var workers: int   = 4;
 var ratio:   float = 0.75;
 var enabled: bool  = true;
-var tags:    List<str> = ["web", "api", "v2"];
+var tags:    List<string> = ["web", "api", "v2"];
 ```
 
-Scalar types: `str`, `int`, `float`, `bool`.  
-List types: `List<str>`, `List<int>`, `List<float>`, `List<bool>`.
+Scalar types: `string`, `int`, `float`, `bool`.
+List types: `List<string>`, `List<int>`, `List<float>`, `List<bool>`.
 
-A `var` never appears in `spar emit` output on its own. To write a scalar at the JSON root, mark it with `#[emit]`:
+A variable appears in `spar emit` output only when selected in the output record:
 
 ```spar
-#[emit]
-var version: str = "1.4.2";   // appears in output
-var secret:         str = "hidden";  // does not appear in output
+var version: string = "1.4.2";
+var secret: string = "hidden";
+var sparOutput: Record = { version: version; };
 ```
 
 ### Emitting
 
-`spar emit` (and `emit_to_json`/`yaml`/`toml`) writes only top-level `struct`s, sections and `var`s marked `#[emit]`. Everything else stays internal. `export` and `private` do not change this: `export` makes a declaration importable from other files, and `private` keeps a struct usable within its own file (for references and spreads) and out of other files' reach. A file with no `#[emit]` items fails with `nothing to emit: mark top-level structs or vars with #[emit]` instead of printing `{}`. Values inside an `#[emit]` struct are all emitted, including nested structs. Only `emit` is a valid attribute today, and attributes are valid on top-level structs and vars only. The Rust API (`from_str`, `from_eval`) is not gated by `#[emit]`: it reads whatever fields your Rust struct names.
+`spar emit` (and `emit_to_json`/`yaml`/`toml`) serializes the top-level `sparOutput: Record` value. Its fields form the output root. Other globals stay internal, including exported values. A file without `sparOutput` fails with a declaration hint. `from_str` and `from_eval` read the same root when present; without it, they read ordinary evaluated globals. The old `#[emit]` attribute is rejected with a migration hint.
 
 ### Structs
 
 Structs are named concrete configuration values and produce top-level objects in JSON output:
 
 ```spar
-#[emit]
 struct Http {
-    host:    str  = "0.0.0.0";
+    host:    string  = "0.0.0.0";
     port:    int  = 8080;
     timeout: int  = 30;
 };
+var sparOutput: Record = { Http: Http(); };
 ```
 
 ```json
@@ -163,7 +163,7 @@ struct Http {
 
 ### Private structs
 
-A `private` struct is visible within the file for reference and spread, but is not importable from other files. It is emitted only if you mark it `#[emit]`. Use it for shared defaults:
+A `private` struct is visible within the file for reference and spread, but is not importable from other files. It appears in output only if the output record selects it. Use it for shared defaults:
 
 ```spar
 private struct Defaults {
@@ -172,19 +172,18 @@ private struct Defaults {
     keepalive: bool = true;
 };
 
-#[emit]
 struct ApiClient {
-    endpoint: str  = "https://api.example.com";
-    timeout:  int  = Defaults.timeout;
-    retries:  int  = Defaults.retries;
+    endpoint: string  = "https://api.example.com";
+    timeout:  int  = Defaults().timeout;
+    retries:  int  = Defaults().retries;
 };
 
-#[emit]
 struct CacheClient {
-    endpoint:  str  = "redis://localhost:6379";
-    timeout:   int  = Defaults.timeout;
-    keepalive: bool = Defaults.keepalive;
+    endpoint:  string  = "redis://localhost:6379";
+    timeout:   int  = Defaults().timeout;
+    keepalive: bool = Defaults().keepalive;
 };
+var sparOutput: Record = { ApiClient: ApiClient(); CacheClient: CacheClient(); };
 ```
 
 `Defaults` is not in the output. `ApiClient` and `CacheClient` are.
@@ -194,16 +193,15 @@ struct CacheClient {
 Reference any struct field with `Struct.field`:
 
 ```spar
-#[emit]
 struct Build {
-    version: str = "2.1.0";
+    version: string = "2.1.0";
 };
 
-#[emit]
 struct Deploy {
-    image: str = "myapp:${Build.version}";
-    tag:   str = Build.version;
+    image: string = "myapp:${Build().version}";
+    tag:   string = Build().version;
 };
+var sparOutput: Record = { Build: Build(); Deploy: Deploy(); };
 ```
 
 ### Spread operator
@@ -217,19 +215,18 @@ private struct CommonHttp {
     max_conns:  int  = 100;
 };
 
-#[emit]
 struct Frontend {
-    host: str = "0.0.0.0";
+    host: string = "0.0.0.0";
     port: int = 3000;
-    ...CommonHttp;
+    ...CommonHttp();
 };
 
-#[emit]
 struct Backend {
-    host: str = "0.0.0.0";
+    host: string = "0.0.0.0";
     port: int = 8080;
-    ...CommonHttp;
+    ...CommonHttp();
 };
+var sparOutput: Record = { Frontend: Frontend(); Backend: Backend(); };
 ```
 
 `Frontend` and `Backend` each get `timeout`, `keep_alive`, and `max_conns` from `CommonHttp`.
@@ -239,11 +236,11 @@ struct Backend {
 `env("KEY")` reads an environment variable as a string. The `??` operator provides a fallback when the left side is absent:
 
 ```spar
-var host: str = env("HOST") ?? "localhost";
-var port: str = env("PORT") ?? "8080";
+var host: string = env("HOST") ?? "localhost";
+var port: string = env("PORT") ?? "8080";
 
 // Chain fallbacks
-var log_level: str = env("LOG_LEVEL") ?? env("APP_LOG") ?? "info";
+var log_level: string = env("LOG_LEVEL") ?? env("APP_LOG") ?? "info";
 ```
 
 `??` is right-associative and works on any expression, not just environment variables.
@@ -256,12 +253,12 @@ Embed any expression inside a string with `${}`:
 var major: int = 2;
 var minor: int = 1;
 
-#[emit]
 struct Build {
-    version: str = "${major}.${minor}.0";
-    tag:     str = "v${major}.${minor}";
-    image:   str = "myapp:${major}.${minor}.0";
+    version: string = "${major}.${minor}.0";
+    tag:     string = "v${major}.${minor}";
+    image:   string = "myapp:${major}.${minor}.0";
 };
+var sparOutput: Record = { Build: Build(); };
 ```
 
 ```json
@@ -273,15 +270,15 @@ struct Build {
 Lists are homogeneous. Any scalar type can form a list:
 
 ```spar
-var hosts:   List<str> = ["web-1", "web-2", "web-3"];
+var hosts:   List<string> = ["web-1", "web-2", "web-3"];
 var ports:   List<int> = [8080, 8081, 8082];
-var allowed: List<str> = [env("EXTRA_HOST") ?? "localhost", "127.0.0.1"];
+var allowed: List<string> = [env("EXTRA_HOST") ?? "localhost", "127.0.0.1"];
 
-#[emit]
 struct Cluster {
-    hosts: List<str> = hosts;
+    hosts: List<string> = hosts;
     ports: List<int> = ports;
 };
+var sparOutput: Record = { Cluster: Cluster(); };
 ```
 
 ### Inline section fields
@@ -289,15 +286,15 @@ struct Cluster {
 A field may hold an inline nested section using the `section` type:
 
 ```spar
-#[emit]
 struct Config {
-    name: str = "myapp";
+    name: string = "myapp";
     db: section = {
-        host: str = "localhost";
+        host: string = "localhost";
         port: int = 5432;
         ssl:  bool = true;
     };
 };
+var sparOutput: Record = { Config: Config(); };
 ```
 
 ```json
@@ -322,8 +319,8 @@ function clamp(value: int, lo: int, hi: int) -> int {
 
 var workers: int = clamp(value: 32, lo: 1, hi: 16);
 
-#[emit]
 export var w: int = workers;
+var sparOutput: Record = { w: w; };
 ```
 
 ```json
@@ -333,25 +330,24 @@ export var w: int = workers;
 A function that returns `section` can be spread directly into a section body:
 
 ```spar
-function service(name: str, port: int) -> section {
+function service(name: string, port: int) -> section {
     return {
-        name:    str = name;
+        name:    string = name;
         port:    int = port;
-        restart: str = "unless-stopped";
+        restart: string = "unless-stopped";
     };
 };
 
-#[emit]
 struct Frontend {
     ...service(name: "web", port: 3000);
-    image: str = "nginx:alpine";
+    image: string = "nginx:alpine";
 };
 
-#[emit]
 struct Backend {
     ...service(name: "api", port: 8080);
-    image: str = "myapp:latest";
+    image: string = "myapp:latest";
 };
+var sparOutput: Record = { Frontend: Frontend(); Backend: Backend(); };
 ```
 
 ```json
@@ -382,13 +378,13 @@ export struct Retry {
 // api.spar
 import "shared/timeouts.spar" as t;
 
-#[emit]
 struct Api {
-    endpoint:       str = "https://api.example.com/v2";
+    endpoint:       string = "https://api.example.com/v2";
     connect_timeout: int = t::connect;
     read_timeout:    int = t::read;
     max_retries:     int = t::Retry::max;
 };
+var sparOutput: Record = { Api: Api(); };
 ```
 
 Access rules:
@@ -407,13 +403,13 @@ Declare the required shape of a config in a schema file, then validate any confi
 ```spar
 // schema/server.spar
 schema Server {
-    host: str;
+    host: string;
     port: int;
     ssl?: bool;
 };
 
 schema Database {
-    url:  str;
+    url:  string;
     pool: int;
 };
 ```
@@ -426,21 +422,20 @@ schema Database {
 // production.spar
 import schema "schema/server.spar";
 
-#[emit]
 struct Server {
-    host: str = "0.0.0.0";
+    host: string = "0.0.0.0";
     port: int = 443;
     ssl:  bool = true;
 };
 
-#[emit]
 struct Database {
-    url:  str = env("DATABASE_URL") ?? "postgres://db:5432/prod";
+    url:  string = env("DATABASE_URL") ?? "postgres://db:5432/prod";
     pool: int = 20;
 };
+var sparOutput: Record = { Server: Server(); Database: Database(); };
 ```
 
-Schemas are matched to structs **by name**: `schema Server` checks `struct Server` in any file that imports the schema. A struct with no schema of that name is an ordinary struct and is ignored. A required `schema` with no matching struct is an error (with a `did you mean` hint for near misses), and `schema? Name { ... };` makes a schema optional. A schema can also be generated from a type with `schema Db from DbType;`. Matching covers `private` structs too, is independent of `#[emit]`, and two imported schema files may not declare the same name.
+Schemas are matched to structs **by name**: `schema Server` checks `struct Server` in any file that imports the schema. A struct with no schema of that name is an ordinary struct and is ignored. A required `schema` with no matching struct is an error (with a `did you mean` hint for near misses), and `schema? Name { ... };` makes a schema optional. A schema can also be generated from a type with `schema Db from DbType;`. Matching covers `private` structs too, independently of configuration output, and two imported schema files may not declare the same name.
 
 `spar check production.spar` validates matched structs against their schema — missing required fields, extra undeclared fields, and type mismatches are all reported before emit:
 
@@ -504,7 +499,7 @@ for (index, value) in values {
 ### void functions and main
 
 ```spar
-function log(message: str) -> void {
+function log(message: string) -> void {
     return;   // bare return — only legal in a void function
 }
 
@@ -600,7 +595,7 @@ fn main() -> Result<(), spar::SparDeserError> {
 }
 ```
 
-Spar struct names map to Rust struct fields via `#[serde(rename = "StructName")]` (or rename-all conventions). `#[emit]` vars appear as top-level fields alongside structs (the serde API itself ignores `#[emit]`). Anonymous nested objects map to nested Rust structs. Lists map to `Vec<T>`. Optional fields use `Option<T>`.
+Spar struct names map to Rust struct fields via `#[serde(rename = "StructName")]` (or rename-all conventions). When `sparOutput` is present, its fields are the deserialization root. Anonymous nested objects map to nested Rust structs. Lists map to `Vec<T>`. Optional fields use `Option<T>`.
 
 ### Error handling
 
@@ -643,8 +638,8 @@ configuration values — dependencies, arguments, environment overrides,
 working directories, a default task, and a `--dry-run` preview:
 
 ```spar
-#[emit]
-export var appName: str = "demo";
+export var appName: string = "demo";
+var sparOutput: Record = { appName: appName; };
 
 task Test {
     description: "Run tests";
@@ -655,7 +650,7 @@ task Test {
     };
 };
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     dependsOn: [Test];
 
     run {
@@ -684,7 +679,7 @@ With no `-f`/`--file`, `spar tasks`/`spar run`/`spar show`/`spar dump`
 
 Tasks also support default/variadic/named parameters, `private`/`group`/
 `confirm` attributes, OS-labeled `run` blocks, shebang script recipes,
-`.env` loading via `@LoadEnv`, per-task shell overrides, and an interactive
+`.env` loading via `#![LoadEnv]`, per-task shell overrides, and an interactive
 `--choose`
 picker. Tasks are not Make-style timestamp/file build targets — no
 incremental rebuilds, no input/output tracking, no caching. See
@@ -696,37 +691,36 @@ example.
 
 ## Packages
 
-Reusable Spar code, versioned and shared via GitHub or a local path — declared in a manifest written in Spar itself, `spar.package.spar`:
+Reusable Spar code, versioned and shared via GitHub or a local path — declared in a manifest written in Spar itself, `SparManifest.spar`:
 
 ```spar
-struct Package: SparPackage {
-    name = "my-app";
-    version = "1.0.0";
-    kind = "application";
-    entry = "src/main.spar";
-};
-
-struct Dependencies {
-    http: str = "github:owner/spar-http@1.4.0";
+var sparConfig: Record = {
+    name: "my-app";
+    version: "1.0.0";
+    kind: "application";
+    entry: "src/main.spar";
+    dependencies: {
+        http: "github:owner/spar-http@1.4.0";
+    };
 };
 ```
 
-Import a dependency explicitly with `import pkg`. Local modules keep the normal `import` form, and local `.spar` extensions may be omitted:
+Use `pkg` for direct dependencies and `mod` for local source files:
 
 ```spar
-import { helper } from "./utils/helper";
-import pkg "http" as http;
-import pkg { get, post } from "http";
-import pkg { Client } from "http/client";
+use mod utils::helper;
+use mod controllers::db as database;
+use pkg http::{get, post};
+use pkg http::client::Client;
 ```
 
-The exact filename activates Spar's built-in `SparPackage` type: `spar check` and `spar-ls` validate required fields and offer field/kind completions without copying a type into each project. `Dependencies` and `Overrides` remain open alias maps, but every value is validated as a literal package request; overrides must use `path:`.
+`sparConfig` keeps developer settings as nested records. Spar validates package fields and dependency requests without running application code. The language server offers the reserved fields from the compiler's manifest schema. Local modules resolve from the entry source directory; `app::`, `self::`, and `super::` select the project root, current file directory, and parent directory.
 
-`spar init` scaffolds a manifest and entry file; `spar add <alias> <request>` resolves a dependency (`github:owner/repo@1.4.0`, `github:owner/repo#branch`, or `path:../local`) and locks it into `spar.package.lock.spar`. The generated lock is typed Spar source (`struct Lock: SparPackageLock`), not TOML, and records exact graph edges, remote commits, and integrity identities. Commit it to version control; don't hand-edit it.
+`spar init` creates a manifest and entry file. `spar add <alias> <request>` records a dependency (`github:owner/repo@1.4.0`, `github:owner/repo#branch`, or `path:../local`) in `SparLock.spar`. The generated lock is restricted, data-only Spar syntax. It records graph edges, remote commits, and integrity hashes. Commit it for applications; don't hand-edit it.
 
 `spar install` materializes every locked dependency from its exact recorded revision — never re-resolving a version requirement or branch, so an upstream tag moving after you've locked it can't silently change what gets installed — and `spar install --offline` fails clearly instead of touching the network if anything's still missing. `spar update [alias]` is the explicit, opposite operation: re-resolve against the manifest's current requests. `spar remove <alias>` drops a dependency and re-locks. `spar tree` prints the resolved dependency tree.
 
-Immutable resolved packages live once per machine, deduplicated by exact revision, under `$XDG_DATA_HOME/spar/store` (`~/.local/share/spar/store` by default) — never inside a project directory, and never something a project-local `node_modules`-style folder would need. A `path:../local` dependency is different: it is a live development checkout outside the application and resolves directly rather than being copied into the immutable store. Ordinary execution (`check`, `emit`, `exec`, task runs, ordinary imports) only ever reads `spar.package.lock.spar`, live locked paths, and the store; it never touches the network. Installing a package never executes any code from it — there are no install lifecycle scripts.
+Immutable resolved packages live once per machine, deduplicated by exact revision, under `$XDG_DATA_HOME/spar/store` (`~/.local/share/spar/store` by default) — never inside a project directory, and never something a project-local `node_modules`-style folder would need. A `path:../local` dependency is different: it is a live development checkout outside the application and resolves directly rather than being copied into the immutable store. Ordinary execution (`check`, `emit`, `exec`, task runs, ordinary imports) only ever reads `SparLock.spar`, live locked paths, and the store; it never touches the network. Installing a package never executes any code from it — there are no install lifecycle scripts.
 
 ---
 
@@ -783,7 +777,7 @@ COMMANDS:
                                          Run file.spar's `main` and exit with its status
     repl                                 Start an interactive scripting session
     init          [name] [--app|--lib|--config]
-                                         Create spar.package.spar in the current directory
+                                         Create SparManifest.spar in the current directory
     add           <alias> <request>     Add/update a dependency, resolve, and lock it
     remove        <alias>               Remove a dependency and re-lock
     install       [--offline]           Materialize every locked dependency into the store
@@ -853,7 +847,7 @@ spar dump -f server.spar
 Spar reports errors with source spans:
 
 ```
-error[type]: type mismatch — expected `int`, found `str`
+error[type]: type mismatch — expected `int`, found `string`
   --> server.spar:4:22
   |
 4 |     port: int = "8080";

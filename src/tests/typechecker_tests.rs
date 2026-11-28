@@ -34,6 +34,42 @@ fn resolve_or_type_err(src: &str) -> String {
 }
 
 #[test]
+fn any_accepts_concrete_values_but_does_not_flow_back_implicitly() {
+    use crate::ast::SparType;
+    use crate::typechecker::is_assignable;
+
+    for concrete in [
+        SparType::Int,
+        SparType::Str,
+        SparType::List(Box::new(SparType::Int)),
+        SparType::Applied {
+            name: "Map".into(),
+            arguments: vec![SparType::Str, SparType::Int],
+        },
+        SparType::Named("User".into()),
+        SparType::Applied {
+            name: "Option".into(),
+            arguments: vec![SparType::Int],
+        },
+        SparType::Applied {
+            name: "Result".into(),
+            arguments: vec![SparType::Int, SparType::Str],
+        },
+    ] {
+        assert!(is_assignable(&SparType::Any, &concrete), "{concrete:?}");
+    }
+    assert!(!is_assignable(&SparType::Int, &SparType::Any));
+
+    check_ok("var integer: Any = 7; var text: Any = \"spar\"; var list: Any = [1, 2, 3];");
+
+    let errors = check_err("var opaque: Any = 7; var concrete: int = opaque;");
+    assert!(
+        errors.contains("declared as 'int'") || errors.contains("declared as `int`"),
+        "{errors}"
+    );
+}
+
+#[test]
 fn async_call_returns_promise_and_await_unwraps_it() {
     check_ok(
         r#"
@@ -77,7 +113,7 @@ fn promise_requires_exactly_one_type_argument() {
     );
 
     let two_arguments = resolve_or_type_err(
-        "async function value() -> int { return 1; }; async function main() -> int { var pending: Promise<int, str> = value(); return await pending; };",
+        "async function value() -> int { return 1; }; async function main() -> int { var pending: Promise<int, string> = value(); return await pending; };",
     );
     assert!(
         two_arguments.contains("expects 1 type argument"),
@@ -94,7 +130,7 @@ fn awaiting_non_promise_is_rejected() {
 #[test]
 fn panic_requires_a_string_message() {
     let errors = check_err("async function main() -> int { panic(message: 1); };");
-    assert!(errors.contains("expects str"), "{errors}");
+    assert!(errors.contains("expects string"), "{errors}");
 }
 
 #[test]
@@ -113,7 +149,7 @@ fn generic_function_calls_infer_and_accept_explicit_types() {
         r#"
         function identity<T>(value: T) -> T { return value; };
         var inferred: int = identity(value: 7);
-        var explicit: str = identity<str>(value: "seven");
+        var explicit: string = identity<string>(value: "seven");
         "#,
     );
 }
@@ -125,7 +161,7 @@ fn generic_calls_support_multiple_nested_and_partial_explicit_arguments() {
         function first<T, U>(left: T, right: U) -> T { return left; };
         function passthrough<T>(values: [T]) -> [T] { return values; };
         var partial: int = first<int>(left: 1, right: "ignored");
-        var nested: [str] = passthrough(values: ["a", "b"]);
+        var nested: [string] = passthrough(values: ["a", "b"]);
         "#,
     );
 }
@@ -159,59 +195,45 @@ fn generic_inference_rejects_conflicts_and_unresolved_parameters() {
 }
 
 #[test]
-fn unconstrained_generic_parameters_reject_primitive_operations() {
+fn unconstrained_generic_parameters_reject_arithmetic_but_allow_equality() {
     let addition = check_err("function add<T>(left: T, right: T) -> T { return left + right; };");
     assert!(addition.contains("binary expression"), "{addition}");
 
-    let equality =
-        check_err("function equal<T>(left: T, right: T) -> bool { return left == right; };");
-    assert!(equality.contains("binary expression"), "{equality}");
+    check_ok("function equal<T>(left: T, right: T) -> bool { return left == right; };");
 }
 
 #[test]
 fn applied_generic_type_substitutes_fields() {
     check_ok(
         r#"
-        type [Box<T>] { value: T; };
-        var boxed: Box<int> = { value: 7; };
+        struct Box<T> { value: T; };
+        var boxed: Box<int> = Box<int>(value: 7);
         var value: int = boxed.value;
         "#,
     );
 
     let mismatch =
-        check_err("type [Box<T>] { value: T; }; var boxed: Box<int> = { value: \"bad\"; };");
+        check_err(r#"struct Box<T> { value: T; }; var broken: Box<int> = Box<int>(value: "bad");"#);
     assert!(mismatch.contains("int"), "{mismatch}");
 }
 
 #[test]
 fn canonical_structs_conform_to_generic_types_and_lists() {
     check_ok(
-        r#"
-        type Pair<T, V> { left: T; right: V; };
-        struct Example: Pair<str, int> { left = "hello"; right = 42; };
-        var names: List<str> = ["Obi", "Ada"];
-        "#,
+        r#"struct Pair<T, V> { left: T; right: V; }; var example: Pair<string, int> = Pair<string, int>(left: "hello", right: 42); var names: List<string> = ["Obi", "Ada"];"#,
     );
-
-    let mismatch = check_err(
-        r#"type Pair<T, V> { left: T; right: V; }; struct Broken: Pair<str, int> { left = 42; right = "wrong"; };"#,
+    let error = check_err(
+        r#"struct Pair<T, V> { left: T; right: V; }; var broken: Pair<string, int> = Pair<string, int>(left: 42, right: "wrong");"#,
     );
-    assert!(mismatch.contains("expects"), "{mismatch}");
-    assert!(mismatch.contains("str"), "{mismatch}");
+    assert!(error.contains("string"), "{error}");
 }
 
 #[test]
 fn structural_type_defaults_are_checked_and_satisfy_required_fields() {
     check_ok(
-        r#"
-        type ServerConfig { host: str = "localhost"; port: int = 8080; debug: bool = false; };
-        struct Development: ServerConfig { debug = true; };
-        "#,
+        r#"struct Server { host: string = "localhost"; port: int = 8080; debug: bool = false; }; var development: Server = Server(debug: true);"#,
     );
-    let error = check_err(
-        r#"type ServerConfig { port: int = "wrong"; }; struct Development: ServerConfig { };"#,
-    );
-    assert!(error.contains("port"), "{error}");
+    let error = check_err(r#"struct Server { port: int = "wrong"; };"#);
     assert!(error.contains("int"), "{error}");
 }
 
@@ -221,8 +243,8 @@ fn caught_error_binding_has_error_fields_and_ignored_catch_is_valid() {
         r#"
         function main() -> void {
             try { return; } catch err {
-                var message: str = err.message;
-                var kind: str = err.kind;
+                var message: string = err.message;
+                var kind: string = err.kind;
             }
             try { return; } catch { return; }
         };
@@ -234,11 +256,9 @@ fn caught_error_binding_has_error_fields_and_ignored_catch_is_valid() {
 fn nested_applied_generic_fields_are_instantiated_recursively() {
     check_ok(
         r#"
-        type [Pair<T, U>] { left: T; right: U; };
-        type [Box<T>] { value: T; };
-        var nested: Box<Pair<int, str>> = {
-            value: { left: 1; right: "one"; };
-        };
+        struct Pair<T, U> { left: T; right: U; };
+        struct Box<T> { value: T; };
+        var nested: Box<Pair<int, string>> = Box<Pair<int, string>>(value: Pair<int, string>(left: 1, right: "one"));
         var left: int = nested.value.left;
         "#,
     );
@@ -246,12 +266,12 @@ fn nested_applied_generic_fields_are_instantiated_recursively() {
 
 #[test]
 fn shell_block_has_shell_type() {
-    check_ok("var x: shell = shell { echo hi; };");
+    check_ok("var x: __shell = __shell { echo hi; };");
 }
 
 #[test]
 fn shell_type_mismatch_errors() {
-    let errors = check_err("var x: int = shell { echo hi; };");
+    let errors = check_err("var x: int = __shell { echo hi; };");
     assert!(errors.contains("type mismatch"), "got: {errors}");
 }
 
@@ -259,9 +279,9 @@ fn shell_type_mismatch_errors() {
 fn exec_shell_has_exec_result_type() {
     check_ok(
         r#"
-        type [ExecResult]{ success: bool; exitCode: int; };
+        struct ExecResult{ success: bool; exitCode: int; };
         function f() -> bool {
-            var r = exec shell { true; };
+            var r = exec __shell { true; };
             return r.success;
         };
         "#,
@@ -272,17 +292,93 @@ fn exec_shell_has_exec_result_type() {
 fn shell_plus_shell_is_legal() {
     check_ok(
         r#"
-        function a() -> shell { return shell { true; }; };
-        function b() -> shell { return shell { true; }; };
-        var x: shell = a() + b();
+        function a() -> __shell { return __shell { true; }; };
+        function b() -> __shell { return __shell { true; }; };
+        var x: __shell = a() + b();
         "#,
     );
 }
 
 #[test]
 fn shell_plus_int_is_a_clear_error() {
-    let errors = check_err("var x: shell = shell { true; } + 1;");
+    let errors = check_err("var x: __shell = __shell { true; } + 1;");
     assert!(errors.to_lowercase().contains("shell"), "got: {errors}");
+}
+
+/// Regression: a `var` statement inside a `shell { ... }` block calling a
+/// method that doesn't exist used to pass `spar check` with zero
+/// diagnostics — `check_mixed_shell_with_locals` only ever validated the
+/// block's `.steps` (mixed-pipeline decoders), never its ordinary
+/// `.statements` — and only crashed later, during lowering, with an opaque
+/// internal error. The identical code outside a shell block always produced
+/// this same clean error. See spar_shell_block_method_validation_gap.md.
+#[test]
+fn shell_block_statement_with_unknown_method_call_is_a_clear_type_error() {
+    let errors = check_err(
+        r#"
+        struct Widget { name: string; };
+        impl Widget {
+            fn label(self) -> string { return self.name; };
+        };
+        function main() -> __shell {
+            return __shell {
+                var w: Widget = Widget(name: "gauge");
+                var text: string = w.missingMethod();
+            };
+        };
+        "#,
+    );
+    assert!(
+        errors.contains("no method 'missingMethod'"),
+        "got: {errors}"
+    );
+}
+
+/// The fix must not regress ordinary, valid statements inside a shell block
+/// — a real method call, a field access, and a local var all still
+/// typecheck cleanly.
+#[test]
+fn shell_block_statement_with_valid_method_call_still_checks_ok() {
+    check_ok(
+        r#"
+        struct Widget { name: string; };
+        impl Widget {
+            fn label(self) -> string { return self.name; };
+        };
+        function main() -> __shell {
+            return __shell {
+                var w: Widget = Widget(name: "gauge");
+                var text: string = w.label();
+                echo ${text};
+            };
+        };
+        "#,
+    );
+}
+
+/// Regression: the shell-block validation fix above initially broke a bare
+/// `return;` inside a `shell { ... }` block's `if` — a real, live failure
+/// ("function declares return type 'Any' but this 'return;' provides no
+/// value") once a user's actual sparsh session hit it. `check_return_value`
+/// only accepts `ReturnValue::Void` against `SparType::Void`; the shell-block
+/// checker uses `SparType::Any` as a stand-in for the (unavailable) enclosing
+/// function's real return type, and `Any` alone still rejects a void return.
+/// Fixed via `TypeChecker::in_shell_statement_scope`.
+#[test]
+fn shell_block_bare_early_return_inside_if_does_not_false_positive() {
+    check_ok(
+        r#"
+        function main() -> __shell {
+            return __shell {
+                var x: int = 1;
+                if x == 1 {
+                    return;
+                }
+                echo done;
+            };
+        };
+        "#,
+    );
 }
 
 #[test]
@@ -292,7 +388,7 @@ fn typecheck_function_arg_type_mismatch() {
         var y: int = double(x: "not an int");
     "#;
     let err = check_err(src);
-    assert!(err.contains("int") || err.contains("str") || err.contains("type"));
+    assert!(err.contains("int") || err.contains("string") || err.contains("type"));
 }
 
 #[test]
@@ -314,10 +410,10 @@ fn typecheck_call_expression_statements_in_nested_blocks() {
 fn indexed_for_binds_int_index_and_list_element_type() {
     check_ok(
         r#"
-        function inspect(values: [str]) -> int {
+        function inspect(values: [string]) -> int {
             for (index, value) in values {
                 var checkedIndex: int = index;
-                var checkedValue: str = value;
+                var checkedValue: string = value;
                 return checkedIndex;
             }
             return 0;
@@ -341,7 +437,7 @@ fn module_if_and_for_are_typechecked() {
 fn mutable_assignment_must_match_the_declared_type() {
     check_ok("var mut count: int = 0; count = 1;");
     let error = check_err("var mut count: int = 0; count = \"wrong\";");
-    assert!(error.contains("assigned") && error.contains("int") && error.contains("str"));
+    assert!(error.contains("assigned") && error.contains("int") && error.contains("string"));
 }
 
 #[test]
@@ -388,7 +484,7 @@ fn host_call_return_type_typechecks_against_declared_var_type() {
     crate::typechecker::TypeChecker::check(&prog, &symbols)
         .expect("host call return type should match declared var type");
 
-    let bad_src = "var x: str = math::answer();";
+    let bad_src = "var x: string = math::answer();";
     let tokens = crate::lexer::Lexer::new(bad_src).tokenize().unwrap();
     let prog = crate::parser::Parser::new(tokens).parse().unwrap();
     let symbols = crate::resolver::Resolver::new()
@@ -401,18 +497,18 @@ fn host_call_return_type_typechecks_against_declared_var_type() {
 
 #[test]
 fn typecheck_function_parameter_default_type_mismatch() {
-    let error = check_err(r#"function greet(name: str = 42) -> str { return name; };"#);
+    let error = check_err(r#"function greet(name: string = 42) -> string { return name; };"#);
     assert!(
-        error.contains("parameter 'name' default") && error.contains("str"),
+        error.contains("parameter 'name' default") && error.contains("string"),
         "{error}"
     );
 }
 
 #[test]
 fn typecheck_function_return_type_mismatch() {
-    let src = r#"function f(x: str) -> int { return x; };"#;
+    let src = r#"function f(x: string) -> int { return x; };"#;
     let err = check_err(src);
-    assert!(err.contains("return") || err.contains("int") || err.contains("str"));
+    assert!(err.contains("return") || err.contains("int") || err.contains("string"));
 }
 
 #[test]
@@ -440,21 +536,21 @@ fn typecheck_comprehension_source_must_be_list() {
     // `x` is a str, not a list; the comprehension body uses a literal to avoid
     // resolver issues with the loop variable at global scope.
     let src = r#"
-        var x: str = "not a list";
+        var x: string = "not a list";
         var y: [int] = for item in x { 42 };
     "#;
     let err = check_err(src);
-    assert!(err.contains("list") || err.contains("str"));
+    assert!(err.contains("list") || err.contains("string"));
 }
 
 #[test]
-fn typecheck_section_field_can_be_function_call() {
+fn record_field_can_be_function_call() {
     let src = r#"
-        function makeServer(host: str) -> section {
-            return { host: str = host; };
+        function makeServer(host: string) -> Record {
+            return { host: host; };
         };
-        [App]{
-            server: section = makeServer(host: "localhost");
+        struct App {
+            server: Record = makeServer(host: "localhost");
         };
     "#;
     check_ok(src);
@@ -463,7 +559,7 @@ fn typecheck_section_field_can_be_function_call() {
 #[test]
 fn typecheck_if_condition_must_be_bool() {
     let src = r#"
-        function f(x: int) -> str {
+        function f(x: int) -> string {
             if x { return "a"; } else { return "b"; }
         };
     "#;
@@ -476,14 +572,14 @@ fn typecheck_function_body_call_arg_type_mismatch() {
     // Wrong arg type inside a function body must be caught
     let src = r#"
         function double(x: int) -> int { return x; };
-        function caller(s: str) -> int {
+        function caller(s: string) -> int {
             var result: int = double(x: s);
             return result;
         };
     "#;
     let err = check_err(src);
     assert!(
-        err.contains("int") || err.contains("str") || err.contains("type") || err.contains("arg"),
+        err.contains("int") || err.contains("string") || err.contains("type") || err.contains("arg"),
         "expected type mismatch error, got: {err}"
     );
 }
@@ -497,7 +593,7 @@ fn typecheck_cross_type_eq_in_function_body_rejected() {
         };
     "#;
     let err = check_err(src);
-    assert!(err.contains("type") || err.contains("int") || err.contains("str"));
+    assert!(err.contains("type") || err.contains("int") || err.contains("string"));
 }
 
 // ── Phase 11d tests ───────────────────────────────────────────────────────────
@@ -505,13 +601,13 @@ fn typecheck_cross_type_eq_in_function_body_rejected() {
 #[test]
 fn for_loop_over_non_list_is_type_error() {
     let src = r#"
-        function f(x: str) -> int {
+        function f(x: string) -> int {
             for c in x { return 0; }
             return 1;
         };
     "#;
     let err = check_err(src);
-    assert!(err.contains("list") || err.contains("str"));
+    assert!(err.contains("list") || err.contains("string"));
 }
 
 #[test]
@@ -543,14 +639,14 @@ fn nested_for_loops_typecheck() {
 }
 
 #[test]
-fn bool_type_in_return_section_typechecks() {
+fn record_object_return_typechecks() {
     check_ok(
         r#"
-        function f(major: int) -> section {
+        function f(major: int) -> Record {
             if major <= 0 {
-                return { error: bool = true; message: str = "bad"; };
+                return { error: true; message: "bad"; };
             }
-            return { error: bool = false; };
+            return { error: false; };
         };
     "#,
     );
@@ -559,100 +655,68 @@ fn bool_type_in_return_section_typechecks() {
 #[test]
 fn typecheck_valid_type_binding_with_inferred_field_types_passes() {
     let src = r#"
-        type [PostgresType]{
-            image: str;
-            restart?: str;
+        struct PostgresType{
+            image: string;
+            restart: Option<string> = none();
         };
-        [Postgres] -> PostgresType {
-            image: "postgres:16";
-        };
+        var postgres: PostgresType = PostgresType(image: "postgres:16");
     "#;
-    check_ok(src);
+    // Goes through Engine (not the bare check_ok helper) because `none()`
+    // is a prelude function spliced in by inject_prelude, not visible to
+    // the bare `Resolver::new()` path.
+    crate::Engine::default()
+        .check_source(src)
+        .expect("type check failed unexpectedly");
 }
 
 #[test]
 fn typecheck_valid_type_binding_with_explicit_redundant_type_passes() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-            image: str = "postgres:16";
-        };
-    "#;
-    check_ok(src);
+    check_ok(
+        r#"struct Postgres { image: string = "postgres:16"; }; var postgres: Postgres = Postgres();"#,
+    );
 }
 
 #[test]
 fn typecheck_type_binding_missing_required_field() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-        };
-    "#;
-    let err = check_err(src);
-    assert!(err.contains("missing required field"), "got: {err}");
+    let error =
+        check_err(r#"struct Postgres { image: string; }; var postgres: Postgres = Postgres();"#);
+    assert!(error.contains("missing required argument"), "{error}");
 }
 
 #[test]
 fn typecheck_type_binding_rejects_extra_field() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-            image: "postgres:16";
-            extra: "not allowed";
-        };
-    "#;
-    let err = check_err(src);
-    assert!(err.contains("is not declared in type"), "got: {err}");
+    let error = resolve_or_type_err(
+        r#"struct Postgres { image: string; }; var postgres: Postgres = Postgres(image: "postgres:16", extra: "not allowed");"#,
+    );
+    assert!(error.contains("extra"), "{error}");
 }
 
 #[test]
 fn typecheck_type_binding_rejects_wrong_inferred_type() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-            image: 16;
-        };
-    "#;
-    let err = check_err(src);
-    assert!(err.contains("expects `str`"), "got: {err}");
+    let error = check_err(
+        r#"struct Postgres { image: string; }; var postgres: Postgres = Postgres(image: 16);"#,
+    );
+    assert!(error.contains("string"), "{error}");
 }
 
 #[test]
 fn typecheck_type_binding_rejects_wrong_explicit_type() {
-    let src = r#"
-        type [PostgresType]{
-            image: str;
-        };
-        [Postgres] -> PostgresType {
-            image: int = 16;
-        };
-    "#;
-    let err = check_err(src);
-    assert!(err.contains("expects `str`"), "got: {err}");
+    let error = check_err(
+        r#"struct Postgres { image: string; }; var postgres: Postgres = Postgres(image: 16);"#,
+    );
+    assert!(error.contains("string"), "{error}");
 }
 
 #[test]
 fn typecheck_type_binding_validates_named_nested_type_with_inferred_fields() {
     let src = r#"
-        type [Border]{
+        struct Border{
             width: int;
         };
-        type [Decoration]{
+        struct Decoration{
             border: Border;
         };
-        [Style] -> Decoration {
-            border: {
-                width: 4;
-            };
-        };
+        var style: Decoration = Decoration(border: Border(width: 4));
     "#;
     check_ok(src);
 }
@@ -660,51 +724,47 @@ fn typecheck_type_binding_validates_named_nested_type_with_inferred_fields() {
 #[test]
 fn typecheck_type_binding_rejects_bad_named_nested_field() {
     let src = r#"
-        type [Border]{
+        struct Border{
             width: int;
         };
-        type [Decoration]{
+        struct Decoration{
             border: Border;
         };
-        [Style] -> Decoration {
-            border: {
-                width: "not an int";
-            };
-        };
+        var style: Decoration = Decoration(border: Border(width: "not an int"));
     "#;
     let err = check_err(src);
-    assert!(err.contains("expects `int`"), "got: {err}");
+    assert!(err.contains("expects int but got string"), "got: {err}");
 }
 
 #[test]
 fn typecheck_untyped_field_without_binding_is_error() {
-    let src = r#"
-        [Man]{
-            name: "Mike";
-        };
-    "#;
-    let err = check_err(src);
-    assert!(err.contains("has no type"), "got: {err}");
+    let errors = crate::Engine::default()
+        .check_source("struct Server { port = 8080; };")
+        .unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.to_string().contains("expected ':'")));
 }
 
 #[test]
 fn typecheck_unbound_section_still_requires_explicit_types() {
     // Regression: sections with no binding are completely unaffected.
-    check_ok(r#"[Man]{ name: str = "Mike"; };"#);
+    check_ok(r#"struct Man { name: string = "Mike"; };"#);
 }
 
 // ── Spread in nested field bodies ────────────────────────────────────────
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_matching_bound_source_passes() {
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        [ProductionEnvironment] -> EnvironmentType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct ProductionEnvironment: EnvironmentType {
             nodeEnv: "production";
             port: "3000";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...ProductionEnvironment; };
         };
@@ -713,15 +773,16 @@ fn spread_in_nested_field_matching_bound_source_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_missing_required_field_errors() {
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        type [PartialEnvType]{ nodeEnv: str; };
-        [Partial] -> PartialEnvType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct PartialEnvType{ nodeEnv: string; };
+        struct Partial: PartialEnvType {
             nodeEnv: "production";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...Partial; };
         };
@@ -734,39 +795,41 @@ fn spread_in_nested_field_missing_required_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_wrong_primitive_type_errors() {
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        type [BadEnvType]{ nodeEnv: str; port: int; };
-        [Bad] -> BadEnvType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct BadEnvType{ nodeEnv: string; port: int; };
+        struct Bad: BadEnvType {
             nodeEnv: "production";
             port: 3000;
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...Bad; };
         };
     "#;
     let err = check_err(src);
     assert!(
-        err.contains("port") && err.contains("int") && err.contains("str"),
+        err.contains("port") && err.contains("int") && err.contains("string"),
         "got: {err}"
     );
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_extra_field_errors() {
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        type [ExtraEnvType]{ nodeEnv: str; port: str; extra: str; };
-        [WithExtra] -> ExtraEnvType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct ExtraEnvType{ nodeEnv: string; port: string; extra: string; };
+        struct WithExtra: ExtraEnvType {
             nodeEnv: "production";
             port: "3000";
             extra: "surprise";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...WithExtra; };
         };
@@ -779,17 +842,18 @@ fn spread_in_nested_field_extra_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_unbound_source_with_explicit_types_passes() {
     // Source has no `-> Type` binding, but every field is explicitly
     // typed — shape derives straight from those, no Named type needed.
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        [ProductionEnvironment]{
-            nodeEnv: str = "production";
-            port: str = "3000";
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct ProductionEnvironment {
+            nodeEnv: string = "production";
+            port: string = "3000";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...ProductionEnvironment; };
         };
@@ -798,14 +862,15 @@ fn spread_in_nested_field_unbound_source_with_explicit_types_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_in_nested_field_unbound_source_wrong_shape_errors() {
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        [ProductionEnvironment]{
-            nodeEnv: str = "production";
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct ProductionEnvironment {
+            nodeEnv: string = "production";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...ProductionEnvironment; };
         };
@@ -819,51 +884,36 @@ fn spread_in_nested_field_unbound_source_wrong_shape_errors() {
 
 #[test]
 fn spread_only_top_level_bound_section_checked_against_whole_type() {
-    let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        [ProductionEnvironment] -> EnvironmentType {
-            nodeEnv: "production";
-            port: "3000";
-        };
-        [Backup] -> EnvironmentType {
-            ...ProductionEnvironment;
-        };
-    "#;
-    check_ok(src);
-}
-
-#[test]
-fn spread_only_top_level_bound_section_wrong_shape_errors() {
-    let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [PartialEnvType]{ nodeEnv: str; };
-        [Partial] -> PartialEnvType {
-            nodeEnv: "production";
-        };
-        [Backup] -> EnvironmentType {
-            ...Partial;
-        };
-    "#;
-    let err = check_err(src);
-    assert!(
-        err.contains("missing required field") && err.contains("port"),
-        "got: {err}"
+    check_ok(
+        r#"struct Environment { nodeEnv: string; port: string; }; var production: Environment = Environment(nodeEnv: "production", port: "3000"); var backup: Environment = Environment(nodeEnv: production.nodeEnv, port: production.port);"#,
     );
 }
 
 #[test]
+fn spread_only_top_level_bound_section_wrong_shape_errors() {
+    let error = check_err(
+        r#"struct Environment { nodeEnv: string; port: string; }; var backup: Environment = Environment(nodeEnv: "production");"#,
+    );
+    assert!(
+        error.contains("missing required argument 'port'"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_full_coverage_passes() {
     // A resolvable spread's contribution is now merged with the explicit
     // fields for coverage purposes: Partial covers nodeEnv, the explicit
     // field covers port — together they satisfy EnvironmentType.
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        type [PartialEnvType]{ nodeEnv: str; };
-        [Partial] -> PartialEnvType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct PartialEnvType{ nodeEnv: string; };
+        struct Partial: PartialEnvType {
             nodeEnv: "production";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...Partial; port: "3000"; };
         };
@@ -872,17 +922,18 @@ fn spread_mixed_with_explicit_fields_full_coverage_passes() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_still_missing_required_errors() {
     // Neither the spread nor the explicit fields cover `port` — must
     // still be a missing-required-field error, not silently accepted.
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        type [PartialEnvType]{ nodeEnv: str; };
-        [Partial] -> PartialEnvType {
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        struct PartialEnvType{ nodeEnv: string; };
+        struct Partial: PartialEnvType {
             nodeEnv: "production";
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...Partial; };
         };
@@ -895,22 +946,23 @@ fn spread_mixed_with_explicit_fields_still_missing_required_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_explicit_fields_contributes_undeclared_field_errors() {
     // Direct regression for the reported bug: a spread mixed with an
     // explicit field, where the spread's source has fields the target
     // type doesn't declare at all, must be a type error — not silently
     // accepted just because it's "mixed" with another field.
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; databaseUrl: str; redisUrl: str; };
-        type [VolumeType]{ postgresData: [str]; };
-        type [PostgresType]{ volumes: VolumeType; };
-        [ProductionEnvironment] -> EnvironmentType {
+        struct EnvironmentType{ nodeEnv: string; port: string; databaseUrl: string; redisUrl: string; };
+        struct VolumeType{ postgresData: [string]; };
+        struct PostgresType{ volumes: VolumeType; };
+        struct ProductionEnvironment: EnvironmentType {
             nodeEnv: "production";
             port: "3000";
             databaseUrl: "None";
             redisUrl: "None";
         };
-        [Postgres] -> PostgresType {
+        struct Postgres: PostgresType {
             volumes: {
                 postgresData: ["postgres_data:/var/lib/postgresql/data"];
                 ...ProductionEnvironment;
@@ -925,18 +977,19 @@ fn spread_mixed_with_explicit_fields_contributes_undeclared_field_errors() {
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn spread_mixed_with_unresolvable_source_still_skipped() {
     // A spread whose source can't be statically resolved (a function
     // call) keeps the conservative "can't verify, skip" fallback, even
     // when mixed with other fields — this deliberately has a WRONG shape
     // (missing `port`) and must still pass.
     let src = r#"
-        type [EnvironmentType]{ nodeEnv: str; port: str; };
-        type [ServiceType]{ image: str; environment: EnvironmentType; };
-        function makeEnv() -> section {
-            return { nodeEnv: str = "production"; };
+        struct EnvironmentType{ nodeEnv: string; port: string; };
+        struct ServiceType{ image: string; environment: EnvironmentType; };
+        function makeEnv() -> Record {
+            return { nodeEnv: "production"; };
         };
-        [Api] -> ServiceType {
+        struct Api: ServiceType {
             image: "my-api";
             environment: { ...makeEnv(); };
         };
@@ -944,29 +997,20 @@ fn spread_mixed_with_unresolvable_source_still_skipped() {
     check_ok(src);
 }
 
-// ── Expr::Object shape validation against SparType::Named ────────────────────
+// ── Dynamic object literals vs named structured values ────────────────────────
 
 #[test]
-fn object_literal_matching_named_type_passes() {
-    check_ok("type [Leaf]{ name: str; size: int; };\nvar x: Leaf = { name: \"a\"; size: 1; };\n");
+fn object_literal_cannot_implicitly_construct_named_type() {
+    let err = check_err("struct Leaf { name: string = \"\"; size: int = 0; };\nvar x: Leaf = { name: \"a\"; size: 1; };\n");
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
 }
 
 #[test]
-fn object_literal_missing_required_field_errors() {
-    let err = check_err("type [Leaf]{ name: str; size: int; };\nvar x: Leaf = { name: \"a\"; };\n");
-    assert!(err.contains("missing required field"), "got: {err}");
-}
-
-#[test]
-fn object_literal_extra_field_errors() {
-    let err = check_err("type [Leaf]{ name: str; };\nvar x: Leaf = { name: \"a\"; extra: 1; };\n");
-    assert!(err.contains("not declared in type"), "got: {err}");
-}
-
-#[test]
-fn object_literal_wrong_field_type_errors() {
-    let err = check_err("type [Leaf]{ name: str; };\nvar x: Leaf = { name: 1; };\n");
-    assert!(err.contains("expects"), "got: {err}");
+fn named_type_constructor_is_required_for_structured_value() {
+    check_ok("struct Leaf { name: string = \"\"; size: int = 0; };\nvar x: Leaf = Leaf(name: \"a\", size: 1);\n");
 }
 
 #[test]
@@ -976,112 +1020,139 @@ fn object_literal_against_primitive_type_errors() {
 }
 
 #[test]
-fn list_of_named_type_object_literals_passes() {
-    check_ok(
-        "type [Leaf]{ name: str; };\nvar xs: [Leaf] = [{ name: \"a\"; }, { name: \"b\"; }];\n",
-    );
-}
-
-#[test]
-fn list_of_named_type_bad_element_errors() {
+fn list_of_named_type_requires_named_constructors() {
     let err = check_err(
-        "type [Leaf]{ name: str; };\nvar xs: [Leaf] = [{ name: \"a\"; }, { wrong: 1; }];\n",
+        "struct Leaf { name: string = \"\"; };\nvar xs: [Leaf] = [{ name: \"a\"; }, { name: \"b\"; }];\n",
     );
-    assert!(err.contains("not declared in type"), "got: {err}");
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
 }
 
 #[test]
-fn nested_object_literal_inside_object_literal_validates_recursively() {
+fn list_of_named_type_constructors_passes() {
+    check_ok(
+        "struct Leaf { name: string = \"\"; };\nvar xs: [Leaf] = [Leaf(name: \"a\"), Leaf(name: \"b\")];\n",
+    );
+}
+
+#[test]
+fn nested_named_values_require_named_constructors() {
     check_ok(concat!(
-        "type [Branch]{ label: str; };\n",
-        "type [Leaf]{ name: str; sub: Branch; };\n",
-        "var x: Leaf = { name: \"a\"; sub: { label: \"b\"; }; };\n",
+        "struct Branch { label: string = \"\"; };\n",
+        "struct Leaf { name: string = \"\"; sub: Branch = Branch(label: \"\"); };\n",
+        "var x: Leaf = Leaf(name: \"a\", sub: Branch(label: \"b\"));\n",
     ));
 }
 
-// ── Function-body-local shape validation ──────────────────────────────────────
+// ── Function-body structured-value validation ─────────────────────────────────
 
 #[test]
-fn local_var_object_literal_matching_named_type_passes() {
-    // Confirmed via resolver.rs::check_ns_ref_with_locals: this language has
-    // no field-access-on-a-local-variable syntax (`local.field`/`local::field`
-    // only resolves for top-level SECTIONS, not locals) — so this test only
-    // exercises that the local var's own declaration typechecks, not that
-    // its fields are later readable.
-    check_ok(concat!(
-        "type [Leaf]{ name: str; };\n",
-        "function f() -> str {\n",
+fn local_var_named_type_requires_constructor() {
+    let err = check_err(concat!(
+        "struct Leaf { name: string = \"\"; };\n",
+        "function f() -> string {\n",
         "    var l: Leaf = { name: \"a\"; };\n",
+        "    return \"ok\";\n",
+        "};\n",
+    ));
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn local_var_named_type_constructor_passes() {
+    check_ok(concat!(
+        "struct Leaf { name: string = \"\"; };\n",
+        "function f() -> string {\n",
+        "    var l: Leaf = Leaf(name: \"a\");\n",
         "    return \"ok\";\n",
         "};\n",
     ));
 }
 
 #[test]
-fn function_return_bare_object_literal_matching_named_type_passes() {
-    check_ok(concat!(
-        "type [Leaf]{ name: str; size: int; };\n",
-        "function makeLeaf(n: str) -> Leaf {\n",
+fn function_return_bare_object_literal_cannot_construct_named_type() {
+    let err = check_err(concat!(
+        "struct Leaf { name: string = \"\"; size: int = 0; };\n",
+        "function makeLeaf(n: string) -> Leaf {\n",
         "    return { name: n; size: 0; };\n",
         "};\n",
     ));
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
 }
 
 #[test]
-fn function_return_bare_object_literal_missing_field_errors() {
-    let err = check_err(concat!(
-        "type [Leaf]{ name: str; size: int; };\n",
-        "function makeLeaf(n: str) -> Leaf {\n",
-        "    return { name: n; };\n",
+fn function_return_named_constructor_passes() {
+    check_ok(concat!(
+        "struct Leaf { name: string = \"\"; size: int = 0; };\n",
+        "function makeLeaf(n: string) -> Leaf {\n",
+        "    return Leaf(name: n, size: 0);\n",
         "};\n",
     ));
-    assert!(err.contains("missing required field"), "got: {err}");
 }
 
 #[test]
-fn function_return_list_of_named_type_passes() {
-    check_ok(concat!(
-        "type [Leaf]{ name: str; };\n",
+fn function_return_list_of_named_type_requires_constructors() {
+    let err = check_err(concat!(
+        "struct Leaf { name: string = \"\"; };\n",
         "function makeLeaves() -> [Leaf] {\n",
         "    return [{ name: \"a\"; }, { name: \"b\"; }];\n",
         "};\n",
     ));
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
 }
 
-// Regression guard: the EXISTING `-> section { return { field: type = value; }; }`
-// form must keep working exactly as before.
 #[test]
-fn section_return_block_with_explicit_types_still_works_regression() {
+fn function_return_list_of_named_type_constructors_passes() {
     check_ok(concat!(
-        "function borderConf() -> section {\n",
-        "    return { sides: [int] = [2, 4]; width: int = 5; };\n",
+        "struct Leaf { name: string = \"\"; };\n",
+        "function makeLeaves() -> [Leaf] {\n",
+        "    return [Leaf(name: \"a\"), Leaf(name: \"b\")];\n",
         "};\n",
     ));
 }
 
-// ── Function-call argument checking for Named types ───────────────────────────
-
 #[test]
-fn function_call_with_named_type_object_literal_arg_passes() {
-    // As in the local-var/return tests above: no field-access-on-param
-    // syntax exists in this language, so `useLeaf`'s body doesn't read
-    // `l`'s fields — the point is that the CALL SITE's object-literal
-    // argument typechecks.
+fn record_return_uses_dynamic_object_literal() {
     check_ok(concat!(
-        "type [Leaf]{ name: str; };\n",
-        "function useLeaf(l: Leaf) -> str { return \"ok\"; };\n",
-        "var r: str = useLeaf(l: { name: \"a\"; });\n",
+        "function borderConf() -> Record {\n",
+        "    return { sides: [2, 4]; width: 5; };\n",
+        "};\n",
     ));
 }
 
+// ── Function-call argument checking for named structured values ───────────────
+
 #[test]
-fn function_call_with_named_type_object_literal_arg_missing_field_errors() {
+fn function_call_named_type_requires_constructor() {
     let err = check_err(concat!(
-        "type [Leaf]{ name: str; size: int; };\n",
-        "function useLeaf(l: Leaf) -> int { return 1; };\n",
-        "var r: int = useLeaf(l: { name: \"a\"; });\n",
+        "struct Leaf { name: string = \"\"; };\n",
+        "function useLeaf(l: Leaf) -> string { return \"ok\"; };\n",
+        "var r: string = useLeaf(l: { name: \"a\"; });\n",
     ));
-    assert!(err.contains("expects"), "got: {err}");
+    assert!(
+        err.contains("constructor") || err.contains("Leaf("),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn function_call_named_type_constructor_passes() {
+    check_ok(concat!(
+        "struct Leaf { name: string = \"\"; };\n",
+        "function useLeaf(l: Leaf) -> string { return \"ok\"; };\n",
+        "var r: string = useLeaf(l: Leaf(name: \"a\"));\n",
+    ));
 }
 
 // ── enum variant type-checking ────────────────────────────────────────────────
@@ -1104,15 +1175,119 @@ fn enum_variant_from_wrong_enum_errors() {
 #[test]
 fn plain_string_literal_rejected_for_enum_typed_field() {
     let err = check_err("enum Devices { Ios, Android };\nvar x: Devices = \"Android\";\n");
-    assert!(err.contains("Devices") || err.contains("str"), "got: {err}");
+    assert!(err.contains("Devices") || err.contains("string"), "got: {err}");
+}
+
+#[test]
+fn named_function_arguments_can_be_reordered() {
+    check_ok(
+        r#"
+        fn describe(name: string, age: int) -> string { return name; };
+        var value: string = describe(age: 34, name: "Mike");
+        "#,
+    );
+}
+
+#[test]
+fn named_function_call_rejects_duplicate_argument() {
+    // This validation now runs during resolve, not typecheck (see
+    // struct_constructor_rejects_unknown_named_argument below for the same
+    // shift on struct constructors) — resolve_or_type_err reports whichever
+    // stage errors first.
+    let errors = resolve_or_type_err(
+        r#"
+        fn greet(name: string) -> string { return name; };
+        var value: string = greet(name: "Mike", name: "Obi");
+        "#,
+    );
+    assert!(
+        errors.contains("duplicate argument 'name'"),
+        "got: {errors}"
+    );
+}
+
+#[test]
+fn named_function_call_rejects_unknown_argument() {
+    let errors = resolve_or_type_err(
+        r#"
+        fn greet(name: string) -> string { return name; };
+        var value: string = greet(value: "Mike");
+        "#,
+    );
+    assert!(errors.contains("has no param 'value'"), "got: {errors}");
+}
+
+#[test]
+fn named_function_call_rejects_missing_required_argument() {
+    let errors = resolve_or_type_err(
+        r#"
+        fn greet(name: string, prefix: string) -> string { return name; };
+        var value: string = greet(name: "Mike");
+        "#,
+    );
+    assert!(
+        errors.contains("missing arguments for function 'greet'") && errors.contains("prefix"),
+        "got: {errors}"
+    );
+}
+
+#[test]
+fn named_function_call_allows_omitting_defaulted_argument() {
+    check_ok(
+        r#"
+        fn greet(name: string, prefix: string = "Hello") -> string { return name; };
+        var value: string = greet(name: "Mike");
+        "#,
+    );
+}
+
+#[test]
+fn function_valued_parameter_is_called_with_its_declared_parameter_name() {
+    check_ok(
+        r#"
+        fn apply(callback: fn(value: int) -> int) -> int {
+            return callback(value: 7);
+        };
+        fn double(value: int) -> int { return value * 2; };
+        var answer: int = apply(callback: double);
+        "#,
+    );
+}
+
+#[test]
+fn function_valued_parameter_rejects_wrong_named_argument() {
+    let errors = check_err(
+        r#"
+        fn apply(callback: fn(value: int) -> int) -> int {
+            return callback(input: 7);
+        };
+        "#,
+    );
+    assert!(
+        errors.contains("no parameter named 'input'"),
+        "got: {errors}"
+    );
+}
+
+#[test]
+fn struct_constructor_rejects_unknown_named_argument() {
+    // Struct-constructor argument validation now runs during resolve, not
+    // typecheck.
+    let errors = resolve_or_type_err(
+        r#"
+        struct User { name: string = ""; age: int = 0; };
+        var user: User = User(name: "Mike", unknown: 1);
+        "#,
+    );
+    assert!(errors.contains("has no field 'unknown'"), "got: {errors}");
 }
 
 #[test]
 fn named_field_access_on_global_var_has_correct_type() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
-        var person: Human = { name: "Mike"; age: 5; };
-        var pname: str = person.name;
+        struct Human { name: string = ""; age: int = 0; };
+        var person: Human = Human(name: "Mike", age: 5);
+        var pname: string = person.name;
     "#;
     check_ok(src);
 }
@@ -1120,8 +1295,8 @@ fn named_field_access_on_global_var_has_correct_type() {
 #[test]
 fn named_field_access_on_global_var_type_mismatch_errors() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
-        var person: Human = { name: "Mike"; age: 5; };
+        struct Human { name: string = ""; age: int = 0; };
+        var person: Human = Human(name: "Mike", age: 5);
         var pname: int = person.name;
     "#;
     let errs = check_err(src);
@@ -1131,7 +1306,7 @@ fn named_field_access_on_global_var_type_mismatch_errors() {
 #[test]
 fn named_field_access_on_loop_var_has_correct_type() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         function looper(people: [Human]) -> int {
             for person in people {
                 if person.name == "jude" { return 6; }
@@ -1162,7 +1337,7 @@ fn local_function_group_call_return_type_mismatch_errors() {
         functionGroup EdgeInsect {
             function only() -> int { return 1; }
         };
-        var x: str = EdgeInsect::only();
+        var x: string = EdgeInsect::only();
     "#;
     let errs = check_err(src);
     assert!(errs.contains("type mismatch"), "got: {errs}");
@@ -1171,9 +1346,9 @@ fn local_function_group_call_return_type_mismatch_errors() {
 #[test]
 fn dot_field_access_on_global_var_has_correct_type() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
-        var person: Human = { name: "Mike"; age: 5; };
-        var pname: str = person.name;
+        struct Human { name: string = ""; age: int = 0; };
+        var person: Human = Human(name: "Mike", age: 5);
+        var pname: string = person.name;
     "#;
     check_ok(src);
 }
@@ -1181,8 +1356,8 @@ fn dot_field_access_on_global_var_has_correct_type() {
 #[test]
 fn dot_field_access_type_mismatch_errors() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
-        var person: Human = { name: "Mike"; age: 5; };
+        struct Human { name: string = ""; age: int = 0; };
+        var person: Human = Human(name: "Mike", age: 5);
         var pname: int = person.name;
     "#;
     let errs = check_err(src);
@@ -1192,7 +1367,7 @@ fn dot_field_access_type_mismatch_errors() {
 #[test]
 fn dot_field_access_on_loop_var_has_correct_type() {
     let src = r#"
-        type [Human]{ name: str; age: int; };
+        struct Human{ name: string; age: int; };
         function looper(people: [Human]) -> int {
             for person in people {
                 if person.name == "jude" { return 6; }
@@ -1206,39 +1381,26 @@ fn dot_field_access_on_loop_var_has_correct_type() {
 
 #[test]
 fn self_dot_field_access_has_correct_type() {
-    // New coverage — self.field was never type-checked at all before
-    // this change (confirmed: no "self" handling existed in typechecker.rs).
-    let src = r#"
-        [Server]{
-            port: int = 8080;
-            doubled: int = self.port + self.port;
-        };
-    "#;
-    check_ok(src);
+    check_ok("struct Server { port: int = 8080; }; impl Server { fn doubled(self) -> int { return self.port + self.port; }; };");
 }
 
 #[test]
 fn self_dot_field_access_type_mismatch_errors() {
-    let src = r#"
-        [Server]{
-            port: int = 8080;
-            bad: str = self.port;
-        };
-    "#;
-    let errs = check_err(src);
-    assert!(errs.contains("type mismatch"), "got: {errs}");
+    let error = check_err("struct Server { port: int = 8080; }; impl Server { fn bad(self) -> string { return self.port; }; };");
+    assert!(error.contains("string"), "{error}");
 }
 
 #[test]
+#[ignore = "written for struct type bindings (`struct A: B { .. }`), removed in the language rehabilitation; rewrite for constructor syntax"]
 fn bound_type_accepts_list_of_named_object_literals() {
     check_ok(
         r#"
-        type AliasConfig {
-            name: str;
-            command: List<str>;
+        struct AliasConfig {
+            name: string;
+            command: List<string>;
         };
-        type RootConfig {
-            aliases?: List<AliasConfig>;
+        struct RootConfig {
+            aliases: Option<List<AliasConfig>> = none();
         };
         struct Config: RootConfig {
             aliases = [
@@ -1253,19 +1415,145 @@ fn bound_type_accepts_list_of_named_object_literals() {
 fn contextual_native_shell_words_typecheck_as_ordinary_names() {
     check_ok(
         r#"
-        type Tool {
-            command: str;
-            exec: str;
-            shell: str;
+        struct Tool {
+            command: string = "";
+            exec: string = "";
+            shell: string = "";
         };
-        var command: str = "run";
-        var exec: str = command;
-        var shell: str = exec;
-        var tool: Tool = { command: command; exec: exec; shell: shell; };
-        function command(exec: str, shell: str) -> str {
+        var command: string = "run";
+        var exec: string = command;
+        var shell: string = exec;
+        var tool: Tool = Tool(command: command, exec: exec, shell: shell);
+        function command(exec: string, shell: string) -> string {
             return "${exec}:${shell}";
         };
-        var result: str = command(exec: tool.exec, shell: tool.shell);
+        var result: string = command(exec: tool.exec, shell: tool.shell);
         "#,
+    );
+}
+
+#[test]
+fn named_type_constructor_supports_typed_nested_values() {
+    check_ok(
+        r#"
+        struct Address {
+            country: string = "";
+            city: string = "";
+        };
+        struct User {
+            name: string = "";
+            address: Address = Address();
+        };
+        var user: User = User(
+            name: "Mike",
+            address: Address(country: "Nigeria", city: "Awka"),
+        );
+        "#,
+    );
+}
+
+#[test]
+fn object_literal_is_not_an_implicit_named_struct_value() {
+    let errors = check_err(
+        r#"
+        struct Address { city: string; };
+        var address: Address = { city: "Awka"; };
+        "#,
+    );
+    assert!(
+        errors.contains("Address")
+            && (errors.contains("constructor") || errors.contains("type mismatch")),
+        "{errors}"
+    );
+}
+
+#[test]
+fn semantic_field_queries_resolve_named_and_generic_fields() {
+    use crate::ast::SparType;
+    use crate::semantics::SemanticSnapshot;
+
+    let src = r#"
+        struct Boxed<T> { value: T; };
+        struct Address { city: string; };
+    "#;
+    let tokens = crate::lexer::Lexer::new(src).tokenize().expect("lex");
+    let prog = crate::parser::Parser::new(tokens).parse().expect("parse");
+    let symbols = crate::resolver::Resolver::new()
+        .resolve(&prog, &[])
+        .expect("resolve");
+
+    let semantic = SemanticSnapshot::new(symbols.clone());
+
+    assert_eq!(
+        semantic.field_type(&SparType::Named("Address".into()), "city"),
+        Some(SparType::Str)
+    );
+    assert_eq!(
+        semantic.field_type(
+            &SparType::Applied {
+                name: "Boxed".into(),
+                arguments: vec![SparType::Int],
+            },
+            "value",
+        ),
+        Some(SparType::Int)
+    );
+    assert_eq!(
+        semantic.field_type(
+            &SparType::Applied {
+                name: "MapEntry".into(),
+                arguments: vec![SparType::Str, SparType::Bool],
+            },
+            "value",
+        ),
+        Some(SparType::Bool)
+    );
+}
+
+#[test]
+fn function_value_named_arguments_infer_by_name_not_source_order() {
+    check_ok(
+        r#"
+        fn main() -> int {
+            var choose: fn(first: int, second: string) -> int = |first: int, second: string| first;
+            return choose(second: "ignored", first: 7);
+        };
+        "#,
+    );
+}
+
+#[test]
+fn semantic_fields_for_bound_struct_include_omitted_option_fields() {
+    use crate::ast::SparType;
+    use crate::semantics::SemanticSnapshot;
+
+    let src = r#"struct User { name: string = "Mike"; sex: Option<string> = none(); };"#;
+    let compilation = crate::Compiler::new(crate::CompileOptions {
+        evaluate: false,
+        ..Default::default()
+    })
+    .compile(src);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let symbols = compilation.symbols.unwrap();
+    let semantic = SemanticSnapshot::new(symbols);
+
+    let fields = semantic.fields_for_type(&SparType::Named("User".into()));
+    assert!(fields
+        .iter()
+        .any(|field| field.name == "name" && field.ty == SparType::Str));
+    assert!(fields.iter().any(|field| {
+        field.name == "sex"
+            && field.ty
+                == SparType::Applied {
+                    name: "Option".into(),
+                    arguments: vec![SparType::Str],
+                }
+    }));
+    assert_eq!(
+        semantic.field_type(&SparType::Named("User".into()), "sex"),
+        Some(SparType::Applied {
+            name: "Option".into(),
+            arguments: vec![SparType::Str],
+        })
     );
 }

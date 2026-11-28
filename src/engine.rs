@@ -7,8 +7,10 @@
 //! caller doesn't have to know `Compiler`'s internals to pick the right
 //! mode.
 //!
-//! Task remains a separate surface entirely (`task_lowering.rs` /
-//! `runner/`), unaffected by any of this.
+//! Task metadata resolution and the task DAG remain a separate surface
+//! (`task_lowering.rs` / `runner/`), but a task's native `run{}` block
+//! executes through this module's `call_function_with_context` — see
+//! `task_lowering::inject_task_functions` and `CompiledProgram::task_entry`.
 
 use std::path::Path;
 
@@ -33,7 +35,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(options: CompileOptions) -> Self {
+    pub fn new(mut options: CompileOptions) -> Self {
+        // Compilation and execution must use the same native method IDs.
+        options
+            .natives
+            .extend_missing(&crate::stdlib::native_registry());
         Self { options }
     }
 
@@ -83,17 +89,28 @@ impl Engine {
         crate::session::Session::new(self.options.clone())
     }
 
-    /// Compile and type-check source without evaluating it.
-    pub fn compile_source(&self, source: &str) -> Result<CompiledProgram, Vec<SparError>> {
+    /// Compile and type-check source without evaluating it. Returns an
+    /// `Arc` because Execute mode's `Runtime` shares the compiled program
+    /// across every worker thread a spawned `async fn` task runs on (see
+    /// `runtime::scheduler::Scheduler`) — callers that only Check/Emit
+    /// never need to know that, `Arc<CompiledProgram>` derefs exactly like
+    /// `CompiledProgram` everywhere they already used it.
+    pub fn compile_source(
+        &self,
+        source: &str,
+    ) -> Result<std::sync::Arc<CompiledProgram>, Vec<SparError>> {
         let options = CompileOptions {
             evaluate: false,
             ..self.options.clone()
         };
         let compilation = Compiler::new(options.clone()).compile(source);
-        CompiledProgram::from_compilation(compilation, options)
+        CompiledProgram::from_compilation(compilation, options).map(std::sync::Arc::new)
     }
 
-    pub fn compile_path(&self, path: &Path) -> Result<CompiledProgram, Vec<SparError>> {
+    pub fn compile_path(
+        &self,
+        path: &Path,
+    ) -> Result<std::sync::Arc<CompiledProgram>, Vec<SparError>> {
         self.with_path(path).compile_source(&read_source(path)?)
     }
 
@@ -158,12 +175,14 @@ impl Engine {
             program.options.effect_ledger.clone(),
         )?;
         let mut task_exprs = Vec::new();
+        let mut native_task_names = Vec::new();
         let tasks = crate::task_lowering::lower_tasks(
             &entry.checked.program,
             &entry.checked.symbols,
             &result,
             &program.options.base_dir,
             &mut task_exprs,
+            &mut native_task_names,
         )?;
         Ok(Compilation {
             program: Some(entry.checked.program.clone()),
@@ -172,17 +191,22 @@ impl Engine {
             result: Some(result),
             tasks,
             task_exprs,
+            native_task_names,
             errors: Vec::new(),
         })
     }
 
     pub fn execute_compiled(
         &self,
-        program: &CompiledProgram,
+        program: &std::sync::Arc<CompiledProgram>,
     ) -> Result<ExecutionOutcome, Vec<SparError>> {
+        let mut context = crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir);
+        if program.modules[program.entry.0 as usize].checked.program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         self.execute_compiled_with_context(
             program,
-            crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir),
+            context,
         )
     }
 
@@ -191,7 +215,7 @@ impl Engine {
     /// and stdio without mutating process-global state.
     pub fn execute_compiled_with_context(
         &self,
-        program: &CompiledProgram,
+        program: &std::sync::Arc<CompiledProgram>,
         context: crate::runtime::RuntimeContext,
     ) -> Result<ExecutionOutcome, Vec<SparError>> {
         let entry = program
@@ -218,8 +242,54 @@ impl Engine {
         Ok(ExecutionOutcome { exit_status })
     }
 
+    /// Calls a compiled function directly by id — not through `main` — and,
+    /// if it returns a shell-typed value, executes that value live. This is
+    /// the entry point task `run{}` blocks use (see
+    /// `task_lowering::inject_task_functions` and `CompiledProgram::task_entry`):
+    /// it reuses the exact per-step execution `-> shell main()` already gets,
+    /// so `$!`/`$?`/`lastJob` work identically for a function reached this way.
+    pub fn call_function_with_context(
+        &self,
+        program: &std::sync::Arc<CompiledProgram>,
+        function: crate::compiled::FunctionId,
+        arguments: Vec<Value>,
+        context: crate::runtime::RuntimeContext,
+    ) -> Result<ExecutionOutcome, Vec<SparError>> {
+        crate::runtime::call_function_with_context(program, function, arguments, context)
+            .map(|exit_status| ExecutionOutcome { exit_status })
+    }
+
+    /// Invoke a compiled function reference or closure and return its runtime
+    /// value. Function values must come from this same compiled program.
+    pub fn call_compiled_value_with_context(
+        &self,
+        program: &std::sync::Arc<CompiledProgram>,
+        callable: Value,
+        arguments: Vec<Value>,
+        context: crate::runtime::RuntimeContext,
+    ) -> Result<Value, Vec<SparError>> {
+        crate::runtime::call_value_with_context(program, callable, arguments, context)
+    }
+
     pub fn execute_path(&self, path: &Path) -> Result<ExecutionOutcome, Vec<SparError>> {
         self.with_path(path).execute_source(&read_source(path)?)
+    }
+
+    /// Like `execute_path`, exposing `program_args` to the script through
+    /// `std/process` `args()`.
+    pub fn execute_path_with_args(
+        &self,
+        path: &Path,
+        program_args: Vec<String>,
+    ) -> Result<ExecutionOutcome, Vec<SparError>> {
+        let engine = self.with_path(path);
+        let program = engine.compile_source(&read_source(path)?)?;
+        let mut context = crate::runtime::RuntimeContext::for_base_dir(&program.options.base_dir);
+        if program.modules[program.entry.0 as usize].checked.program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
+        context.set_args(program_args);
+        engine.execute_compiled_with_context(&program, context)
     }
 
     fn check_compile(&self, source: &str) -> Result<Compilation, Vec<SparError>> {
@@ -243,7 +313,7 @@ impl Engine {
 }
 
 fn read_source(path: &Path) -> Result<String, Vec<SparError>> {
-    std::fs::read_to_string(path).map_err(|error| {
+    crate::stdlib::read_module_source(path).map_err(|error| {
         vec![SparError::EvalError {
             message: format!("could not read '{}': {error}", path.display()),
             span: Span::dummy(),
@@ -290,7 +360,7 @@ mod tests {
                 crate::ast::SparType::Void,
                 move |args| {
                     let ConfigValue::Str(message) = &args[0] else {
-                        return Err("expected str".to_string());
+                        return Err("expected string".to_string());
                     };
                     recorded_in_closure.lock().unwrap().push(message.clone());
                     Ok(ConfigValue::Int(0))
@@ -398,12 +468,12 @@ mod tests {
             .execute_source(
                 r#"
                 function main() -> int {
-                    var r = exec shell { true; };
+                    var r = exec __shell { true; };
                     return r.exitCode;
                 };
                 "#,
             )
-            .expect("exec shell should succeed");
+            .expect("exec __shell should succeed");
         assert_eq!(outcome.exit_status, 0);
     }
 
@@ -413,7 +483,7 @@ mod tests {
             .execute_source(
                 r#"
                 function main() -> int {
-                    var r = exec shell { false; };
+                    var r = exec __shell { false; };
                     if r.success { return 1; }
                     return 0;
                 };
@@ -429,8 +499,8 @@ mod tests {
         let marker = temp.path().join("created-after-failure");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{ false; printf x > "{}"; }};
+            function main() -> __shell {{
+                return __shell {{ false; printf x > "{}"; }};
             }};
             "#,
             marker.display()
@@ -445,10 +515,10 @@ mod tests {
     #[test]
     fn main_returning_shell_executes_and_maps_its_status() {
         let success = Engine::default()
-            .execute_source("function main() -> shell { return shell { true; }; };")
+            .execute_source("function main() -> __shell { return __shell { true; }; };")
             .expect("shell main should execute");
         let failure = Engine::default()
-            .execute_source("function main() -> shell { return shell { false; }; };")
+            .execute_source("function main() -> __shell { return __shell { false; }; };")
             .expect("child failure should map to an outcome");
         assert_eq!(success.exit_status, 0);
         assert_ne!(failure.exit_status, 0);
@@ -460,16 +530,16 @@ mod tests {
         let marker = temp.path().join("loop-output");
         let source = format!(
             r#"
-            function writeTwice(items: [str]) -> shell {{
-                return shell {{
+            function writeTwice(items: [string]) -> __shell {{
+                return __shell {{
                     for item in items {{
                         printf x >> "{}";
                     }}
                 }};
             }};
 
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     writeTwice(items: ["a", "b"]);
                 }};
             }};
@@ -490,8 +560,8 @@ mod tests {
         let marker = temp.path().join("nested-loop-output");
         let source = format!(
             r#"
-            function writeGrid(items: [str]) -> shell {{
-                return shell {{
+            function writeGrid(items: [string]) -> __shell {{
+                return __shell {{
                     var mut count: int = 0;
                     for outer in items {{
                         for inner in items {{
@@ -503,8 +573,8 @@ mod tests {
                 }};
             }};
 
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     writeGrid(items: ["a", "b"]);
                 }};
             }};
@@ -529,9 +599,9 @@ mod tests {
         let marker = temp.path().join("captured");
         let source = format!(
             r#"
-            function main() -> shell {{
-                var mut name: str = "Obi Charles";
-                var plan: shell = shell {{
+            function main() -> __shell {{
+                var mut name: string = "Obi Charles";
+                var plan: __shell = __shell {{
                     printf "%s" "${{name}}" > "{}";
                 }};
                 name = "changed";
@@ -552,8 +622,8 @@ mod tests {
         let marker = temp.path().join("count");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     var mut count: int = 0;
                     for item in ["a", "b"] {{
                         count += 1;
@@ -574,9 +644,9 @@ mod tests {
         let marker = temp.path().join("branch");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
-                    var branch: str = $(printf "main\n\n");
+            function main() -> __shell {{
+                return __shell {{
+                    var branch: string = $(printf "main\n\n");
                     if branch == "main" {{
                         printf yes > "{}";
                     }}
@@ -595,8 +665,8 @@ mod tests {
         let marker = temp.path().join("status");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     false;
                     if !status.success {{
                         printf "%s" "${{status.code}}" > "{}";
@@ -615,10 +685,10 @@ mod tests {
         let outcome = Engine::default()
             .execute_source(
                 r#"
-                function main() -> shell {
-                    return shell {
+                function main() -> __shell {
+                    return __shell {
                         true | sh -c "kill -TERM $$";
-                        if status.code == 143 && !status.success && status.signal == 15 && status.pid > 0 && status.pipeline[0].success && !status.pipeline[1].success {
+                        if status.code == 143 && !status.success && status.signal.isSome() && status.signal.unwrap() == 15 && status.pid > 0 && status.pipeline[0].success && !status.pipeline[1].success {
                             exit 0;
                         }
                         exit 1;
@@ -636,8 +706,8 @@ mod tests {
         let marker = temp.path().join("bash");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell bash {{
+            function main() -> __shell {{
+                return __shell bash {{
                     value=foreign
                     printf "%s" "$value" > "{}"
                 }};
@@ -690,8 +760,8 @@ mod tests {
         let pid_file = temp.path().join("pid");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     sh -c "sleep 0.02; printf done > '{}'" &;
                     printf "%s:%s" "$!" "${{lastJob.pid}}" > "{}";
                 }};
@@ -710,6 +780,132 @@ mod tests {
     }
 
     #[test]
+    fn call_function_with_context_executes_a_non_main_shell_function_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("finished");
+        let pid_file = temp.path().join("pid");
+        let source = format!(
+            r#"
+            function helper() -> __shell {{
+                return __shell {{
+                    sh -c "sleep 0.02; printf done > '{}'" &;
+                    printf "%s:%s" "$!" "${{lastJob.pid}}" > "{}";
+                }};
+            }};
+            function main() -> int {{
+                return 0;
+            }};
+            "#,
+            marker.display(),
+            pid_file.display()
+        );
+        let program = Engine::default()
+            .compile_source(&source)
+            .expect("helper + main should compile");
+        let context = crate::runtime::RuntimeContext::for_base_dir(program.base_dir());
+        let outcome = Engine::default()
+            .call_function_with_context(
+                &program,
+                crate::compiled::FunctionId(0),
+                Vec::new(),
+                context,
+            )
+            .expect("calling helper() directly should run its shell body live");
+        assert_eq!(outcome.exit_status, 0);
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "done");
+        let pids = std::fs::read_to_string(pid_file).unwrap();
+        let (short, native) = pids.split_once(':').unwrap();
+        assert_eq!(short, native);
+        assert!(native.parse::<u32>().is_ok());
+    }
+
+    #[test]
+    fn compiled_value_calls_preserve_closures_without_recompiling() {
+        let engine = Engine::default();
+        let mut session = engine.session();
+        session
+            .eval("function make() -> fn(int) -> int { return fn(x: int) -> int => x + 1; };")
+            .unwrap();
+        let program = session.compile_committed().unwrap();
+        let make = program.function_entry("make").expect("named entry");
+        let context = || crate::runtime::RuntimeContext::for_base_dir(program.base_dir());
+        let callback = engine
+            .call_compiled_value_with_context(&program, Value::Function(make), vec![], context())
+            .unwrap();
+        for input in [1, 41] {
+            let result = engine
+                .call_compiled_value_with_context(
+                    &program,
+                    callback.clone(),
+                    vec![Value::Int(input)],
+                    context(),
+                )
+                .unwrap();
+            assert_eq!(result, Value::Int(input + 1));
+        }
+    }
+
+    #[test]
+    fn compiled_struct_retains_callback_field() {
+        let engine = Engine::default();
+        let program = engine
+            .compile_source(
+                "struct Hook { callback: fn(int) -> int; }; \
+                 function make() -> Hook { \
+                   return Hook(callback: fn(x: int) -> int => x * 2); \
+                 };",
+            )
+            .unwrap();
+        let make = program.function_entry("make").unwrap();
+        let context = || crate::runtime::RuntimeContext::for_base_dir(program.base_dir());
+        let config = engine
+            .call_compiled_value_with_context(&program, Value::Function(make), vec![], context())
+            .unwrap();
+        let Value::Object(fields) = config else {
+            panic!("expected structured config");
+        };
+        let callback = fields.get("callback").unwrap().clone();
+        assert_eq!(
+            engine
+                .call_compiled_value_with_context(
+                    &program,
+                    callback,
+                    vec![Value::Int(21)],
+                    context(),
+                )
+                .unwrap(),
+            Value::Int(42)
+        );
+    }
+
+    #[test]
+    fn compiled_function_entry_resolves_import_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("callbacks.spar"),
+            "function label() -> string { return \"imported\"; };",
+        )
+        .unwrap();
+        let engine = Engine::default().with_base_dir(temp.path());
+        let program = engine
+            .compile_source("use mod callbacks as callbacks;")
+            .unwrap();
+        let entry = program
+            .function_entry("callbacks::label")
+            .expect("imported entry");
+        let value = engine
+            .call_compiled_value_with_context(
+                &program,
+                Value::Function(entry),
+                vec![],
+                crate::runtime::RuntimeContext::for_base_dir(program.base_dir()),
+            )
+            .unwrap();
+        assert_eq!(value, Value::String("imported".into()));
+        assert!(program.function_entry("missing").is_none());
+    }
+
+    #[test]
     fn native_redirections_support_generic_fds_order_and_both_streams() {
         let temp = tempfile::tempdir().unwrap();
         let stdout = temp.path().join("stdout");
@@ -717,8 +913,8 @@ mod tests {
         let both = temp.path().join("both");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     sh -c "printf out; printf err >&2" 3> "{}" 2>&3 > "{}";
                     sh -c "printf a; printf b >&2" &> "{}";
                     sh -c "printf c; printf d >&2" &>> "{}";
@@ -745,10 +941,10 @@ mod tests {
         let marker = temp.path().join("substitution");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
-                    var exists: str = $(test -f "{}" && echo true || echo false);
-                    var lines: str = $(printf "one\ntwo\n" | wc -l);
+            function main() -> __shell {{
+                return __shell {{
+                    var exists: string = $(test -f "{}" && echo true || echo false);
+                    var lines: string = $(printf "one\ntwo\n" | wc -l);
                     printf "%s:%s" "${{exists}}" "${{lines}}" > "{}";
                 }};
             }};
@@ -764,7 +960,7 @@ mod tests {
     fn command_substitution_nonzero_is_user_eval_error_not_internal_runtime_error() {
         let errors = Engine::default()
             .execute_source(
-                "function main() -> shell {\n    return shell {\n        var value: str = $(false);\n        echo \"${value}\";\n    };\n};\n",
+                "function main() -> __shell {\n    return __shell {\n        var value: string = $(false);\n        echo \"${value}\";\n    };\n};\n",
             )
             .unwrap_err();
         let rendered = errors
@@ -784,8 +980,8 @@ mod tests {
         let marker = temp.path().join("inline-substitution");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     printf "[%s]" prefix-$(printf "a b")-suffix > "{}";
                 }};
             }};
@@ -806,14 +1002,14 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         let source = format!(
             r#"
-            function enter(path: str) -> shell {{
-                return shell {{
+            function enter(path: string) -> __shell {{
+                return __shell {{
                     cd "${{path}}";
                 }};
             }};
 
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     enter(
                         path: "{}"
                     );
@@ -839,8 +1035,8 @@ mod tests {
         let marker = temp.path().join("stress.txt");
         let source = format!(
             r#"
-            function writeSummary(path: str, files: List<str>) -> shell {{
-                return shell {{
+            function writeSummary(path: string, files: List<string>) -> __shell {{
+                return __shell {{
                     var mut count: int = 0;
                     for file in files {{
                         printf "%s\\n" \
@@ -852,9 +1048,9 @@ mod tests {
                 }};
             }};
 
-            function main() -> shell {{
-                return shell {{
-                    var files: List<str> = [
+            function main() -> __shell {{
+                return __shell {{
+                    var files: List<string> = [
                         "Cargo.toml",
                         "Cargo.lock",
                         "src/main.rs",
@@ -879,7 +1075,7 @@ mod tests {
     fn pure_returned_shell_runtime_error_keeps_a_real_source_span() {
         let errors = Engine::default()
             .execute_source(
-                "function main() -> shell {\n    return shell { definitely-not-a-real-command-xyz; };\n};\n",
+                "function main() -> __shell {\n    return __shell { definitely-not-a-real-command-xyz; };\n};\n",
             )
             .unwrap_err();
         let Some(SparError::EvalError { span, .. }) = errors.first() else {
@@ -895,7 +1091,7 @@ mod tests {
     fn native_command_runtime_error_keeps_source_line() {
         let errors = Engine::default()
             .execute_source(
-                "function main() -> shell {\n    return shell {\n        var x: int = 1;\n        definitely-not-a-real-command-xyz;\n    };\n};\n",
+                "function main() -> __shell {\n    return __shell {\n        var x: int = 1;\n        definitely-not-a-real-command-xyz;\n    };\n};\n",
             )
             .unwrap_err();
         assert!(format!("{errors:?}").contains("line: 4"), "{errors:?}");
@@ -906,9 +1102,9 @@ mod tests {
         let errors = Engine::default()
             .check_source(
                 r#"
-                function main() -> shell {
+                function main() -> __shell {
                     var mut count: int = 0;
-                    return shell { count = count + 1; };
+                    return __shell { count = count + 1; };
                 };
                 "#,
             )
@@ -925,9 +1121,9 @@ mod tests {
         let marker = temp.path().join("literal");
         let source = format!(
             r#"
-            function main() -> shell {{
-                var name: str = "expanded";
-                return shell {{ printf "%s" '${{name}}' > "{}"; }};
+            function main() -> __shell {{
+                var name: string = "expanded";
+                return __shell {{ printf "%s" '${{name}}' > "{}"; }};
             }};
             "#,
             marker.display()
@@ -942,9 +1138,9 @@ mod tests {
         let marker = temp.path().join("args");
         let source = format!(
             r#"
-            function main() -> shell {{
-                var files: List<str> = ["one two", "three"];
-                return shell {{ printf "%s\n" ...${{files}} > "{}"; }};
+            function main() -> __shell {{
+                var files: List<string> = ["one two", "three"];
+                return __shell {{ printf "%s\n" ...${{files}} > "{}"; }};
             }};
             "#,
             marker.display()
@@ -959,8 +1155,8 @@ mod tests {
         let marker = temp.path().join("must-not-exist");
         let source = format!(
             r#"
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     exit 9;
                     printf bad > "{}";
                 }};

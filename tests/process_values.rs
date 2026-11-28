@@ -5,7 +5,7 @@ fn command_run_returns_process_result_without_breaking_free_run() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command, run } from "std/process";
+            use pkg std::process::{ command, run };
 
             function main() -> int {
                 var cmd: Command = command(program: "sh", args: ["-c", "printf hello; printf err >&2"]);
@@ -30,7 +30,7 @@ fn process_stream_exposes_tagged_stdout_chunks_and_collects_remaining_output() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command } from "std/process";
+            use pkg std::process::{ command };
 
             function main() -> int {
                 var cmd: Command = command(program: "sh", args: ["-c", "printf hello"]);
@@ -62,7 +62,7 @@ fn process_stream_keeps_stderr_separate_and_collect_can_capture_all_output() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command, stream } from "std/process";
+            use pkg std::process::{ command, stream };
 
             function main() -> int {
                 var errOnly: ProcessStream = command(
@@ -96,7 +96,7 @@ fn process_stream_cancel_remains_a_valid_collectable_resource() {
     let outcome = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command } from "std/process";
+            use pkg std::process::{ command };
 
             function main() -> int {
                 var live: ProcessStream = command(
@@ -120,7 +120,7 @@ fn collect_rejects_a_stream_after_incremental_chunks_have_been_consumed() {
     let errors = Engine::new(CompileOptions::default())
         .execute_source(
             r#"
-            import pkg { command } from "std/process";
+            use pkg std::process::{ command };
 
             function main() -> int {
                 var live: ProcessStream = command(program: "sh", args: ["-c", "printf hello"]).stream();
@@ -146,7 +146,7 @@ fn command_and_process_stream_methods_typecheck_as_first_class_runtime_values() 
     Engine::new(CompileOptions::default())
         .check_source(
             r#"
-            import pkg { command } from "std/process";
+            use pkg std::process::{ command };
 
             function consume(commandValue: Command) -> ProcessResult {
                 return commandValue.run();

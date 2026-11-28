@@ -81,7 +81,7 @@ fn run_explicit_task_runs_its_dependency_first() {
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     let build_pos = stderr
-        .find("build ${appName}")
+        .find("'build '${appName}")
         .expect("Build command echoed");
     let test_pos = stderr.find("echo \"test\"").unwrap_or_else(|| {
         stderr
@@ -92,6 +92,55 @@ fn run_explicit_task_runs_its_dependency_first() {
         build_pos < test_pos,
         "expected Build's command before Test's in:\n{stderr}"
     );
+}
+
+#[test]
+fn parameterized_dependencies_run_once_per_bound_argument_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "tasks.spar", r#"
+        task Default(name: string = "dev") { run { echo ${name}; }; };
+        task StartUp {
+            dependsOn: [Default(name: "prod"), Default(name: "prod"), Default()];
+            run { echo started; };
+        };
+    "#);
+    let output = spar(&["run", "startup", "-f", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = String::from_utf8(output.stdout).unwrap();
+    let values: Vec<&str> = lines.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    assert_eq!(values, ["prod", "dev", "started"]);
+}
+
+#[test]
+fn failing_parameterized_dependency_prevents_parent_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "failure.spar", r#"
+        task Build(name: string = "dev") { run { false; }; };
+        task StartUp {
+            dependsOn: [Build(name: "prod")];
+            run { echo SHOULD_NOT_RUN; };
+        };
+    "#);
+    let output = spar(&["run", "startup", "-f", file.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SHOULD_NOT_RUN"));
+}
+
+#[test]
+fn catalog_dump_omits_dependency_literal_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = write_fixture(directory.path(), "catalog.spar", r#"
+        task Child(secret: string) { run { echo child; }; };
+        task Root {
+            dependsOn: [Child(secret: "SPAR_PRIVATE_LITERAL")];
+            run { echo root; };
+        };
+    "#);
+    let output = spar(&["dump", "-f", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let catalog = String::from_utf8(output.stdout).unwrap();
+    assert!(catalog.contains("\"arguments\""), "{catalog}");
+    assert!(!catalog.contains("SPAR_PRIVATE_LITERAL"), "{catalog}");
 }
 
 #[test]
@@ -441,7 +490,7 @@ fn show_binds_only_the_requested_task() {
         "show.spar",
         r#"
 task Build { run { echo dependency; }; };
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     dependsOn: [Build];
     confirm: "Do not prompt";
     run bash { echo deploy-${environment}; };
@@ -469,7 +518,7 @@ fn dump_emits_the_complete_lowered_catalog_as_json() {
         directory.path(),
         "dump.spar",
         r#"
-task Deploy(environment: str = "staging", *extra: str) {
+task Deploy(environment: string = "staging", *extra: string) {
     description: "Deploy app";
     private: true;
     group: "release";
@@ -675,7 +724,7 @@ fn named_argument_overrides_one_default_and_leaves_the_other() {
     let file = write_fixture(
         directory.path(),
         "cpd.spar",
-        r#"task Cpd(file: str = "main.dart", out: str = "main") {
+        r#"task Cpd(file: string = "main.dart", out: string = "main") {
     default: true;
     run { echo "compiling ${file} to ${out}"; };
 };"#,
@@ -710,7 +759,7 @@ fn named_arguments_cannot_mix_with_positional_ones_end_to_end() {
     let file = write_fixture(
         directory.path(),
         "cpd.spar",
-        r#"task Cpd(file: str = "main.dart", out: str = "main") {
+        r#"task Cpd(file: string = "main.dart", out: string = "main") {
     run { echo "compiling ${file} to ${out}"; };
 };"#,
     );
@@ -737,8 +786,8 @@ fn native_run_block_executes_with_param_and_global_interpolation() {
     let file = write_fixture(
         directory.path(),
         "native.spar",
-        "export var app: str = \"demo\";\n\
-         task Greet(name: str = \"world\") {\n\
+        "export var app: string = \"demo\";\n\
+         task Greet(name: string = \"world\") {\n\
              run { echo \"hello ${name} from ${app}\"; };\n\
          };\n",
     );
@@ -798,7 +847,10 @@ fn native_block_cd_is_a_real_builtin_not_an_exec_attempt() {
         "cd.spar",
         "task Cd { run { cd \"child\"; cat marker.txt; }; };\n",
     );
-    let output = spar_in(&["run", "cd", "-f", file.to_str().unwrap()], directory.path());
+    let output = spar_in(
+        &["run", "cd", "-f", file.to_str().unwrap()],
+        directory.path(),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -831,7 +883,7 @@ fn native_block_spreads_variadic_parameters_with_ellipsis() {
     let file = write_fixture(
         directory.path(),
         "variadic.spar",
-        "task Cpd(file: str = \"main.dart\", *tags: str) {\n\
+        "task Cpd(file: string = \"main.dart\", *tags: string) {\n\
              run { echo compile ${file} ...${tags}; };\n\
          };\n",
     );
@@ -869,13 +921,13 @@ fn load_env_values_are_visible_to_stdlib_env_in_native_run_blocks() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr, has } from "std/env";
+use pkg std::env::{ getOr, has };
 
 task ShowEnv {
     run {
-        var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+        var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
         echo "${value}";
     };
 };
@@ -898,20 +950,52 @@ task ShowEnv {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn host_environment_wins_over_load_env_in_stdlib_env() {
+fn no_env_excludes_host_variables_from_native_and_bash_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "tasks.spar", r#"#![no_env]
+use pkg std::env::getOr;
+task Native {
+    run {
+        var value: string = getOr(name: "SPAR_CORE_NO_ENV_CLI", fallback: "missing");
+        echo "${value}";
+    };
+};
+task Bash {
+    run bash { printf '%s' "$SPAR_CORE_NO_ENV_CLI"; };
+};
+task Explicit {
+    env: { SPAR_CORE_NO_ENV_CLI: "configured"; };
+    run bash { printf '%s' "$SPAR_CORE_NO_ENV_CLI"; };
+};
+"#);
+    for (task, expected) in [("Native", "missing"), ("Bash", ""), ("Explicit", "configured")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_spar"))
+            .args(["run", task, "-f", "tasks.spar"])
+            .current_dir(dir.path())
+            .env("SPAR_CORE_NO_ENV_CLI", "ambient")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
+#[test]
+fn load_env_wins_over_host_environment_in_stdlib_env() {
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), ".env", "SPAR_LOADENV_TEST_VALUE=from-dotenv\n");
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr } from "std/env";
+use pkg std::env::{ getOr };
 
 task ShowEnv {
     run {
-        var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+        var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
         echo "${value}";
     };
 };
@@ -923,7 +1007,10 @@ task ShowEnv {
         .env("SPAR_LOADENV_TEST_VALUE", "from-host")
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "from-host");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "from-dotenv"
+    );
 }
 
 #[test]
@@ -933,12 +1020,12 @@ fn load_env_values_are_visible_to_stdlib_env_in_file_level_vars() {
     write_fixture(
         dir.path(),
         "config.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { getOr } from "std/env";
+use pkg std::env::{ getOr };
 
-#[emit]
-var value: str = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+var value: string = getOr(name: "SPAR_LOADENV_TEST_VALUE", fallback: "missing");
+var sparOutput: Record = { value: value; };
 "#,
     );
     let output = Command::new(env!("CARGO_BIN_EXE_spar"))
@@ -999,7 +1086,7 @@ fn exit_in_a_native_run_body_ends_the_task_with_that_code() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"import pkg { exit } from "std/process";
+        r#"use pkg std::process::{ exit };
 
 task Guard {
     run {
@@ -1027,7 +1114,7 @@ fn exit_zero_in_a_native_run_body_succeeds_and_skips_the_rest() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"import pkg { exit } from "std/process";
+        r#"use pkg std::process::{ exit };
 
 task Done {
     run {
@@ -1070,7 +1157,7 @@ fn exec_shell_can_be_used_as_a_statement_and_runs_in_order() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        "task Ordered {\n    run {\n        exec shell { echo first; };\n        exec shell { echo second; };\n        echo third;\n    };\n};\n",
+        "task Ordered {\n    run {\n        exec __shell { echo first; };\n        exec __shell { echo second; };\n        echo third;\n    };\n};\n",
     );
     let output = spar_in(&["run", "Ordered", "-f", "tasks.spar"], dir.path());
     assert!(
@@ -1092,9 +1179,9 @@ fn exec_children_see_variables_set_with_std_env_and_loaded_from_dotenv() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
-import pkg { set } from "std/env";
+use pkg std::env::{ set };
 
 task Show {
     env: { SPAR_EXEC_FROM_TASK: "task"; };
@@ -1119,6 +1206,50 @@ task Show {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "set\ndot\ntask\n");
+}
+
+// Regression: a plain `run bash { }` task command spawns its subprocess via
+// `super::environment::apply(&mut child, &bound_task.task.environment)`
+// (executor.rs) directly — no compiled Runtime/RuntimeContext in between, so
+// unlike a native `run { }` block (which gets `#![LoadEnv]` reapplied when its
+// entry module's `ensure_module` runs) this path's precedence depends solely
+// on `task_lowering.rs`'s own environment map. That map used to filter out
+// any dotenv-loaded key the host process already had
+// (`.filter(|(key, _)| std::env::var_os(key).is_none())`), so the spawned
+// command inherited the host's value instead of the `#![LoadEnv]` file's.
+#[test]
+fn bash_run_block_children_see_load_env_values_over_host_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        ".env",
+        "SPAR_BASH_LOADENV_PRECEDENCE=from-dotenv\n",
+    );
+    write_fixture(
+        dir.path(),
+        "tasks.spar",
+        r#"#![LoadEnv]
+
+task Show {
+    run bash { printenv SPAR_BASH_LOADENV_PRECEDENCE; };
+};
+"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_spar"))
+        .args(["run", "Show", "-f", "tasks.spar"])
+        .current_dir(dir.path())
+        .env("SPAR_BASH_LOADENV_PRECEDENCE", "from-host")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "from-dotenv"
+    );
 }
 
 #[test]
@@ -1173,7 +1304,7 @@ fn env_prefix_values_interpolate_in_native_run_bodies() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"var secret: str = "sec ret";
+        r#"var secret: string = "sec ret";
 var port: int = 5432;
 
 task Show {
@@ -1210,9 +1341,9 @@ fn env_prefix_values_interpolate_in_scripts_run_by_the_compiled_runtime() {
     let file = write_fixture(
         dir.path(),
         "script.spar",
-        r#"function main() -> shell {
-    var secret: str = "s3";
-    return shell {
+        r#"function main() -> __shell {
+    var secret: string = "s3";
+    return __shell {
         SPAR_X="${secret}-x" printenv SPAR_X;
     };
 };
@@ -1229,7 +1360,7 @@ fn env_prefix_values_interpolate_in_scripts_run_by_the_compiled_runtime() {
 
 #[test]
 fn env_prefix_values_survive_formatting() {
-    let source = "task Show {\n    run {\n        SPAR_A=\"${secret}\" printenv SPAR_A;\n        SPAR_B=plain printenv SPAR_B;\n    };\n};\n";
+    let source = "task Show {\n    run {\n        SPAR_A=${secret} printenv SPAR_A;\n        SPAR_B=plain printenv SPAR_B;\n    };\n};\n";
     let dir = tempfile::tempdir().unwrap();
     let file = write_fixture(dir.path(), "f.spar", source);
     let output = spar_in(&["fmt", "--check", file.to_str().unwrap()], dir.path());
@@ -1248,7 +1379,7 @@ fn dump_lists_environment_keys_but_never_their_values() {
     write_fixture(
         dir.path(),
         "tasks.spar",
-        r#"@LoadEnv
+        r#"#![LoadEnv]
 
 task Serve {
     env: { PORT: "8080"; TOKEN: "hunter2-from-task"; };
@@ -1270,4 +1401,157 @@ task Serve {
     assert_eq!(environment["SPAR_DUMP_SECRET"], "<redacted>", "{text}");
     assert_eq!(environment["PORT"], "<redacted>", "{text}");
     assert_eq!(environment["TOKEN"], "<redacted>", "{text}");
+}
+
+#[test]
+fn native_task_run_block_calls_a_shell_returning_helper_function() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("out.txt");
+    let fixture = write_fixture(
+        temp.path(),
+        "task.spar",
+        &format!(
+            r#"
+            function writeMarker() -> __shell {{
+                return __shell {{
+                    echo "from-helper" > "{}";
+                }};
+            }};
+            task Run {{
+                run {{
+                    writeMarker();
+                }};
+            }};
+            "#,
+            out.display()
+        ),
+    );
+    let output = spar(&["run", "Run", "-f", fixture.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(out).unwrap().trim(), "from-helper");
+}
+
+#[test]
+fn native_task_captures_pid_of_a_background_job_started_in_a_helper_function() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("finished");
+    let pid_file = temp.path().join("pid");
+    let fixture = write_fixture(
+        temp.path(),
+        "task.spar",
+        &format!(
+            r#"
+            function startBackground() -> __shell {{
+                return __shell {{
+                    sh -c "sleep 0.02; printf done > '{}'" &;
+                }};
+            }};
+            task Scp {{
+                run {{
+                    startBackground();
+                    echo "$!" > "{}";
+                }};
+            }};
+            "#,
+            marker.display(),
+            pid_file.display()
+        ),
+    );
+    let output = spar(&["run", "Scp", "-f", fixture.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "done");
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    assert!(pid.trim().parse::<u32>().is_ok(), "got: {pid:?}");
+}
+
+#[test]
+fn native_task_reads_exit_code_of_previous_step_via_dollar_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("out.txt");
+    let fixture = write_fixture(
+        temp.path(),
+        "task.spar",
+        &format!(
+            r#"
+            task Check {{
+                run {{
+                    sh -c "exit 3";
+                    echo "$?" > "{}";
+                }};
+            }};
+            "#,
+            out.display()
+        ),
+    );
+    let output = spar(&["run", "Check", "-f", fixture.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(out).unwrap().trim(), "3");
+}
+
+#[test]
+fn native_task_env_and_cwd_do_not_leak_across_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let subdir = temp.path().join("work");
+    fs::create_dir(&subdir).unwrap();
+    let out_a = temp.path().join("a.txt");
+    let out_b = temp.path().join("b.txt");
+    let fixture = write_fixture(
+        temp.path(),
+        "task.spar",
+        &format!(
+            r#"
+            task A {{
+                cwd: "{}";
+                env: {{
+                    GREETING: "hi";
+                }};
+                run {{
+                    sh -c "pwd > '{}'; printf '%s' \"$GREETING\" >> '{}'";
+                }};
+            }};
+            task B {{
+                run {{
+                    sh -c "pwd > '{}'; printf '%s' \"$GREETING\" >> '{}'";
+                }};
+            }};
+            "#,
+            subdir.display(),
+            out_a.display(),
+            out_a.display(),
+            out_b.display(),
+            out_b.display(),
+        ),
+    );
+    let output_a = spar(&["run", "A", "-f", fixture.to_str().unwrap()]);
+    assert!(
+        output_a.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output_a.stderr)
+    );
+    let output_b = spar(&["run", "B", "-f", fixture.to_str().unwrap()]);
+    assert!(
+        output_b.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+
+    let a_contents = fs::read_to_string(&out_a).unwrap();
+    assert!(a_contents.starts_with(&subdir.display().to_string()));
+    assert!(a_contents.trim_end().ends_with("hi"));
+
+    let b_contents = fs::read_to_string(&out_b).unwrap();
+    assert!(!b_contents.starts_with(&subdir.display().to_string()));
+    assert!(!b_contents.contains("hi"));
 }

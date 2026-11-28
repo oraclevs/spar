@@ -59,9 +59,17 @@ pub fn from_str<T: serde::de::DeserializeOwned>(src: &str) -> Result<T, SparDese
 }
 
 pub fn from_eval<T: serde::de::DeserializeOwned>(result: &EvalResult) -> Result<T, SparDeserError> {
+    if let Some(output) = result.globals.get("sparOutput") {
+        if !matches!(output, ConfigValue::Object(_)) {
+            return Err(SparDeserError::Serde(
+                "`sparOutput` must be a Record".into(),
+            ));
+        }
+        return T::deserialize(ValueDeserializer { value: output });
+    }
     T::deserialize(SparDeserializer {
         globals: &result.globals,
-        sections: &result.sections,
+        structs: &result.structs,
     })
 }
 
@@ -69,7 +77,7 @@ pub fn from_eval<T: serde::de::DeserializeOwned>(result: &EvalResult) -> Result<
 
 struct SparDeserializer<'de> {
     globals: &'de HashMap<String, ConfigValue>,
-    sections: &'de HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
+    structs: &'de HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
 }
 
 impl<'de> de::Deserializer<'de> for SparDeserializer<'de> {
@@ -80,7 +88,7 @@ impl<'de> de::Deserializer<'de> for SparDeserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SparDeserError> {
-        visitor.visit_map(RootMapAccess::new(self.globals, self.sections))
+        visitor.visit_map(RootMapAccess::new(self.globals, self.structs))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -147,13 +155,32 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
         match self.value {
             ConfigValue::Str(s) => visitor.visit_str(s),
             ConfigValue::Int(n) => visitor.visit_i64(*n),
+            ConfigValue::UInt(n) => visitor.visit_u64(*n),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I8(value)) => visitor.visit_i8(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I16(value)) => visitor.visit_i16(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::I32(value)) => visitor.visit_i32(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U8(value)) => visitor.visit_u8(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U16(value)) => visitor.visit_u16(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::U32(value)) => visitor.visit_u32(*value),
+            ConfigValue::Fixed(crate::numeric::FixedValue::F32(value)) => visitor.visit_f32(*value),
             ConfigValue::Float(f) => visitor.visit_f64(*f),
             ConfigValue::Bool(b) => visitor.visit_bool(*b),
             ConfigValue::List(vs) => visitor.visit_seq(ListSeqAccess { iter: vs.iter() }),
-            ConfigValue::Section(map) => visitor.visit_map(SectionMapAccess {
+            ConfigValue::Object(map) => visitor.visit_map(ObjectMapAccess {
                 iter: map.iter(),
                 next_value: None,
             }),
+            ConfigValue::Map(entries) => visitor.visit_map(ConfigMapAccess {
+                iter: entries.iter(),
+                next_value: None,
+            }),
+            ConfigValue::Option(Some(value)) => {
+                ValueDeserializer { value }.deserialize_any(visitor)
+            }
+            ConfigValue::Option(None) => visitor.visit_unit(),
+            ConfigValue::Result(_) => Err(<SparDeserError as de::Error>::custom(
+                "Result values are runtime values and cannot be deserialized as configuration",
+            )),
             ConfigValue::Shell(_) | ConfigValue::ShellProgram(_) => {
                 Err(<SparDeserError as de::Error>::custom(
                     "shell plans are runtime values and cannot be deserialized as configuration",
@@ -169,7 +196,11 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SparDeserError> {
-        visitor.visit_some(self)
+        match self.value {
+            ConfigValue::Option(None) => visitor.visit_none(),
+            ConfigValue::Option(Some(value)) => visitor.visit_some(ValueDeserializer { value }),
+            _ => visitor.visit_some(self),
+        }
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -247,13 +278,13 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 }
 
-// ── SectionDeserializer ───────────────────────────────────────────────────────
+// ── ObjectDeserializer ───────────────────────────────────────────────────────
 
-struct SectionDeserializer<'de> {
+struct ObjectDeserializer<'de> {
     fields: &'de indexmap::IndexMap<String, ConfigValue>,
 }
 
-impl<'de> de::Deserializer<'de> for SectionDeserializer<'de> {
+impl<'de> de::Deserializer<'de> for ObjectDeserializer<'de> {
     type Error = SparDeserError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SparDeserError> {
@@ -261,7 +292,7 @@ impl<'de> de::Deserializer<'de> for SectionDeserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SparDeserError> {
-        visitor.visit_map(SectionMapAccess {
+        visitor.visit_map(ObjectMapAccess {
             iter: self.fields.iter(),
             next_value: None,
         })
@@ -291,7 +322,7 @@ impl<'de> de::Deserializer<'de> for SectionDeserializer<'de> {
 
 enum RootEntry<'de> {
     Value(&'de ConfigValue),
-    Section(&'de indexmap::IndexMap<String, ConfigValue>),
+    Object(&'de indexmap::IndexMap<String, ConfigValue>),
 }
 
 struct RootMapAccess<'de> {
@@ -302,18 +333,18 @@ struct RootMapAccess<'de> {
 impl<'de> RootMapAccess<'de> {
     fn new(
         globals: &'de HashMap<String, ConfigValue>,
-        sections: &'de HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
+        structs: &'de HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
     ) -> Self {
         let mut entries: Vec<(&'de str, RootEntry<'de>)> = Vec::new();
 
         for (k, v) in globals {
             entries.push((k.as_str(), RootEntry::Value(v)));
         }
-        for (path, fields) in sections {
+        for (path, fields) in structs {
             if path.len() == 1 {
-                entries.push((path[0].as_str(), RootEntry::Section(fields)));
+                entries.push((path[0].as_str(), RootEntry::Object(fields)));
             }
-            // Multi-segment sections not exposed at root — dot-joined keys
+            // Multi-segment structs not exposed at root — dot-joined keys
             // don't map to struct field names.
         }
 
@@ -344,19 +375,54 @@ impl<'de> MapAccess<'de> for RootMapAccess<'de> {
         self.index += 1;
         match &entry.1 {
             RootEntry::Value(cv) => seed.deserialize(ValueDeserializer { value: cv }),
-            RootEntry::Section(fds) => seed.deserialize(SectionDeserializer { fields: fds }),
+            RootEntry::Object(fds) => seed.deserialize(ObjectDeserializer { fields: fds }),
         }
     }
 }
 
-// ── SectionMapAccess ──────────────────────────────────────────────────────────
+// ── ObjectMapAccess ──────────────────────────────────────────────────────────
 
-struct SectionMapAccess<'de> {
+struct ObjectMapAccess<'de> {
     iter: indexmap::map::Iter<'de, String, ConfigValue>,
     next_value: Option<&'de ConfigValue>,
 }
 
-impl<'de> MapAccess<'de> for SectionMapAccess<'de> {
+// ── ConfigMapAccess ─────────────────────────────────────────────────────────
+
+struct ConfigMapAccess<'de> {
+    iter: std::slice::Iter<'de, (ConfigValue, ConfigValue)>,
+    next_value: Option<&'de ConfigValue>,
+}
+
+impl<'de> MapAccess<'de> for ConfigMapAccess<'de> {
+    type Error = SparDeserError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, SparDeserError> {
+        match self.iter.next() {
+            None => Ok(None),
+            Some((key, value)) => {
+                self.next_value = Some(value);
+                seed.deserialize(ValueDeserializer { value: key }).map(Some)
+            }
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, SparDeserError> {
+        let value = self
+            .next_value
+            .take()
+            .expect("next_value_seed called before next_key_seed");
+        seed.deserialize(ValueDeserializer { value })
+    }
+}
+
+impl<'de> MapAccess<'de> for ObjectMapAccess<'de> {
     type Error = SparDeserError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -472,7 +538,7 @@ mod tests {
     fn test_simple_struct() {
         let src = r#"
             var port: int   = 3000;
-            var name: str   = "keel";
+            var name: string   = "keel";
             var active: bool = true;
         "#;
         let cfg: Full = from_str(src).expect("should deserialize");
@@ -495,7 +561,7 @@ mod tests {
 
     #[test]
     fn test_str_list() {
-        let cfg: WithStrList = from_str(r#"var names: [str] = ["alice", "bob"];"#).unwrap();
+        let cfg: WithStrList = from_str(r#"var names: [string] = ["alice", "bob"];"#).unwrap();
         assert_eq!(cfg.names, vec!["alice", "bob"]);
     }
 
@@ -503,7 +569,8 @@ mod tests {
     fn test_nested_section() {
         let src = r#"
             var port: int = 8080;
-            [Database]{ host: str = "localhost"; pool: int = 5; };
+            struct Database { host: string = "localhost"; pool: int = 5; };
+            var sparOutput: Record = { port: port; Database: Database(); };
         "#;
         let cfg: WithSection = from_str(src).unwrap();
         assert_eq!(cfg.port, 8080);
@@ -512,8 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_output_root_excludes_other_globals_from_deserialization() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selected {
+            version: i64,
+        }
+
+        let cfg: Selected =
+            from_str("var secret: string = \"hidden\"; var sparOutput: Record = { version: 2; };")
+                .unwrap();
+        assert_eq!(cfg.version, 2);
+    }
+
+    #[test]
     fn test_optional_field_present() {
-        let src = r#"var required: str = "hello"; var maybe: int = 42;"#;
+        let src = r#"var required: string = "hello"; var maybe: int = 42;"#;
         let cfg: WithOpt = from_str(src).unwrap();
         assert_eq!(cfg.required, "hello");
         assert_eq!(cfg.maybe, Some(42));
@@ -521,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_optional_field_absent() {
-        let src = r#"var required: str = "hello";"#;
+        let src = r#"var required: string = "hello";"#;
         let cfg: WithOpt = from_str(src).unwrap();
         assert_eq!(cfg.required, "hello");
         assert_eq!(cfg.maybe, None);
@@ -536,7 +617,7 @@ mod tests {
     #[test]
     fn test_env_fallback() {
         std::env::remove_var("SPAR_DE_MISSING");
-        let src = r#"var mode: str = env("SPAR_DE_MISSING") ?? "production";"#;
+        let src = r#"var mode: string = env(name: "SPAR_DE_MISSING") ?? "production";"#;
         let cfg: ModeField = from_str(src).unwrap();
         assert_eq!(cfg.mode, "production");
     }
@@ -554,7 +635,7 @@ mod tests {
         globals.insert("port".into(), ConfigValue::Int(9000));
         let result = crate::evaluator::EvalResult {
             globals,
-            sections: std::collections::HashMap::new(),
+            structs: std::collections::HashMap::new(),
             warnings: vec![],
             interactive_value: None,
         };
@@ -575,7 +656,7 @@ mod tests {
                 "value".into(),
                 ConfigValue::Promise(PromiseHandle::new(1)),
             )]),
-            sections: std::collections::HashMap::new(),
+            structs: std::collections::HashMap::new(),
             warnings: vec![],
             interactive_value: None,
         };
@@ -606,8 +687,8 @@ mod tests {
     #[test]
     fn test_interpolated_string() {
         let src = r#"
-            var host: str = "localhost";
-            var url: str  = "http://${global.host}";
+            var host: string = "localhost";
+            var url: string  = "http://${global.host}";
         "#;
         #[derive(Deserialize)]
         struct U {

@@ -1,21 +1,48 @@
 // Canonical implementations for Spar's tiny implicit prelude.
-function print(message: str = "") -> void {
-    nativeIo::print(message: message);
+fn print(value: Any = "") -> void {
+    nativeIo::print(value: value);
     return;
 };
 
-function println(message: str = "") -> void {
-    nativeIo::println(message: message);
+fn println(value: Any = "") -> void {
+    nativeIo::println(value: value);
     return;
 };
 
-function len<T>(value: T) -> int {
+fn len<T>(value: T) -> int {
     return nativeCore::len(value: value);
 };
 
-function assert(condition: bool, message: str) -> void {
+fn range(end: int) -> [int] {
+    return nativeCore::range(start: 0, end: end);
+};
+
+fn rangeFrom(start: int, end: int) -> [int] {
+    return nativeCore::range(start: start, end: end);
+};
+
+fn assert(condition: bool, message: string) -> void {
     if !condition {
         panic(message: message);
     }
     return;
+};
+
+// Constructors for Spar's first-class optional/result values. These remain
+// free functions because they create values; instance behavior lives on the
+// values themselves.
+fn some<T>(value: T) -> Option<T> {
+    return nativeCore::some(value: value);
+};
+
+fn none<T>() -> Option<T> {
+    return nativeCore::none();
+};
+
+fn ok<T, E>(value: T, quiet: bool = false, pretty: bool = false) -> Result<T, E> {
+    return nativeCore::ok(value: value, quiet: quiet, pretty: pretty);
+};
+
+fn err<T, E>(error: E, exitCode: int = 1) -> Result<T, E> {
+    return nativeCore::err(error: error, exitCode: exitCode);
 };

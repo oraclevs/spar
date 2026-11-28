@@ -20,12 +20,12 @@ fn http_dependency_fixture(
     let http_source = tempfile::tempdir().unwrap();
     fs::write(
         http_source.path().join("lib.spar"),
-        "export var port: int = 8080;\nfunction get(path: str) -> str { return path; };\n",
+        "export var port: int = 8080;\nfunction get(path: string) -> string { return path; };\n",
     )
     .unwrap();
     fs::write(
         http_source.path().join("fs.spar"),
-        "function readName() -> str { return \"package-submodule\"; };\n",
+        "function readName() -> string { return \"package-submodule\"; };\n",
     )
     .unwrap();
     store
@@ -46,7 +46,11 @@ fn http_dependency_fixture(
                 repo: "http".into(),
                 revision: "abc123abc123abc123abc123abc123abc123abcd".into(),
             },
-            integrity: None,
+            integrity: Some(
+                store
+                    .read_integrity(&store.snapshot_path("github-owner-http-abc123"))
+                    .unwrap(),
+            ),
             entry: "lib.spar".into(),
             dependencies: BTreeMap::new(),
         },
@@ -72,7 +76,7 @@ fn filesystem_like_import_keeps_current_relative_resolution() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import \"shared.spar\" as shared;\nexport var value: int = shared.value;\n");
+    .compile("use mod shared as shared;\nexport var value: int = shared.value;\n");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -91,7 +95,7 @@ fn normal_import_does_not_fall_back_to_a_package_dependency() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import \"http\" as http;\nexport var port: int = http::port;\n");
+    .compile("use mod http as http;\nexport var port: int = http::port;\n");
 
     assert!(!compilation.errors.is_empty());
     assert!(compilation
@@ -110,7 +114,7 @@ fn normal_selective_import_does_not_fall_back_to_a_package_dependency() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import { get } from \"http\";\nexport var routed: str = get(path: \"/x\");\n");
+    .compile("use mod http::{ get };\nexport var routed: string = get(path: \"/x\");\n");
 
     assert!(!compilation.errors.is_empty());
     assert!(compilation
@@ -129,7 +133,7 @@ fn explicit_package_import_loads_dependency_entry() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import pkg { get } from \"http\";\nexport var routed: str = get(path: \"/pkg\");\n");
+    .compile("use pkg http::{ get };\nexport var routed: string = get(path: \"/pkg\");\n");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -148,7 +152,7 @@ fn explicit_package_submodule_import_resolves_relative_to_entry_directory() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import pkg { readName } from \"http/fs\";\nexport var name: str = readName();\n");
+    .compile("use pkg http::fs::{ readName };\nexport var name: string = readName();\n");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -169,7 +173,7 @@ fn extensionless_local_import_appends_spar_extension() {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("import { value } from \"./shared\";\nexport var copied: int = value;\n");
+    .compile("use mod shared::{ value };\nexport var copied: int = value;\n");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -185,7 +189,7 @@ fn bare_import_with_no_locator_fails_as_a_missing_file_not_a_panic() {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("import \"http\" as http;\nexport var port: int = http::port;\n");
+    .compile("use mod http as http;\nexport var port: int = http::port;\n");
 
     assert!(!compilation.errors.is_empty());
     assert!(compilation
@@ -230,7 +234,7 @@ fn missing_store_snapshot_is_a_clear_diagnostic_not_a_panic() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import pkg \"http\" as http;\nexport var port: int = http::port;\n");
+    .compile("use pkg http as http;\nexport var port: int = http::port;\n");
 
     assert!(!compilation.errors.is_empty());
     assert!(compilation
@@ -250,7 +254,7 @@ fn package_imports_inside_dependencies_use_that_dependencies_lock_edges() {
     let json_source = tempfile::tempdir().unwrap();
     fs::write(
         json_source.path().join("lib.spar"),
-        "export var name: str = \"json-from-transitive-package\";\n",
+        "export var name: string = \"json-from-transitive-package\";\n",
     )
     .unwrap();
     store
@@ -261,8 +265,8 @@ fn package_imports_inside_dependencies_use_that_dependencies_lock_edges() {
     fs::write(
         http_source.path().join("lib.spar"),
         concat!(
-            "import pkg \"json\" as json;\n",
-            "export var dependencyName: str = json::name;\n",
+            "use pkg json as json;\n",
+            "export var dependencyName: string = json::name;\n",
         ),
     )
     .unwrap();
@@ -284,7 +288,11 @@ fn package_imports_inside_dependencies_use_that_dependencies_lock_edges() {
                 repo: "http".into(),
                 revision: "abc123abc123abc123abc123abc123abc123abcd".into(),
             },
-            integrity: None,
+            integrity: Some(
+                store
+                    .read_integrity(&store.snapshot_path("github-owner-http-abc123"))
+                    .unwrap(),
+            ),
             entry: "lib.spar".into(),
             dependencies: BTreeMap::from([(
                 "json".to_string(),
@@ -302,7 +310,11 @@ fn package_imports_inside_dependencies_use_that_dependencies_lock_edges() {
                 repo: "json".into(),
                 revision: "def456def456def456def456def456def456defa".into(),
             },
-            integrity: None,
+            integrity: Some(
+                store
+                    .read_integrity(&store.snapshot_path("github-owner-json-def456"))
+                    .unwrap(),
+            ),
             entry: "lib.spar".into(),
             dependencies: BTreeMap::new(),
         },
@@ -314,7 +326,7 @@ fn package_imports_inside_dependencies_use_that_dependencies_lock_edges() {
         locator: Some(locator),
         ..CompileOptions::default()
     })
-    .compile("import pkg \"http\" as http;\nexport var value: str = http::dependencyName;\n");
+    .compile("use pkg http as http;\nexport var value: string = http::dependencyName;\n");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -330,7 +342,7 @@ fn bundled_std_import_needs_no_manifest_or_lockfile() {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("import pkg { version } from \"std\"; export var v: str = version();");
+    .compile("use pkg std::{ version }; export var v: string = version();");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -346,7 +358,7 @@ fn bundled_std_submodule_resolves_without_lockfile() {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("import pkg { exists } from \"std/fs\"; export var present: bool = exists(path: \"./definitely-not-present\");");
+    .compile("use pkg std::fs::{ exists }; export var present: bool = exists(path: \"./definitely-not-present\");");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     assert_eq!(
@@ -361,10 +373,10 @@ fn selective_struct_import_carries_public_impl_methods_but_hides_private_helpers
     fs::write(
         temp.path().join("user.spar"),
         r#"
-        export struct User { name: str = "Obi"; };
+        export struct User { name: string = "Obi"; };
         impl User {
-            function displayName(self) -> str { return self.normalized(); };
-            private function normalized(self) -> str { return self.name; };
+            function displayName(self) -> string { return self.normalized(); };
+            private function normalized(self) -> string { return self.name; };
         };
         "#,
     )
@@ -376,8 +388,8 @@ fn selective_struct_import_carries_public_impl_methods_but_hides_private_helpers
     })
     .compile(
         r#"
-        import { User } from "./user";
-        function main() -> str {
+        use mod user::{ User };
+        function main() -> string {
             var user = User();
             return user.displayName();
         };
@@ -391,8 +403,8 @@ fn selective_struct_import_carries_public_impl_methods_but_hides_private_helpers
     })
     .compile(
         r#"
-        import { User } from "./user";
-        function main() -> str {
+        use mod user::{ User };
+        function main() -> string {
             var user = User();
             return user.normalized();
         };
@@ -424,7 +436,7 @@ fn engine_with_locator_resolves_package_imports() {
         .with_base_dir(temp.path())
         .with_locator(locator);
     let compilation =
-        engine.emit_source("import pkg { get } from \"http\";\nvar x: str = get(path: \"a\");\n");
+        engine.emit_source("use pkg http::{ get };\nvar x: string = get(path: \"a\");\n");
     assert!(
         !error_text(&compilation).contains("cannot resolve package import"),
         "{:?}",
@@ -440,7 +452,7 @@ fn unknown_package_alias_hint_names_the_configured_command() {
         .with_base_dir(temp.path())
         .with_locator(locator)
         .with_package_command("pkg");
-    let compilation = engine.emit_source("import pkg { x } from \"nope\";\n");
+    let compilation = engine.emit_source("use pkg nope::{ x };\n");
     let text = error_text(&compilation);
     assert!(text.contains("pkg add nope"), "{text}");
     assert!(!text.contains("spar install"), "{text}");
@@ -453,7 +465,121 @@ fn default_package_command_is_spar() {
     let engine = spar::Engine::default()
         .with_base_dir(temp.path())
         .with_locator(locator);
-    let compilation = engine.emit_source("import pkg { x } from \"nope\";\n");
+    let compilation = engine.emit_source("use pkg nope::{ x };\n");
     let text = error_text(&compilation);
     assert!(text.contains("spar add nope"), "{text}");
+}
+
+#[test]
+fn named_whole_local_import_supports_dot_call() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("helper.spar"),
+        "fn answer() -> int { return 42; };\n",
+    )
+    .unwrap();
+    let result = spar::Engine::default()
+        .with_base_dir(temp.path())
+        .execute_source("use mod helper; fn main() -> int { return helper.answer(); };");
+    assert_eq!(result.unwrap().exit_status, 42);
+}
+
+#[test]
+fn named_whole_package_import_supports_dot_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_lockfile, _store, locator) = http_dependency_fixture(temp.path());
+    let compilation = Compiler::new(CompileOptions {
+        base_dir: temp.path().to_path_buf(),
+        locator: Some(locator),
+        ..CompileOptions::default()
+    })
+    .compile("use pkg http; export var routed: string = http.get(path: \"/pkg\");");
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    assert_eq!(
+        compilation.result.unwrap().globals["routed"],
+        spar::ConfigValue::Str("/pkg".into())
+    );
+}
+
+#[test]
+fn named_import_formatting_preserves_dot_calls() {
+    let source = "use mod helper;\nfn main() -> int { return helper.answer(); };\n";
+    let formatted = spar::formatter::format_source(source).unwrap();
+    assert!(formatted.contains("use mod helper;"), "{formatted}");
+    assert!(formatted.contains("helper.answer()"), "{formatted}");
+    assert_eq!(
+        spar::formatter::format_source(&formatted).unwrap(),
+        formatted
+    );
+}
+
+#[test]
+fn named_package_submodule_uses_last_segment_as_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_lockfile, _store, locator) = http_dependency_fixture(temp.path());
+    let compilation = Compiler::new(CompileOptions {
+        base_dir: temp.path().to_path_buf(),
+        locator: Some(locator),
+        ..CompileOptions::default()
+    })
+    .compile("use pkg http::fs as fs; export var name: string = fs.readName();");
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    assert_eq!(
+        compilation.result.unwrap().globals["name"],
+        spar::ConfigValue::Str("package-submodule".into())
+    );
+}
+
+#[test]
+fn named_import_dot_call_rejects_shadowing_local() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("helper.spar"),
+        "fn answer() -> int { return 42; };",
+    )
+    .unwrap();
+    let result = spar::Engine::default()
+        .with_base_dir(temp.path())
+        .check_source("use mod helper; fn main(helper: int) -> int { return helper.answer(); };");
+    let errors = result.expect_err("shadowed import should fail");
+    let text = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("shadows an imported module"), "{text}");
+}
+
+#[test]
+fn repeated_selective_import_of_one_enum_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("types.spar"),
+        "export enum Kind { One, Two }; fn first() -> int { return 1; }; fn second() -> int { return 2; };",
+    ).unwrap();
+    let source = r#"use mod types::{ Kind, first };
+                    use mod types::{ Kind, second };
+                    fn main() -> int { return first() + second(); };"#;
+    let result = spar::Engine::default()
+        .with_base_dir(temp.path())
+        .execute_source(source);
+    assert_eq!(result.unwrap().exit_status, 3);
+}
+
+#[test]
+fn distinct_imported_enums_with_the_same_name_still_collide() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("a.spar"), "export enum Kind { One };").unwrap();
+    fs::write(temp.path().join("b.spar"), "export enum Kind { Two };").unwrap();
+    let source = "use mod a::{ Kind }; use mod b::{ Kind };";
+    let errors = spar::Engine::default()
+        .with_base_dir(temp.path())
+        .check_source(source)
+        .expect_err("distinct enums collide");
+    let text = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("collides"), "{text}");
 }

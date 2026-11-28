@@ -44,6 +44,7 @@ pub(crate) fn parse_shell_block(tokens: &[SpannedToken]) -> Result<(ShellExpr, u
             span: joined_span(&start.span, &end_span),
             foreign_shell: None,
             end_line: end_span.line,
+            run_now: false,
         },
         end + 1,
     ))
@@ -53,13 +54,13 @@ pub(crate) fn parse_command_expression(
     tokens: &[SpannedToken],
 ) -> Result<(ShellExpr, usize), SparError> {
     let Some(start) = tokens.first() else {
-        return Err(parse_error("expected 'command'", Span::dummy()));
+        return Err(parse_error("expected '~'", Span::dummy()));
     };
-    if start.token != Token::KwCommand {
+    if start.token != Token::ShellMarker {
         return Err(parse_error(
             format!(
                 "expected {}, found {}",
-                Token::KwCommand.human_name(),
+                Token::ShellMarker.human_name(),
                 start.token.human_name()
             ),
             start.span.clone(),
@@ -78,9 +79,11 @@ pub(crate) fn parse_command_expression(
         })?;
     let end_span = tokens[end].span.clone();
     let steps = BodyParser::new(&tokens[1..end]).parse()?;
-    if steps.len() != 1 {
+    // `~ a && b;` is one marker statement holding a command group; only an
+    // empty body is an error.
+    if steps.is_empty() {
         return Err(parse_error(
-            "'command' must contain exactly one command or pipeline",
+            "'~' must be followed by a command or pipeline",
             start.span.clone(),
         ));
     }
@@ -91,6 +94,7 @@ pub(crate) fn parse_command_expression(
             span: joined_span(&start.span, &end_span),
             foreign_shell: None,
             end_line: end_span.line,
+            run_now: start.span.end - start.span.start == 1,
         },
         end + 1,
     ))
@@ -115,6 +119,7 @@ pub(crate) fn parse_bare_command_statement(
             span: joined_span(&start.span, &end_span),
             foreign_shell: None,
             end_line: end_span.line,
+            run_now: false,
         },
         end + 1,
     ))
@@ -162,6 +167,7 @@ pub(crate) fn parse_command_substitution(
             span: joined_span(&start.span, &tokens[end].span),
             foreign_shell: None,
             end_line: tokens[end].span.line,
+            run_now: false,
         },
         end + 1,
     ))
@@ -294,6 +300,7 @@ fn decoder_subspan(raw: &str, parent: &Span, start: usize, end: usize) -> Span {
         line,
         col,
     )
+    .with_file(parent.file)
 }
 
 fn top_level_positions(text: &str, needle: u8) -> Vec<usize> {
@@ -725,16 +732,44 @@ impl<'a> BodyParser<'a> {
                 token.span.line,
                 token.span.col + name.chars().count() as u32 + 1,
             );
-            let mut parts = parse_word_parts(value, &value_span)?;
+            // `SPAR_A="${secret}"` lexes `SPAR_A=` and `"${secret}"` as two
+            // separate tokens (`"` breaks bare-word scanning the same way
+            // whitespace does), so `value` here is empty whenever the real
+            // value starts with a quote or `${` — everything after `=` is
+            // still in the *next* token, picked up below by
+            // merge_adjacent_fragments. Seeding `parts` from
+            // parse_word_parts("", ...) in that case fabricates a spurious
+            // Literal("") the source never had (parse_word_parts falls back
+            // to treating a wholly-empty word as a real empty-string
+            // literal, which is correct when there's nothing left to merge,
+            // but wrong here) — canonicalized as a leading `''` that then
+            // grew by one more pair on every subsequent format pass, since
+            // re-parsing that `''` hit this same empty-`value` split. Only
+            // seed from `value` when it's actually non-empty; fall back to
+            // a real empty literal only if nothing adjacent merged in.
+            let mut parts = if value.is_empty() {
+                Vec::new()
+            } else {
+                parse_word_parts(value, &value_span)?
+            };
             let mut value_text = value.to_string();
             let mut end_span = token.span.clone();
-            self.merge_adjacent_fragments(&mut parts, &mut value_text, &mut end_span)?;
+            self.merge_adjacent_fragments(
+                &mut parts,
+                &mut value_text,
+                &mut end_span,
+                &mut GlobScan::default(),
+            )?;
+            if parts.is_empty() {
+                parts.push(ShellWordPart::Literal(String::new()));
+            }
             environment.push(ShellEnvironmentEntry {
                 name: name.to_string(),
                 value: ShellWord {
                     text: value_text,
                     parts,
                     span: value_span,
+                    glob: false,
                 },
                 span: Span::new(
                     token.span.start,
@@ -760,7 +795,7 @@ impl<'a> BodyParser<'a> {
                 .map(|entry| entry.name.to_ascii_lowercase())
                 .unwrap_or_else(|| "name".to_string());
             return Err(self.error(format!(
-                "environment assignment requires a command; use `export {assignment}` or Spar `var {variable}: str = \"...\";`"
+                "environment assignment requires a command; use `export {assignment}` or Spar `var {variable}: string = \"...\";`"
             )));
         }
         let program = self.expect_word("expected an executable name")?;
@@ -770,7 +805,7 @@ impl<'a> BodyParser<'a> {
                     "'{}' looks like a Spar function call, not a shell command — function \
                      calls are not supported inside a native command chain (after ';', '&&', \
                      or '||'); capture the command's result instead: \
-                     `var ok: str = $(cmd && echo \"true\" || echo \"false\"); \
+                     `var ok: string = $(cmd && echo \"true\" || echo \"false\"); \
                      if ok == \"true\" {{ ... }} else {{ ... }}`",
                     program.text
                 ),
@@ -938,6 +973,7 @@ impl<'a> BodyParser<'a> {
         parts: &mut Vec<ShellWordPart>,
         combined_text: &mut String,
         end_span: &mut Span,
+        scan: &mut GlobScan,
     ) -> Result<(), SparError> {
         // Shell quoting is compositional: adjacent fragments with no
         // intervening whitespace form one argv word.  For example:
@@ -959,6 +995,7 @@ impl<'a> BodyParser<'a> {
                 Token::ShellLiteralWord(text) => (text, true),
                 _ => break,
             };
+            scan.fragment(&next_text, next_literal, &next.span);
             let next_parts = if next_literal {
                 vec![ShellWordPart::Literal(next_text.clone())]
             } else {
@@ -987,15 +1024,18 @@ impl<'a> BodyParser<'a> {
         } else {
             parse_word_parts(&text, &token.span)?
         };
+        let mut scan = GlobScan::default();
+        scan.fragment(&text, literal, &token.span);
         let mut combined_text = text;
         let mut end_span = token.span.clone();
 
-        self.merge_adjacent_fragments(&mut parts, &mut combined_text, &mut end_span)?;
+        self.merge_adjacent_fragments(&mut parts, &mut combined_text, &mut end_span, &mut scan)?;
 
         Ok(ShellWord {
             text: combined_text,
             parts,
             span: end_span,
+            glob: scan.expands(),
         })
     }
 
@@ -1010,16 +1050,76 @@ impl<'a> BodyParser<'a> {
     }
 }
 
+/// Tracks whether a word has glob characters outside quotes. A word that also
+/// quotes a glob character is left alone, since the evaluated text no longer
+/// says which `*` was quoted.
+#[derive(Default)]
+struct GlobScan {
+    unquoted: bool,
+    quoted: bool,
+}
+
+impl GlobScan {
+    fn fragment(&mut self, text: &str, single_quoted: bool, span: &Span) {
+        let double_quoted = !single_quoted && span.end - span.start >= text.len() + 2;
+        if single_quoted || double_quoted {
+            self.quoted |= spar_command::glob::has_glob_chars(text);
+        } else {
+            self.unquoted |= spar_command::glob::has_unescaped_glob_chars(text);
+        }
+    }
+
+    fn expands(&self) -> bool {
+        self.unquoted && !self.quoted
+    }
+}
+
+fn find_unescaped_dollar(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == '$' {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn unescape_shell_literal(text: &str, quoted: bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if quoted && next != '$' {
+                    output.push(ch);
+                }
+                output.push(next);
+            } else {
+                output.push(ch);
+            }
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
 fn parse_word_parts(text: &str, span: &Span) -> Result<Vec<ShellWordPart>, SparError> {
     let mut parts = Vec::new();
     let mut cursor = 0;
     // Where `text[0]` sits in the real source: a quoted fragment's token
     // span includes its surrounding quotes, its text does not.
-    let origin = span.start + usize::from(span.end - span.start == text.len() + 2);
-    while let Some(relative) = text[cursor..].find('$') {
+    let quoted = span.end - span.start >= text.len() + 2;
+    let origin = span.start + usize::from(quoted);
+    while let Some(relative) = find_unescaped_dollar(&text[cursor..]) {
         let dollar = cursor + relative;
         if dollar > cursor {
-            parts.push(ShellWordPart::Literal(text[cursor..dollar].to_string()));
+            parts.push(ShellWordPart::Literal(unescape_shell_literal(
+                &text[cursor..dollar],
+                quoted,
+            )));
         }
         if text[dollar..].starts_with("${") {
             let expression_start = dollar + 2;
@@ -1073,10 +1173,13 @@ fn parse_word_parts(text: &str, span: &Span) -> Result<Vec<ShellWordPart>, SparE
         }
     }
     if cursor < text.len() {
-        parts.push(ShellWordPart::Literal(text[cursor..].to_string()));
+        parts.push(ShellWordPart::Literal(unescape_shell_literal(
+            &text[cursor..],
+            quoted,
+        )));
     }
     if parts.is_empty() {
-        parts.push(ShellWordPart::Literal(text.to_string()));
+        parts.push(ShellWordPart::Literal(unescape_shell_literal(text, quoted)));
     }
     Ok(parts)
 }
@@ -1148,7 +1251,8 @@ fn relocate_tokens(
         let start = real_origin + (token.span.start - synthetic_origin);
         let end = real_origin + token.span.end.saturating_sub(synthetic_origin);
         let col = word_span.col + start.saturating_sub(word_span.start) as u32;
-        token.span = Span::new(start, end.max(start), word_span.line, col);
+        token.span =
+            Span::new(start, end.max(start), word_span.line, col).with_file(word_span.file);
     }
 }
 
@@ -1157,7 +1261,7 @@ fn parse_word_expression(
     real_origin: usize,
     span: &Span,
 ) -> Result<crate::ast::Expr, SparError> {
-    const PREFIX: &str = "var __shell_interpolation: str = ";
+    const PREFIX: &str = "var __shell_interpolation: string = ";
     let wrapped = format!("{PREFIX}{source};");
     let mut tokens = crate::lexer::Lexer::new(&wrapped).tokenize()?;
     relocate_tokens(&mut tokens, PREFIX.len(), real_origin, span);
@@ -1180,7 +1284,7 @@ fn valid_environment_name(name: &str) -> bool {
 }
 
 fn joined_span(start: &Span, end: &Span) -> Span {
-    Span::new(start.start, end.end, start.line, start.col)
+    Span::new(start.start, end.end, start.line, start.col).with_file(start.file)
 }
 
 fn parse_error(message: impl Into<String>, span: Span) -> SparError {
@@ -1206,7 +1310,7 @@ mod tests {
 
     #[test]
     fn shell_lang_parses_one_command() {
-        let expression = parse_block("shell { echo hello; }");
+        let expression = parse_block("__shell { echo hello; }");
         assert_eq!(expression.steps.len(), 1);
         let (ShellJoin::Always, ShellStep::Command(command)) = &expression.steps[0] else {
             panic!("expected one always-run command")
@@ -1218,7 +1322,7 @@ mod tests {
 
     #[test]
     fn shell_lang_sequences_commands_unconditionally() {
-        let expression = parse_block("shell { a; b; c; }");
+        let expression = parse_block("__shell { a; b; c; }");
         assert_eq!(expression.steps.len(), 3);
         assert!(matches!(expression.steps[0].0, ShellJoin::Always));
         assert!(matches!(expression.steps[1].0, ShellJoin::Always));
@@ -1227,7 +1331,7 @@ mod tests {
 
     #[test]
     fn shell_lang_parses_a_pipeline_as_one_step() {
-        let expression = parse_block("shell { a | b | c; }");
+        let expression = parse_block("__shell { a | b | c; }");
         let ShellStep::Pipeline(commands) = &expression.steps[0].1 else {
             panic!("expected a pipeline")
         };
@@ -1239,9 +1343,9 @@ mod tests {
 
     #[test]
     fn shell_lang_attaches_redirects_with_their_modes() {
-        let truncate = parse_block("shell { cargo test > test.log; }");
-        let append = parse_block("shell { cargo test >> test.log; }");
-        let stderr = parse_block("shell { cargo test 2> errors.log; }");
+        let truncate = parse_block("__shell { cargo test > test.log; }");
+        let append = parse_block("__shell { cargo test >> test.log; }");
+        let stderr = parse_block("__shell { cargo test 2> errors.log; }");
 
         let ShellStep::Command(truncate) = &truncate.steps[0].1 else {
             panic!("expected command")
@@ -1267,7 +1371,7 @@ mod tests {
 
     #[test]
     fn shell_lang_attaches_pipeline_redirect_to_the_last_stage() {
-        let expression = parse_block("shell { a | b > out.log; }");
+        let expression = parse_block("__shell { a | b > out.log; }");
         let ShellStep::Pipeline(commands) = &expression.steps[0].1 else {
             panic!("expected pipeline")
         };
@@ -1286,7 +1390,7 @@ mod tests {
     #[test]
     fn shell_lang_concatenates_assignment_and_quoted_interpolation_into_one_argv() {
         let expression =
-            parse_block(r#"shell { awk -v duration="${duration}" 'BEGIN { print duration }'; }"#);
+            parse_block(r#"__shell { awk -v duration="${duration}" 'BEGIN { print duration }'; }"#);
         let ShellStep::Command(command) = &expression.steps[0].1 else {
             panic!("expected command")
         };
@@ -1307,7 +1411,7 @@ mod tests {
 
     #[test]
     fn shell_lang_concatenates_mixed_quote_fragments_without_whitespace() {
-        let expression = parse_block(r#"shell { printf pre'literal'"-${name}"post; }"#);
+        let expression = parse_block(r#"__shell { printf pre'literal'"-${name}"post; }"#);
         let ShellStep::Command(command) = &expression.steps[0].1 else {
             panic!("expected command")
         };
@@ -1327,18 +1431,48 @@ mod tests {
 
     #[test]
     fn shell_lang_preserves_quoted_argument_boundaries_and_empty_plans() {
-        let expression = parse_block(r#"shell { rm "my file.txt"; }"#);
+        let expression = parse_block(r#"__shell { rm "my file.txt"; }"#);
         let ShellStep::Command(command) = &expression.steps[0].1 else {
             panic!("expected command")
         };
         assert_eq!(command.args.len(), 1);
         assert_eq!(command.args[0].text, "my file.txt");
-        assert!(parse_block("shell {}").steps.is_empty());
+        assert!(parse_block("__shell {}").steps.is_empty());
+    }
+
+    #[test]
+    fn shell_words_decode_escaped_punctuation_space_and_dollar() {
+        let expression = parse_block(
+            r#"__shell { find /tmp -type f \( -iname '*.jpg' \); echo foo\ bar; echo \$HOME; }"#,
+        );
+        let ShellStep::Command(find) = &expression.steps[0].1 else {
+            panic!("expected find");
+        };
+        assert!(
+            matches!(find.args[3].parts.as_slice(), [ShellWordPart::Literal(value)] if value == "(")
+        );
+        assert!(
+            matches!(find.args[6].parts.as_slice(), [ShellWordPart::Literal(value)] if value == ")")
+        );
+        let ShellStep::Command(echo) = &expression.steps[1].1 else {
+            panic!("expected echo");
+        };
+        assert!(
+            matches!(echo.args[0].parts.as_slice(), [ShellWordPart::Literal(value)] if value == "foo bar")
+        );
+        let ShellStep::Command(echo) = &expression.steps[2].1 else {
+            panic!("expected echo");
+        };
+        assert!(
+            matches!(echo.args[0].parts.as_slice(), [ShellWordPart::Literal(value)] if value == "$HOME")
+        );
     }
 
     #[test]
     fn shell_lang_rejects_a_dangling_pipeline() {
-        let tokens = Lexer::new("shell { a |; }").tokenize().expect("lex failed");
+        let tokens = Lexer::new("__shell { a |; }")
+            .tokenize()
+            .expect("lex failed");
         let err = parse_shell_block(&tokens).expect_err("dangling pipe must fail");
         assert!(err.to_string().contains("pipe"), "got: {err}");
     }
@@ -1367,7 +1501,7 @@ mod tests {
 
     #[test]
     fn shell_word_supports_embedded_command_substitution() {
-        let expression = parse_block(r#"shell { printf "%s" "prefix-$(printf value)-suffix"; }"#);
+        let expression = parse_block(r#"__shell { printf "%s" "prefix-$(printf value)-suffix"; }"#);
         let ShellStep::Command(command) = &expression.steps[0].1 else {
             panic!("expected command")
         };
@@ -1384,7 +1518,7 @@ mod tests {
     #[test]
     fn shell_lang_parses_explicit_mixed_structured_pipeline_boundaries() {
         let expression = parse_block(
-            r#"shell { printf '%s\n' '{"name":"Obi"}' | from jsonl |> take(1) |> to jsonl | cat; }"#,
+            r#"__shell { printf '%s\n' '{"name":"Obi"}' | from jsonl |> take(count: 1) |> to jsonl | cat; }"#,
         );
         assert_eq!(expression.steps.len(), 1);
         let ShellStep::MixedPipeline(pipeline) = &expression.steps[0].1 else {
@@ -1402,7 +1536,7 @@ mod tests {
     #[test]
     fn shell_lang_parses_scoc_decoder_namespace_and_named_args() {
         let expression =
-            parse_block(r#"shell { printf x | from scoc::ping(raw: true, streaming: false); }"#);
+            parse_block(r#"__shell { printf x | from scoc::ping(raw: true, streaming: false); }"#);
         let ShellStep::MixedPipeline(pipeline) = &expression.steps[0].1 else {
             panic!("expected mixed structured pipeline")
         };
@@ -1418,7 +1552,7 @@ mod tests {
 
     #[test]
     fn shell_lang_keeps_hyphenated_decoder_names_literal() {
-        let expression = parse_block(r#"shell { printf x | from scoc::ping-s; }"#);
+        let expression = parse_block(r#"__shell { printf x | from scoc::ping-s; }"#);
         let ShellStep::MixedPipeline(pipeline) = &expression.steps[0].1 else {
             panic!("expected mixed structured pipeline")
         };
@@ -1427,7 +1561,7 @@ mod tests {
 
     #[test]
     fn shell_lang_rejects_duplicate_decoder_args() {
-        let tokens = Lexer::new(r#"shell { printf x | from df(raw: true, raw: false); }"#)
+        let tokens = Lexer::new(r#"__shell { printf x | from df(raw: true, raw: false); }"#)
             .tokenize()
             .expect("lex failed");
         let error = parse_shell_block(&tokens).expect_err("duplicate decoder args must fail");
@@ -1439,7 +1573,7 @@ mod tests {
 
     #[test]
     fn shell_lang_requires_from_before_structured_pipe() {
-        let tokens = Lexer::new("shell { printf x |> take(1) |> to lines; }")
+        let tokens = Lexer::new("__shell { printf x |> take(count: 1) |> to lines; }")
             .tokenize()
             .expect("lex failed");
         let error = parse_shell_block(&tokens).expect_err("bytes must cross through from first");
@@ -1451,7 +1585,7 @@ mod tests {
 
     #[test]
     fn shell_lang_requires_to_before_returning_to_unix_pipe() {
-        let tokens = Lexer::new("shell { printf x | from lines | cat; }")
+        let tokens = Lexer::new("__shell { printf x | from lines | cat; }")
             .tokenize()
             .expect("lex failed");
         let error = parse_shell_block(&tokens).expect_err("values must cross through to first");
@@ -1463,9 +1597,7 @@ mod tests {
 
     #[test]
     fn shell_lang_command_sugar_uses_the_same_segment_parser() {
-        let tokens = Lexer::new("command echo hello;")
-            .tokenize()
-            .expect("lex failed");
+        let tokens = Lexer::new("~ echo hello;").tokenize().expect("lex failed");
         let (expression, consumed) =
             parse_command_expression(&tokens).expect("command parse failed");
         assert_eq!(consumed, tokens.len() - 1);

@@ -4,6 +4,53 @@ use crate::shell_lang::{
     parse_bare_command_statement, parse_command_expression, parse_command_substitution,
 };
 use crate::token::{SpannedToken, Token};
+use std::collections::HashSet;
+
+fn bare_import_names(tokens: &[SpannedToken]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !matches!(tokens[i].token, Token::Use) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Ident(name)) if name == "pkg" || name == "mod") {
+            i += 1;
+        }
+        let Some(Token::Ident(first)) = tokens.get(i).map(|t| &t.token) else {
+            continue;
+        };
+        if matches!(first.as_str(), "schema" | "type" | "asPartOf") {
+            continue;
+        }
+        let mut alias = first.clone();
+        let mut segments = 1;
+        i += 1;
+        while matches!(tokens.get(i).map(|t| &t.token), Some(Token::Slash | Token::ColonColon)) {
+            i += 1;
+            if let Some(Token::Ident(segment)) = tokens.get(i).map(|t| &t.token) {
+                alias = segment.clone();
+                segments += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let explicit_alias = matches!(tokens.get(i).map(|t| &t.token), Some(Token::As));
+        if explicit_alias {
+            i += 1;
+            if let Some(Token::Ident(explicit)) = tokens.get(i).map(|t| &t.token) {
+                alias = explicit.clone();
+                i += 1;
+            }
+        }
+        if (segments == 1 || explicit_alias) && matches!(tokens.get(i).map(|t| &t.token), Some(Token::Semicolon)) {
+            names.insert(alias);
+        }
+    }
+    names
+}
 
 type RunHeader = (RunShell, Option<Span>, Option<String>, Option<Span>);
 
@@ -11,9 +58,16 @@ pub struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
     active_type_parameters: Vec<TypeParameter>,
+    whole_import_names: HashSet<String>,
     /// Interactive sessions accept a bare expression as a module-level
     /// statement, so `answer + 1` or `users |> take(2)` can be previewed.
     interactive: bool,
+    /// True while parsing an `if`/`while`/`for` head, where a following `{`
+    /// opens the body and `shell` is an ordinary variable.
+    in_block_head: bool,
+    /// Byte range of each top-level item, in order, for callers that need to
+    /// slice the original source per item.
+    item_ranges: Vec<(usize, usize)>,
 }
 
 fn parse_error_start(error: &SparError) -> usize {
@@ -26,6 +80,7 @@ fn parse_error_start(error: &SparError) -> usize {
 fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::LocalVar(declaration) => declaration.span.clone(),
+        Statement::TupleBinding { span, .. } => span.clone(),
         Statement::Assignment { span, .. } | Statement::FieldAssignment { span, .. } => {
             span.clone()
         }
@@ -33,6 +88,7 @@ fn statement_span(statement: &Statement) -> Span {
         Statement::Break(span) | Statement::Continue(span) => span.clone(),
         Statement::If(statement) => statement.span.clone(),
         Statement::For(statement) => statement.span.clone(),
+        Statement::While(statement) => statement.span.clone(),
         Statement::Try(statement) => statement.span.clone(),
     }
 }
@@ -71,11 +127,15 @@ pub(crate) fn parse_expression_tokens(tokens: Vec<SpannedToken>) -> Result<Expr,
 
 impl Parser {
     pub fn new(tokens: Vec<SpannedToken>) -> Self {
+        let whole_import_names = bare_import_names(&tokens);
         Self {
             tokens,
+            whole_import_names,
             pos: 0,
             active_type_parameters: Vec::new(),
             interactive: false,
+            in_block_head: false,
+            item_ranges: Vec::new(),
         }
     }
 
@@ -134,9 +194,8 @@ impl Parser {
             Token::Ident(name) => Some(name.clone()),
             // Native-shell words are contextual keywords: outside their
             // construct positions they remain legal Spar names.
-            Token::KwCommand => Some("command".to_string()),
             Token::KwExec => Some("exec".to_string()),
-            Token::TypeShell => Some("shell".to_string()),
+            Token::TypeShell => Some("__shell".to_string()),
             _ => None,
         };
         if let Some(name) = name {
@@ -154,6 +213,13 @@ impl Parser {
         self.peek() == tok
     }
 
+    fn parse_block_head_expr(&mut self) -> Result<Expr, SparError> {
+        let saved = std::mem::replace(&mut self.in_block_head, true);
+        let result = self.parse_expr();
+        self.in_block_head = saved;
+        result
+    }
+
     fn next_is(&self, tok: &Token) -> bool {
         self.tokens
             .get(self.pos + 1)
@@ -165,7 +231,7 @@ impl Parser {
     fn at_ident(&self) -> bool {
         matches!(
             self.peek(),
-            Token::Ident(_) | Token::KwCommand | Token::KwExec | Token::TypeShell
+            Token::Ident(_) | Token::KwExec | Token::TypeShell
         )
     }
 
@@ -177,69 +243,106 @@ impl Parser {
     }
 
     pub fn parse(mut self) -> Result<Program, SparError> {
-        let load_env = if self.at(&Token::At) {
+        self.parse_program()
+    }
+
+    /// Like `parse`, also returning the byte range of every
+    /// top-level item in the source.
+    pub fn parse_with_item_ranges(mut self) -> Result<(Program, Vec<(usize, usize)>), SparError> {
+        let program = self.parse_program()?;
+        Ok((program, self.item_ranges))
+    }
+
+    fn parse_program(&mut self) -> Result<Program, SparError> {
+        if self.at(&Token::At) {
             self.advance(); // consume '@'
             let (name, name_span) = self.expect_ident()?;
+            return Err(SparError::ParseError {
+                message: match name.as_str() {
+                    "SchemaFile" => "@SchemaFile was removed; declare `schema Name { ... };`".to_string(),
+                    "LoadEnv" => "@LoadEnv was removed; use `#![LoadEnv]` or `#![LoadEnv(path:\"file\")]`".to_string(),
+                    _ => format!("file pragma `@{name}` is unsupported; use `#![...]` file attributes"),
+                },
+                span: name_span,
+            });
+        }
+        let mut load_env = None;
+        let mut no_env = false;
+        while self.at(&Token::HashBangBracket) {
+            self.advance();
+            let (name, span) = self.expect_ident()?;
             match name.as_str() {
-                "SchemaFile" => {
-                    return Err(SparError::ParseError {
-                        message: "@SchemaFile was removed; declare `schema Name { ... };` \
-                                  (any file containing `schema` declarations is a schema file)"
-                            .to_string(),
-                        span: name_span,
-                    });
+                "no_env" => {
+                    if no_env || load_env.is_some() {
+                        return Err(SparError::ParseError {
+                            message: "duplicate or conflicting environment file attributes".into(),
+                            span,
+                        });
+                    }
+                    no_env = true;
                 }
                 "LoadEnv" => {
+                    if no_env || load_env.is_some() {
+                        return Err(SparError::ParseError {
+                            message: "duplicate or conflicting environment file attributes".into(),
+                            span,
+                        });
+                    }
                     let path = if self.at(&Token::LParen) {
                         self.advance();
+                        let (option, _) = self.expect_ident()?;
+                        if option != "path" {
+                            return Err(self.error("LoadEnv accepts only the `path` option"));
+                        }
+                        self.expect(&Token::Colon)?;
                         let path = self.parse_load_env_path()?;
                         self.expect(&Token::RParen)?;
                         path
                     } else {
                         ".env".to_string()
                     };
-                    Some(path)
+                    load_env = Some(path);
                 }
-                _ => {
-                    return Err(SparError::ParseError {
-                        message: format!(
-                            "unknown file pragma `@{name}`; only `@LoadEnv` is supported"
-                        ),
-                        span: name_span,
-                    });
-                }
+                _ => return Err(SparError::ParseError {
+                    message: format!("unknown file attribute `{name}`"),
+                    span,
+                }),
             }
-        } else {
-            None
-        };
+            self.expect(&Token::RBracket)?;
+        }
 
         let mut items = Vec::new();
         loop {
             if self.at(&Token::Eof) {
                 break;
             }
+            let start = self.peek_span().start;
             items.push(self.parse_top_level_item_or_expression()?);
+            let end = self
+                .pos
+                .checked_sub(1)
+                .and_then(|index| self.tokens.get(index))
+                .map_or(start, |token| token.span.end);
+            self.item_ranges.push((start, end));
         }
 
-        let is_schema_file = items.iter().any(|item| {
-            matches!(
-                item,
-                TopLevelItem::SchemaSection(_) | TopLevelItem::SchemaFrom(_)
-            )
-        });
+        let is_schema_file = items
+            .iter()
+            .any(|item| matches!(item, TopLevelItem::Schema(_) | TopLevelItem::SchemaFrom(_)));
 
         // Validate schema-file exclusivity rules
         if is_schema_file {
             for item in &items {
-                let allowed = matches!(item, TopLevelItem::SchemaSection(_))
+                let allowed = matches!(item, TopLevelItem::Schema(_))
                     || matches!(item, TopLevelItem::SchemaFrom(_))
-                    || matches!(item, TopLevelItem::Import(d) if matches!(d.kind, ImportKind::TypeSelective(_)));
+                    || matches!(item, TopLevelItem::Import(d) if matches!(d.kind, ImportKind::Selective(_)));
                 if !allowed {
                     let item_span = match item {
                         TopLevelItem::Import(d) => d.span.clone(),
                         TopLevelItem::Var(d) => d.span.clone(),
                         TopLevelItem::Dynamic(d) => d.span.clone(),
-                        TopLevelItem::Section(d) => d.span.clone(),
+                        TopLevelItem::Struct(d) => d.span.clone(),
+                        TopLevelItem::Trait(d) => d.span.clone(),
                         TopLevelItem::Function(d) => d.span.clone(),
                         TopLevelItem::Type(d) => d.span.clone(),
                         TopLevelItem::Enum(d) => d.span.clone(),
@@ -248,12 +351,12 @@ impl Parser {
                         TopLevelItem::SchemaFrom(d) => d.span.clone(),
                         TopLevelItem::Task(d) => d.span.clone(),
                         TopLevelItem::Statement(s) => statement_span(s),
-                        TopLevelItem::SchemaSection(_) => unreachable!(),
+                        TopLevelItem::Schema(_) => unreachable!(),
                     };
                     return Err(SparError::ParseError {
                         message:
                             "schema files may only contain `schema Name {...};` declarations, \
-                                   `schema Name from Type;`, and `import type {...} from \"...\";`"
+                                   `schema Name from Type;`, and `use mod path::Type;`"
                                 .to_string(),
                         span: item_span,
                     });
@@ -264,6 +367,7 @@ impl Parser {
         Ok(Program {
             is_schema_file,
             load_env,
+            no_env,
             items,
             shebang: None,
         })
@@ -281,7 +385,7 @@ impl Parser {
                 path
             }
             Token::InterpolStart => {
-                return Err(self.error("@LoadEnv path cannot contain interpolation"));
+                return Err(self.error("LoadEnv path cannot contain interpolation"));
             }
             Token::StringEnd => String::new(),
             _ => {
@@ -293,7 +397,7 @@ impl Parser {
         };
 
         if self.at(&Token::InterpolStart) {
-            return Err(self.error("@LoadEnv path cannot contain interpolation"));
+            return Err(self.error("LoadEnv path cannot contain interpolation"));
         }
 
         self.expect(&Token::StringEnd)?;
@@ -344,7 +448,7 @@ impl Parser {
         let attributes = self.parse_attributes()?;
         let placement_error = |attribute: &Attribute| SparError::ParseError {
             message: format!(
-                "attribute `#[{}]` is only valid on top-level structs and vars",
+                "attribute `#[{}]` is only valid on top-level functions, structs and vars",
                 attribute.name
             ),
             span: attribute.span.clone(),
@@ -355,7 +459,8 @@ impl Parser {
         let mut item = self.parse_unattributed_top_level_item()?;
         match &mut item {
             TopLevelItem::Var(declaration) => declaration.attributes = attributes,
-            TopLevelItem::Section(declaration) => declaration.attributes = attributes,
+            TopLevelItem::Struct(declaration) => declaration.attributes = attributes,
+            TopLevelItem::Function(declaration) => declaration.attributes = attributes,
             _ => return Err(placement_error(&attributes[0])),
         }
         Ok(item)
@@ -367,36 +472,55 @@ impl Parser {
             let span = self.peek_span();
             self.advance();
             let (name, name_span) = self.expect_ident()?;
-            if !KNOWN_ATTRIBUTES.contains(&name.as_str()) {
+            if name == "emit" {
                 return Err(SparError::ParseError {
-                    message: format!(
-                        "unknown attribute `#[{name}]`; valid attributes: {}",
-                        KNOWN_ATTRIBUTES.join(", ")
-                    ),
+                    message: "`#[emit]` was removed; declare `var sparOutput: Record = { ... };` as the explicit output root".into(),
                     span: name_span,
                 });
             }
+            let _ = name_span;
+            let mut positional = Vec::new();
+            let args = if self.at(&Token::LParen) {
+                self.advance();
+                let args = if name == "derive" || name == "decorator" {
+                    while !self.at(&Token::RParen) {
+                        positional.push(self.parse_expr()?);
+                        if !self.at(&Token::Comma) { break; }
+                        self.advance();
+                    }
+                    Vec::new()
+                } else {
+                    self.parse_named_call_args()?
+                };
+                self.expect(&Token::RParen)?;
+                args
+            } else {
+                Vec::new()
+            };
             self.expect(&Token::RBracket)?;
-            attributes.push(Attribute { name, span });
+            attributes.push(Attribute { name, args, positional, span });
         }
         Ok(attributes)
     }
 
     fn parse_unattributed_top_level_item(&mut self) -> Result<TopLevelItem, SparError> {
         match self.peek() {
-            Token::Import     => Ok(TopLevelItem::Import(self.parse_import()?)),
-            Token::Var        => Ok(TopLevelItem::Var(self.parse_var_decl(false)?)),
+            Token::Import     => Err(self.error("`import` source syntax was removed; use `use mod path::Name;` or `use pkg path::Name;`")),
+            Token::Use        => Ok(TopLevelItem::Import(self.parse_use_import()?)),
+            Token::Var | Token::KwConst => Ok(TopLevelItem::Var(self.parse_var_decl(false)?)),
             Token::Dynamic    => Ok(TopLevelItem::Dynamic(self.parse_dynamic_decl()?)),
-            Token::LBracket   => self.parse_section(false, false),
+            Token::LBracket   => Err(self.error("legacy section declarations were removed; declare a `struct Name { ... };` instead")),
             Token::KwStruct   => self.parse_struct(false, false),
+            Token::Ident(s) if s == "trait" => Ok(TopLevelItem::Trait(self.parse_trait_decl(false)?)),
             Token::KwImpl     => Ok(TopLevelItem::Impl(self.parse_impl_decl()?)),
-            Token::KwFunction => Ok(TopLevelItem::Function(
+            Token::KwFunction | Token::KwFn => Ok(TopLevelItem::Function(
                 self.parse_top_level_function_decl(false, false)?,
             )),
             Token::KwAsync => Ok(TopLevelItem::Function(
                 self.parse_top_level_function_decl(false, true)?,
             )),
-            Token::Ident(s) if s == "type" => Ok(TopLevelItem::Type(self.parse_type_decl(false)?)),
+            Token::Ident(s) if s == "type" && self.next_is(&Token::LBracket) => Err(self.error("legacy `type [Name]` syntax was removed; use `struct Name { field: Type; };`")),
+            Token::Ident(s) if s == "type" => Err(self.error("`type` declarations were removed; use `struct Name { field: Type; };`")),
             Token::Ident(s) if s == "enum" => Ok(TopLevelItem::Enum(self.parse_enum_decl(false)?)),
             Token::Ident(s) if s == "functionGroup" => Ok(TopLevelItem::FunctionGroup(self.parse_function_group_decl(false)?)),
             Token::Ident(s) if s == "Schema" && self.next_is(&Token::LBracket) => Err(self.error(
@@ -409,26 +533,34 @@ impl Parser {
                 self.parse_schema_item()
             }
             Token::Ident(s) if s == "task" => Ok(TopLevelItem::Task(Box::new(self.parse_task_decl()?))),
-            Token::KwIf | Token::KwFor | Token::KwBreak | Token::KwContinue => {
+            Token::KwIf
+            | Token::KwFor
+            | Token::KwWhile
+            | Token::KwLoop
+            | Token::KwBreak
+            | Token::KwContinue => {
                 Ok(TopLevelItem::Statement(self.parse_func_stmt()?))
             }
             Token::Ident(_)
-            | Token::KwCommand
+            | Token::ShellMarker
             | Token::KwExec
             | Token::TypeShell
             | Token::TypeStr
             | Token::TypeInt
+            | Token::TypeUInt
+            | Token::TypeFixed(_)
             | Token::TypeFloat
             | Token::TypeBool => Ok(TopLevelItem::Statement(self.parse_func_stmt()?)),
             Token::Export => {
                 self.advance();
                 match self.peek() {
-                    Token::Var      => Ok(TopLevelItem::Var(self.parse_var_decl(true)?)),
-                    Token::LBracket => self.parse_section(true, false),
+                    Token::Var | Token::KwConst => Ok(TopLevelItem::Var(self.parse_var_decl(true)?)),
+                    Token::LBracket => Err(self.error("legacy section declarations were removed; use `export struct Name { ... };`")),
                     Token::KwStruct => self.parse_struct(true, false),
-                    Token::Ident(s) if s == "type" => Ok(TopLevelItem::Type(self.parse_type_decl(true)?)),
+                    Token::Ident(s) if s == "trait" => Ok(TopLevelItem::Trait(self.parse_trait_decl(true)?)),
+                    Token::Ident(s) if s == "type" => Err(self.error("`type` declarations were removed; use `export struct Name { field: Type; };`")),
                     Token::Ident(s) if s == "enum" => Ok(TopLevelItem::Enum(self.parse_enum_decl(true)?)),
-                    _ => Err(self.error(format!("expected 'var', 'type', 'enum', or '[' after 'export', found {}", self.peek().human_name()))),
+                    _ => Err(self.error(format!("expected 'var', 'struct', 'trait', or 'enum' after 'export', found {}", self.peek().human_name()))),
                 }
             }
             Token::Private => {
@@ -443,12 +575,11 @@ impl Parser {
                              or 'export var' to include them in output".to_string()
                         ))
                     }
-                    Token::LBracket => {
-                        let item = self.parse_section(false, true)?;
-                        Ok(item)
-                    }
+                    Token::LBracket => Err(self.error(
+                        "legacy section declarations were removed; use `private struct Name { ... };`",
+                    )),
                     Token::KwStruct => self.parse_struct(false, true),
-                    Token::KwFunction => {
+                    Token::KwFunction | Token::KwFn => {
                         Ok(TopLevelItem::Function(
                             self.parse_top_level_function_decl(true, false)?,
                         ))
@@ -461,103 +592,87 @@ impl Parser {
                     }
                     _ => {
                         Err(self.error(format!(
-                            "'private' must be followed by 'function', 'functionGroup', or a section declaration '[SectionName]{{...}}', found {}",
+                            "'private' must be followed by 'function', 'functionGroup', or 'struct', found {}",
                             self.peek().human_name()
                         )))
                     }
                 }
             }
-            Token::At => Err(self.error(
-                "'@LoadEnv' pragma must be the first item in the file; \
-                 pragmas cannot appear mid-file"
-            )),
+            Token::At => Err(self.error("legacy `@` file pragmas were removed; use `#![...]` at the start of the file")),
+            Token::HashBangBracket => Err(self.error("file attributes must appear before declarations")),
             _ => Err(self.error(format!(
-                "unexpected {}: expected 'import', 'var', 'export', 'dynamic', 'private', 'function', 'functionGroup', 'type', 'schema', 'task', or '[' to start a declaration",
+                "unexpected {}: expected 'use', 'var', 'export', 'dynamic', 'private', 'function', 'functionGroup', 'type', 'schema', or 'task' to start a declaration",
                 self.peek().human_name()
             ))),
         }
     }
 
-    fn parse_import(&mut self) -> Result<ImportDecl, SparError> {
+    fn parse_use_import(&mut self) -> Result<ImportDecl, SparError> {
         let span = self.peek_span();
-        self.expect(&Token::Import)?;
-        let package = if matches!(self.peek(), Token::Ident(name) if name == "pkg") {
-            self.advance();
-            true
-        } else {
-            false
+        self.expect(&Token::Use)?;
+        let package = match self.peek() {
+            Token::Ident(scope) if scope == "pkg" => true,
+            Token::Ident(scope) if scope == "mod" => false,
+            _ => return Err(self.error("expected `pkg` or `mod` immediately after `use`")),
         };
+        self.advance();
 
-        // `import schema "path";`
-        if matches!(self.peek(), Token::Ident(s) if s == "schema") {
-            if package {
-                return Err(self.error(
-                    "`import pkg schema` is not supported; schema imports are local modules",
-                ));
+        let first = self.expect_import_segment()?;
+        let mut segments = vec![first];
+        let mut kind = None;
+        while self.at(&Token::ColonColon) {
+            self.advance();
+            if self.at(&Token::LBrace) {
+                kind = Some(ImportKind::Selective(self.parse_import_items()?));
+                break;
             }
-            self.advance();
-            let path = self.parse_import_path()?;
-            self.expect(&Token::Semicolon)?;
-            return Ok(ImportDecl {
-                path,
-                package,
-                kind: ImportKind::Schema,
-                span,
-            });
+            if self.at(&Token::Star) {
+                self.advance();
+                kind = Some(ImportKind::Wildcard);
+                break;
+            }
+            let segment = self.expect_import_segment()?;
+            segments.push(segment);
         }
-
-        if matches!(self.peek(), Token::Ident(s) if s == "asPartOf") {
-            return Err(self.error(
-                "`asPartOf` imports were removed; use `import { Name } from \"./module\";` \
-                 for selective imports or `import \"./module\" as alias;` for a module namespace",
-            ));
-        }
-
-        // `import type { A, B } from "path";`
-        if matches!(self.peek(), Token::Ident(s) if s == "type") {
-            self.advance();
-            let items = self.parse_import_items()?;
-            self.expect_from_keyword()?;
-            let path = self.parse_import_path()?;
-            self.expect(&Token::Semicolon)?;
-            return Ok(ImportDecl {
-                path,
-                package,
-                kind: ImportKind::TypeSelective(items),
-                span,
-            });
-        }
-
-        // `import { A, B as C } from "path";`
-        if self.at(&Token::LBrace) {
-            let items = self.parse_import_items()?;
-            self.expect_from_keyword()?;
-            let path = self.parse_import_path()?;
-            self.expect(&Token::Semicolon)?;
-            return Ok(ImportDecl {
-                path,
-                package,
-                kind: ImportKind::Selective(items),
-                span,
-            });
-        }
-
-        // `import "path" [as alias];`
-        let path = self.parse_import_path()?;
         let alias = if self.at(&Token::As) {
             self.advance();
-            let (name, _) = self.expect_ident()?;
-            Some(name)
+            Some(self.expect_ident()?.0)
         } else {
             None
         };
+        if kind.is_some() && alias.is_some() {
+            return Err(self.error("aliases for grouped or wildcard imports belong on individual items"));
+        }
         self.expect(&Token::Semicolon)?;
-        Ok(ImportDecl {
-            path,
-            package,
-            kind: ImportKind::Aliased(alias),
-            span,
-        })
+        let rooted = !package && matches!(segments.first().map(String::as_str), Some("app" | "self" | "super"));
+        let path_or_symbol = !package && !rooted && kind.is_none() && alias.is_none() && segments.len() > 1;
+        let (path, kind) = if let Some(kind) = kind {
+            (segments.join("/"), kind)
+        } else if segments.len() == 1 || alias.is_some() || rooted {
+            (segments.join("/"), ImportKind::Bare(alias))
+        } else {
+            let member = segments.pop().unwrap();
+            let name_span = self.tokens[self.pos - 2].span.clone();
+            (
+                segments.join("/"),
+                ImportKind::Selective(vec![ImportItem {
+                    name: member,
+                    name_span: name_span.clone(),
+                    alias: None,
+                    span: name_span,
+                }]),
+            )
+        };
+        Ok(ImportDecl { path, package, path_or_symbol, kind, span })
+    }
+
+    fn expect_import_segment(&mut self) -> Result<String, SparError> {
+        if self.at(&Token::KwAsync) {
+            self.advance();
+            Ok("async".into())
+        } else {
+            self.expect_ident().map(|(name, _)| name)
+        }
     }
 
     fn parse_import_items(&mut self) -> Result<Vec<ImportItem>, SparError> {
@@ -592,62 +707,25 @@ impl Parser {
         if items.is_empty() {
             return Err(self.error(
                 "selective import must name at least one item — \
-                 use `import \"path\" as alias;` to import a whole file",
+                 use `use mod path as alias;` to import a whole file",
             ));
         }
         Ok(items)
     }
 
-    fn expect_from_keyword(&mut self) -> Result<(), SparError> {
-        match self.peek() {
-            Token::Ident(s) if s == "from" => {
-                self.advance();
-                Ok(())
-            }
-            _ => Err(self.error(format!(
-                "expected 'from' after import list, found {}",
-                self.peek().human_name()
-            ))),
-        }
-    }
-
-    fn parse_import_path(&mut self) -> Result<String, SparError> {
-        self.expect(&Token::StringStart)?;
-
-        let content = match self.peek() {
-            Token::StringFragment(_) => {
-                let st = self.advance().clone();
-                if let Token::StringFragment(s) = st.token {
-                    s
-                } else {
-                    unreachable!()
-                }
-            }
-            Token::InterpolStart => {
-                return Err(self.error("import paths cannot contain interpolation"));
-            }
-            Token::StringEnd => String::new(),
-            _ => {
-                return Err(self.error(format!(
-                    "expected string content, found {}",
-                    self.peek().human_name()
-                )))
-            }
-        };
-
-        if self.at(&Token::InterpolStart) {
-            return Err(self.error("import paths cannot contain interpolation"));
-        }
-
-        self.expect(&Token::StringEnd)?;
-        Ok(content)
-    }
-
     fn parse_var_decl(&mut self, exported: bool) -> Result<VarDecl, SparError> {
         let span = self.peek_span();
-        self.expect(&Token::Var)?;
+        let is_const = self.at(&Token::KwConst);
+        if is_const {
+            self.advance();
+        } else {
+            self.expect(&Token::Var)?;
+        }
 
         let mutable = if self.at(&Token::KwMut) {
+            if is_const {
+                return Err(self.error("`const` bindings cannot be `mut`"));
+            }
             self.advance();
             true
         } else {
@@ -656,12 +734,11 @@ impl Parser {
 
         let (name, _) = self.expect_ident()?;
 
-        let optional = if self.at(&Token::Question) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        if self.at(&Token::Question) {
+            return Err(self.error(
+                "nullable `?` declarations were removed; use `Option<T>` and `none()` instead",
+            ));
+        }
 
         self.expect(&Token::Colon)?;
         let ty = self.parse_type()?;
@@ -677,8 +754,8 @@ impl Parser {
         Ok(VarDecl {
             exported,
             mutable,
+            is_const,
             name,
-            optional,
             ty,
             value,
             span,
@@ -693,12 +770,11 @@ impl Parser {
 
         let (name, _) = self.expect_ident()?;
 
-        let optional = if self.at(&Token::Question) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        if self.at(&Token::Question) {
+            return Err(self.error(
+                "nullable `?` declarations were removed; use `Option<T>` and `none()` instead",
+            ));
+        }
 
         let value = if self.at(&Token::Eq) {
             self.advance();
@@ -711,24 +787,19 @@ impl Parser {
         };
 
         self.expect(&Token::Semicolon)?;
-        Ok(DynamicDecl {
-            name,
-            optional,
-            value,
-            span,
-        })
+        Ok(DynamicDecl { name, value, span })
     }
 
-    fn parse_section_item(&mut self) -> Result<SectionItem, SparError> {
+    fn parse_section_item(&mut self) -> Result<ObjectItem, SparError> {
         if self.at(&Token::HashBracket) {
             return Err(
                 self.error("attribute `#[...]` is only valid on top-level structs and vars")
             );
         }
         if self.at(&Token::DotDotDot) {
-            Ok(SectionItem::Spread(self.parse_spread()?))
+            Ok(ObjectItem::Spread(self.parse_spread()?))
         } else if self.at_ident() {
-            Ok(SectionItem::Field(self.parse_field_decl()?))
+            Ok(ObjectItem::Field(self.parse_field_decl()?))
         } else {
             Err(self.error("expected a field declaration or `...` spread"))
         }
@@ -744,13 +815,15 @@ impl Parser {
         match self.peek() {
             Token::TypeStr
             | Token::TypeInt
+            | Token::TypeUInt
+            | Token::TypeFixed(_)
             | Token::TypeFloat
             | Token::TypeBool
             | Token::TypeSection
             | Token::TypeShell => true,
             // A bare Ident is only a type-start when immediately followed by
             // `=` — otherwise it's the type-omitted value form (`name: someVar;`).
-            Token::Ident(_) | Token::KwCommand | Token::KwExec => {
+            Token::Ident(_) | Token::KwExec => {
                 if matches!(
                     self.tokens.get(self.pos + 1).map(|st| &st.token),
                     Some(Token::Eq)
@@ -795,7 +868,7 @@ impl Parser {
                     // `[Ident] =` — list of a named type, same `=`-disambiguation.
                     matches!(
                         self.tokens.get(self.pos + 1).map(|st| &st.token),
-                        Some(Token::Ident(_)) | Some(Token::KwCommand) | Some(Token::KwExec)
+                        Some(Token::Ident(_)) | Some(Token::KwExec)
                     ) && matches!(
                         self.tokens.get(self.pos + 2).map(|st| &st.token),
                         Some(Token::RBracket)
@@ -809,42 +882,92 @@ impl Parser {
         }
     }
 
-    /// Parse a section field. Two forms:
-    /// - `name: type = value;` (or `name: type;` with no value) — type
-    ///   always explicit, legal in any section.
-    /// - `name: value;` — type omitted, inferred from the enclosing
-    ///   section's `-> TypeName` binding (a typechecker concern; the
-    ///   parser accepts this form unconditionally). No `=` in this form.
+    fn schema_declaration_follows(&self) -> bool {
+        matches!(
+            self.tokens.get(self.pos + 1).map(|t| &t.token),
+            Some(Token::Question) | Some(Token::Ident(_))
+        )
+    }
+
+    /// `schema Name { fields };` or `schema Name from Type;`.
+    fn parse_schema_item(&mut self) -> Result<TopLevelItem, SparError> {
+        let span = self.peek_span();
+        self.advance(); // consume `schema`
+        if self.at(&Token::Question) {
+            return Err(self.error(
+                "schema `?` optionality was removed; use `Option<T>` for values that may be absent",
+            ));
+        }
+        let (name, _) = self.expect_ident()?;
+        if matches!(self.peek(), Token::Ident(word) if word == "from") {
+            self.advance();
+            let (source_type, source_type_span) = self.expect_ident()?;
+            self.expect(&Token::Semicolon)?;
+            return Ok(TopLevelItem::SchemaFrom(SchemaFromDecl {
+                name,
+                source_type,
+                source_type_span,
+                span,
+            }));
+        }
+
+        self.expect(&Token::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            fields.push(self.parse_schema_field()?);
+        }
+        self.expect(&Token::RBrace)?;
+        self.expect(&Token::Semicolon)?;
+        Ok(TopLevelItem::Schema(SchemaDecl { name, fields, span }))
+    }
+
+    /// Parse one schema field. Inline `section` shapes and `?` optionality
+    /// were removed, so schema fields use ordinary Spar types only.
+    fn parse_schema_field(&mut self) -> Result<SchemaField, SparError> {
+        let span = self.peek_span();
+        let (name, _) = self.expect_ident()?;
+        if self.at(&Token::Question) {
+            return Err(self.error(
+                "schema field `?` optionality was removed; use `Option<T>` for values that may be absent",
+            ));
+        }
+
+        self.expect(&Token::Colon)?;
+        if self.at(&Token::TypeSection) {
+            return Err(self.error(
+                "the `section` type was removed; schema fields must use a named type, `Record`, or `Map<K, V>`",
+            ));
+        }
+        let ty = self.parse_type()?;
+        self.expect(&Token::Semicolon)?;
+        Ok(SchemaField {
+            name,
+            shape: SchemaFieldShape::Type(ty),
+            span,
+        })
+    }
+
+    /// Parse a struct field. Two forms:
+    /// - `name: type = value;` (or `name: type;` with no value).
+    /// - `name = value;` / `name: value;` for a struct bound to a declared type,
+    ///   where the field type is inferred from that binding.
     fn parse_field_decl(&mut self) -> Result<FieldDecl, SparError> {
         let span = self.peek_span();
         let (name, _) = self.expect_ident()?;
 
-        let optional = if self.at(&Token::Question) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        if self.at(&Token::Question) {
+            return Err(self
+                .error("nullable `?` fields were removed; use `Option<T>` and `none()` instead"));
+        }
 
-        // Canonical structs use `field = value;` when a target type supplies
-        // field types. Legacy sections retain the colon-based forms below.
+        // A struct bound to a declared type may infer its field type from
+        // that binding: `field = value;`.
         if self.at(&Token::Eq) {
             self.advance();
-            let value = if self.at(&Token::LBrace) {
-                self.expect(&Token::LBrace)?;
-                let mut items = Vec::new();
-                while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                    items.push(self.parse_section_item()?);
-                }
-                self.expect(&Token::RBrace)?;
-                FieldValue::Nested(items)
-            } else {
-                FieldValue::Expr(self.parse_expr()?)
-            };
+            let value = FieldValue::Expr(self.parse_expr()?);
             self.expect(&Token::Semicolon)?;
             return Ok(FieldDecl {
                 name,
-                optional,
                 ty: None,
                 value: Some(value),
                 span,
@@ -853,51 +976,29 @@ impl Parser {
         }
 
         self.expect(&Token::Colon)?;
-
         if self.at_type_start() {
             let ty = self.parse_type()?;
             let value = if self.at(&Token::Eq) {
                 self.advance();
-                if ty == SparType::Section && self.at(&Token::LBrace) {
-                    // Parse inline section body: '{' section_item* '}'
-                    self.expect(&Token::LBrace)?;
-                    let mut items = Vec::new();
-                    while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                        items.push(self.parse_section_item()?);
-                    }
-                    self.expect(&Token::RBrace)?;
-                    Some(FieldValue::Nested(items))
-                } else {
-                    Some(FieldValue::Expr(self.parse_expr()?))
-                }
+                Some(FieldValue::Expr(self.parse_expr()?))
             } else {
                 None
             };
             self.expect(&Token::Semicolon)?;
             Ok(FieldDecl {
                 name,
-                optional,
                 ty: Some(ty),
                 value,
                 span,
                 end_line: self.prev_line(),
             })
         } else {
-            let value = if self.at(&Token::LBrace) {
-                self.expect(&Token::LBrace)?;
-                let mut items = Vec::new();
-                while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                    items.push(self.parse_section_item()?);
-                }
-                self.expect(&Token::RBrace)?;
-                Some(FieldValue::Nested(items))
-            } else {
-                Some(FieldValue::Expr(self.parse_expr()?))
-            };
+            // Bound structs may also use `field: value;`. This remains an
+            // ordinary expression; `{ ... }` therefore parses as Expr::Object.
+            let value = Some(FieldValue::Expr(self.parse_expr()?));
             self.expect(&Token::Semicolon)?;
             Ok(FieldDecl {
                 name,
-                optional,
                 ty: None,
                 value,
                 span,
@@ -906,103 +1007,79 @@ impl Parser {
         }
     }
 
-    fn parse_spread(&mut self) -> Result<SpreadStmt, SparError> {
-        let span = self.peek_span();
-        self.expect(&Token::DotDotDot)?;
-        let expr = self.parse_expr()?;
-        self.expect(&Token::Semicolon)?;
-        Ok(SpreadStmt { expr, span })
-    }
-
-    /// `schema Name ...` / `schema? Name ...` — a declaration, not a
-    /// variable or call that happens to be named `schema`.
-    fn schema_declaration_follows(&self) -> bool {
-        matches!(
-            self.tokens.get(self.pos + 1).map(|t| &t.token),
-            Some(Token::Question) | Some(Token::Ident(_))
-        )
-    }
-
-    /// `schema [?] Name { fields };` or `schema [?] Name from Type;`.
-    fn parse_schema_item(&mut self) -> Result<TopLevelItem, SparError> {
-        let span = self.peek_span();
-        self.advance(); // consume 'schema'
-        let optional = if self.at(&Token::Question) {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        let (name, _) = self.expect_ident()?;
-        if matches!(self.peek(), Token::Ident(word) if word == "from") {
-            self.advance(); // consume 'from'
-            let (source_type, source_type_span) = self.expect_ident()?;
-            self.expect(&Token::Semicolon)?;
-            return Ok(TopLevelItem::SchemaFrom(SchemaFromDecl {
-                name,
-                source_type,
-                source_type_span,
-                marker: SchemaMarker { optional },
-                span,
-            }));
-        }
-        self.expect(&Token::LBrace)?;
+    /// `Name` or `Name(field: type, ...)`.
+    fn parse_enum_variant(&mut self) -> Result<(EnumVariantDecl, Span), SparError> {
+        let (name, name_span) = self.expect_ident()?;
         let mut fields = Vec::new();
+        if self.at(&Token::LParen) {
+            self.advance();
+            while !self.at(&Token::RParen) {
+                let (field, _) = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                let ty = self.parse_type()?;
+                fields.push((field, ty));
+                if !self.at(&Token::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok((EnumVariantDecl { name, fields }, name_span))
+    }
+
+    /// `match scrutinee { pattern => expr, ... }`
+    fn parse_match_expr(&mut self) -> Result<Expr, SparError> {
+        let span = self.peek_span();
+        self.expect(&Token::KwMatch)?;
+        let scrutinee = self.parse_block_head_expr()?;
+        self.expect(&Token::LBrace)?;
+        let mut arms = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-            fields.push(self.parse_schema_field()?);
+            let arm_span = self.peek_span();
+            let pattern = self.parse_pattern()?;
+            self.expect(&Token::FatArrow)?;
+            let body = self.parse_expr()?;
+            arms.push(MatchArm { pattern, body, span: arm_span });
+            if !self.at(&Token::Comma) {
+                break;
+            }
+            self.advance();
         }
         self.expect(&Token::RBrace)?;
-        self.expect(&Token::Semicolon)?;
-        Ok(TopLevelItem::SchemaSection(SchemaSectionDecl {
-            name,
-            marker: SchemaMarker { optional },
-            fields,
-            span,
-        }))
+        Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms, span })
     }
 
-    /// Parse a single schema field: `name: Type;` or `name?: Type;`
-    /// For section-typed fields: `name: section = { ... };`
-    fn parse_schema_field(&mut self) -> Result<SchemaField, SparError> {
+    fn parse_pattern(&mut self) -> Result<Pattern, SparError> {
         let span = self.peek_span();
-        let (name, _) = self.expect_ident()?;
-
-        let optional = if self.at(&Token::Question) {
+        let (first, _) = self.expect_ident()?;
+        if first == "_" {
+            return Ok(Pattern::Wildcard(span));
+        }
+        self.expect(&Token::ColonColon)?;
+        let (variant, _) = self.expect_ident()?;
+        let mut bindings = Vec::new();
+        if self.at(&Token::LParen) {
             self.advance();
-            true
-        } else {
-            false
-        };
-
-        self.expect(&Token::Colon)?;
-
-        let shape = if self.at(&Token::TypeSection) {
-            self.advance(); // consume 'section'
-            self.expect(&Token::Eq)?;
-            self.expect(&Token::LBrace)?;
-            let mut nested = Vec::new();
-            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                nested.push(self.parse_schema_field()?);
+            while !self.at(&Token::RParen) {
+                let (field, binding_span) = self.expect_ident()?;
+                let local = if self.at(&Token::Colon) {
+                    self.advance();
+                    self.expect_ident()?.0
+                } else {
+                    field.clone()
+                };
+                bindings.push(PatternBinding { field, local, span: binding_span });
+                if !self.at(&Token::Comma) {
+                    break;
+                }
+                self.advance();
             }
-            self.expect(&Token::RBrace)?;
-            SchemaFieldShape::Section(nested)
-        } else {
-            let ty = self.parse_type()?;
-            SchemaFieldShape::Primitive(ty)
-        };
-
-        self.expect(&Token::Semicolon)?;
-        Ok(SchemaField {
-            name,
-            optional,
-            shape,
-            span,
-        })
+            self.expect(&Token::RParen)?;
+        }
+        Ok(Pattern::Variant { enum_name: first, variant, bindings, span })
     }
 
-    /// Parse `type [Name]{ ... }`. The caller only `peek()`ed the `type`
-    /// ident to dispatch here — it hasn't been consumed yet, so this
-    /// function consumes it first.
     fn parse_enum_decl(&mut self, exported: bool) -> Result<EnumDecl, SparError> {
         let span = self.peek_span();
         self.advance(); // consume the 'enum' ident
@@ -1011,7 +1088,7 @@ impl Parser {
         let mut variants = Vec::new();
         let mut variant_lines = Vec::new();
         if !self.at(&Token::RBrace) {
-            let (v, variant_span) = self.expect_ident()?;
+            let (v, variant_span) = self.parse_enum_variant()?;
             variants.push(v);
             variant_lines.push(variant_span.line);
             while self.at(&Token::Comma) {
@@ -1019,7 +1096,7 @@ impl Parser {
                 if self.at(&Token::RBrace) {
                     break; // trailing comma
                 }
-                let (v, variant_span) = self.expect_ident()?;
+                let (v, variant_span) = self.parse_enum_variant()?;
                 variants.push(v);
                 variant_lines.push(variant_span.line);
             }
@@ -1028,6 +1105,7 @@ impl Parser {
         let end_line = self.prev_line();
         self.expect(&Token::Semicolon)?;
         Ok(EnumDecl {
+            origin: None,
             name,
             name_span,
             exported,
@@ -1038,18 +1116,24 @@ impl Parser {
         })
     }
 
+    fn parse_spread(&mut self) -> Result<SpreadStmt, SparError> {
+        let span = self.peek_span();
+        self.expect(&Token::DotDotDot)?;
+        let expr = self.parse_expr()?;
+        self.expect(&Token::Semicolon)?;
+        Ok(SpreadStmt { expr, span })
+    }
+
     fn parse_type_decl(&mut self, exported: bool) -> Result<TypeDecl, SparError> {
         let span = self.peek_span();
         self.advance(); // consume the 'type' ident
-        let legacy = self.at(&Token::LBracket);
-        if legacy {
-            self.advance();
+        if self.at(&Token::LBracket) {
+            return Err(
+                self.error("legacy `type [Name]` syntax was removed; write `type Name { ... };`")
+            );
         }
         let (name, name_span) = self.expect_ident()?;
         let type_parameters = self.parse_type_parameters()?;
-        if legacy {
-            self.expect(&Token::RBracket)?;
-        }
         self.expect(&Token::LBrace)?;
         let mut fields = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
@@ -1069,8 +1153,8 @@ impl Parser {
         })
     }
 
-    /// Parse a single type field: `name: Type;`, `name?: Type;`,
-    /// `name: OtherDeclaredType;`, or `name: section = { ... };`.
+    /// Parse a single type field: `name: Type;` or `name: OtherDeclaredType;`.
+    /// Nullable `?` fields and inline section fields are migration errors.
     fn parse_type_field(
         &mut self,
         type_parameters: &[TypeParameter],
@@ -1078,12 +1162,10 @@ impl Parser {
         let span = self.peek_span();
         let (name, _) = self.expect_ident()?;
 
-        let optional = if self.at(&Token::Question) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        if self.at(&Token::Question) {
+            return Err(self
+                .error("nullable `?` type fields were removed; use `Option<T> = none()` instead"));
+        }
 
         self.expect(&Token::Colon)?;
         let shape = self.parse_type_field_shape(type_parameters)?;
@@ -1096,7 +1178,6 @@ impl Parser {
         self.expect(&Token::Semicolon)?;
         Ok(TypeField {
             name,
-            optional,
             shape,
             default,
             span,
@@ -1108,15 +1189,9 @@ impl Parser {
         type_parameters: &[TypeParameter],
     ) -> Result<TypeFieldShape, SparError> {
         if self.at(&Token::TypeSection) {
-            self.advance(); // consume 'section'
-            self.expect(&Token::Eq)?;
-            self.expect(&Token::LBrace)?;
-            let mut nested = Vec::new();
-            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                nested.push(self.parse_type_field(type_parameters)?);
-            }
-            self.expect(&Token::RBrace)?;
-            Ok(TypeFieldShape::Section(nested))
+            return Err(self.error(
+                "the `section` type was removed; declare a named `type` and use that type here",
+            ));
         } else {
             let ty = mark_type_parameters(self.parse_type()?, type_parameters);
             Ok(match ty {
@@ -1130,41 +1205,36 @@ impl Parser {
         }
     }
 
-    fn parse_section(&mut self, exported: bool, private: bool) -> Result<TopLevelItem, SparError> {
+    fn parse_section(
+        &mut self,
+        _exported: bool,
+        _private: bool,
+    ) -> Result<TopLevelItem, SparError> {
+        Err(self
+            .error("legacy section declarations were removed; declare a named `struct` instead"))
+    }
+
+    fn parse_trait_decl(&mut self, exported: bool) -> Result<TraitDecl, SparError> {
         let span = self.peek_span();
-        self.expect(&Token::LBracket)?;
-
-        let (name, _) = self.expect_ident()?;
-
-        // Reject dot-separated paths (same as before)
-        if self.at(&Token::Dot) {
-            return Err(SparError::ParseError {
-                message: format!(
-                    "section names cannot contain '.': use the 'section' field type \
-                     to nest sections inside '[{}]{{ ... }};'",
-                    name
-                ),
-                span: self.peek_span(),
-            });
+        let (keyword, _) = self.expect_ident()?;
+        debug_assert_eq!(keyword, "trait");
+        let (name, name_span) = self.expect_ident()?;
+        if self.at(&Token::Lt) {
+            return Err(self.error("generic trait declarations require trait bounds and are not supported yet"));
         }
-
-        self.expect(&Token::RBracket)?;
-
-        // Check for a `-> TypeName` binding BEFORE the `{`
-        let type_binding = self.try_parse_type_binding()?;
-
-        let (items, end_line) = self.parse_regular_section_items()?;
-        Ok(TopLevelItem::Section(SectionDecl {
-            exported,
-            private,
-            canonical: false,
-            path: vec![name],
-            items,
-            type_binding,
-            span,
-            end_line,
-            attributes: Vec::new(),
-        }))
+        self.expect(&Token::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            if self.at(&Token::Private) {
+                return Err(self.error("trait requirements cannot be private"));
+            }
+            methods.push(self.parse_impl_method(SparType::Named("Self".into()), false, true)?);
+            self.expect(&Token::Semicolon)?;
+        }
+        let end_line = self.peek_span().line;
+        self.expect(&Token::RBrace)?;
+        self.expect(&Token::Semicolon)?;
+        Ok(TraitDecl { origin: None, origin_name: None, origin_package: false, name, name_span, exported, methods, span, end_line })
     }
 
     fn parse_impl_decl(&mut self) -> Result<ImplDecl, SparError> {
@@ -1173,7 +1243,16 @@ impl Parser {
         let type_parameters = self.parse_type_parameters()?;
         let previous_type_parameters =
             std::mem::replace(&mut self.active_type_parameters, type_parameters.clone());
-        let target = mark_type_parameters(self.parse_type()?, &type_parameters);
+        let first_type = mark_type_parameters(self.parse_type()?, &type_parameters);
+        let (trait_name, target) = if self.at(&Token::KwFor) {
+            self.advance();
+            let SparType::Named(name) = first_type else {
+                return Err(self.error("trait impl requires a named trait before `for`"));
+            };
+            (Some(name), mark_type_parameters(self.parse_type()?, &type_parameters))
+        } else {
+            (None, first_type)
+        };
         self.expect(&Token::LBrace)?;
         let mut methods = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
@@ -1183,7 +1262,7 @@ impl Parser {
             } else {
                 false
             };
-            methods.push(self.parse_impl_method(target.clone(), is_private)?);
+            methods.push(self.parse_impl_method(target.clone(), is_private, false)?);
             self.expect(&Token::Semicolon)?;
         }
         let end_line = self.peek_span().line;
@@ -1191,6 +1270,8 @@ impl Parser {
         self.expect(&Token::Semicolon)?;
         self.active_type_parameters = previous_type_parameters;
         Ok(ImplDecl {
+            origin: None,
+            trait_name,
             target,
             type_parameters,
             methods,
@@ -1203,6 +1284,7 @@ impl Parser {
         &mut self,
         target: SparType,
         is_private: bool,
+        signature_only: bool,
     ) -> Result<ImplMethodDecl, SparError> {
         let span = self.peek_span();
         let is_async = if self.at(&Token::KwAsync) {
@@ -1211,9 +1293,10 @@ impl Parser {
         } else {
             false
         };
-        self.expect(&Token::KwFunction)?;
+        self.expect_function_keyword()?;
         let (name, name_span) = self.expect_ident()?;
-        let type_parameters = self.parse_type_parameters()?;
+        let mut type_parameters = self.active_type_parameters.clone();
+        type_parameters.extend(self.parse_type_parameters()?);
         let previous_type_parameters =
             std::mem::replace(&mut self.active_type_parameters, type_parameters.clone());
         self.expect(&Token::LParen)?;
@@ -1286,26 +1369,38 @@ impl Parser {
         self.expect(&Token::Arrow)?;
         let ret_span = self.peek_span();
         let ret = mark_type_parameters(self.parse_function_return_type()?, &type_parameters);
-        self.expect(&Token::LBrace)?;
-        let mut stmts = Vec::new();
-        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-            stmts.push(self.parse_func_stmt()?);
-        }
-        let body_span = self.peek_span();
-        self.expect(&Token::RBrace)?;
+        let body = if signature_only {
+            if self.at(&Token::LBrace) {
+                return Err(self.error("default trait method bodies are not supported yet; declare the body in an impl"));
+            }
+            FunctionBody {
+                stmts: Vec::new(),
+                span: ret_span.clone(),
+            }
+        } else {
+            self.expect(&Token::LBrace)?;
+            let mut stmts = Vec::new();
+            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+                stmts.push(self.parse_func_stmt()?);
+            }
+            let body_span = self.peek_span();
+            self.expect(&Token::RBrace)?;
+            FunctionBody {
+                stmts,
+                span: body_span,
+            }
+        };
         self.active_type_parameters = previous_type_parameters;
         Ok(ImplMethodDecl {
             function: FunctionDecl {
                 name,
                 name_span,
+                attributes: Vec::new(),
                 type_parameters,
                 params,
                 ret,
                 ret_span,
-                body: FunctionBody {
-                    stmts,
-                    span: body_span,
-                },
+                body,
                 is_async,
                 is_private,
                 trusted_native: false,
@@ -1319,28 +1414,53 @@ impl Parser {
         let span = self.peek_span();
         self.expect(&Token::KwStruct)?;
         let (name, _) = self.expect_ident()?;
-        if self.at(&Token::Lt) {
-            return Err(self.error(
-                "structs are concrete values and cannot declare type parameters; \
-                 declare a generic `type` and instantiate it from the struct",
-            ));
+        let type_parameters = self.parse_type_parameters()?;
+        if self.at(&Token::Colon) {
+            return Err(self.error("struct type bindings were removed; declare typed fields and construct a value with `Name(field: value)`"));
         }
-        let type_binding = if self.at(&Token::Colon) {
-            self.advance();
-            let type_span = self.peek_span();
-            Some(TypeBinding {
-                ty: self.parse_type()?,
-                span: type_span,
-            })
-        } else {
-            None
-        };
-        let (items, end_line) = self.parse_regular_section_items()?;
-        Ok(TopLevelItem::Section(SectionDecl {
+        let previous_type_parameters =
+            std::mem::replace(&mut self.active_type_parameters, type_parameters.clone());
+        self.expect(&Token::LBrace)?;
+        let mut items = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            if self.at(&Token::HashBracket) {
+                return Err(
+                    self.error("attribute `#[...]` is only valid on top-level structs and vars")
+                );
+            }
+            let field = self.parse_type_field(&type_parameters)?;
+            let ty = match field.shape {
+                TypeFieldShape::Primitive(ty) => ty,
+                TypeFieldShape::Named(name) => SparType::Named(name),
+                TypeFieldShape::TypeParameter(name) => SparType::TypeParameter(name),
+                TypeFieldShape::Applied { name, arguments } => {
+                    SparType::Applied { name, arguments }
+                }
+                TypeFieldShape::InlineRecord(_) => {
+                    unreachable!("source struct fields have explicit types")
+                }
+            };
+            items.push(ObjectItem::Field(FieldDecl {
+                name: field.name,
+                ty: Some(ty),
+                value: field.default.map(FieldValue::Expr),
+                end_line: self.prev_line(),
+                span: field.span,
+            }));
+        }
+        self.expect(&Token::RBrace)?;
+        let end_line = self.prev_line();
+        self.expect(&Token::Semicolon)?;
+        self.active_type_parameters = previous_type_parameters;
+        let type_binding = None;
+        Ok(TopLevelItem::Struct(StructDecl {
+            origin_private: false,
+            origin: None,
+            origin_package: false,
+            type_parameters,
             exported,
             private,
-            canonical: true,
-            path: vec![name],
+            name,
             items,
             type_binding,
             span,
@@ -1367,7 +1487,7 @@ impl Parser {
 
     /// Parse a regular section body: `{ ...fields/spreads... };`, including
     /// the trailing `;`.
-    fn parse_regular_section_items(&mut self) -> Result<(Vec<SectionItem>, u32), SparError> {
+    fn parse_regular_section_items(&mut self) -> Result<(Vec<ObjectItem>, u32), SparError> {
         self.expect(&Token::LBrace)?;
         let mut items = Vec::new();
         loop {
@@ -1408,7 +1528,22 @@ impl Parser {
         loop {
             let span = self.peek_span();
             let (name, _) = self.expect_ident()?;
-            parameters.push(TypeParameter { name, span });
+            let mut bounds = Vec::new();
+            if self.at(&Token::Colon) {
+                self.advance();
+                loop {
+                    let (mut bound, _) = self.expect_ident()?;
+                    while self.at(&Token::ColonColon) {
+                        self.advance();
+                        bound.push_str("::");
+                        bound.push_str(&self.expect_ident()?.0);
+                    }
+                    bounds.push(bound);
+                    if !self.at(&Token::Plus) { break; }
+                    self.advance();
+                }
+            }
+            parameters.push(TypeParameter { name, bounds, span });
             if !self.at(&Token::Comma) {
                 break;
             }
@@ -1459,6 +1594,26 @@ impl Parser {
         }
     }
 
+    /// Parses a native ABI descriptor type, which retains `str` for existing
+    /// version-1 modules even though Spar source requires `string`.
+    pub(crate) fn parse_type_text(text: &str) -> Result<SparType, SparError> {
+        let mut tokens = crate::Lexer::new(text).tokenize()?;
+        for token in &mut tokens {
+            if matches!(&token.token, Token::Ident(name) if name == "str") {
+                token.token = Token::TypeStr;
+            }
+        }
+        let mut parser = Parser::new(tokens);
+        let ty = parser.parse_type()?;
+        if !parser.at(&Token::Eof) {
+            return Err(parser.error(format!(
+                "unexpected {} after type",
+                parser.peek().human_name()
+            )));
+        }
+        Ok(ty)
+    }
+
     fn parse_type(&mut self) -> Result<SparType, SparError> {
         if self.at(&Token::KwFn) {
             return self.parse_callable_type();
@@ -1466,13 +1621,33 @@ impl Parser {
         if self.at(&Token::LBracket) {
             self.advance();
             let inner = self.parse_type()?;
-            if inner == SparType::Section {
-                return Err(self.error("'[section]' is not a valid type — 'section' cannot be used as a list element type"));
-            }
             self.expect(&Token::RBracket)?;
             return Ok(SparType::List(Box::new(inner)));
         }
+        if self.at(&Token::LParen) {
+            return self.parse_tuple_type();
+        }
         self.parse_scalar_type()
+    }
+
+    /// `(int, str)` — two or more element types.
+    fn parse_tuple_type(&mut self) -> Result<SparType, SparError> {
+        self.expect(&Token::LParen)?;
+        let mut elements = vec![self.parse_type()?];
+        while self.at(&Token::Comma) {
+            self.advance();
+            if self.at(&Token::RParen) {
+                break;
+            }
+            elements.push(self.parse_type()?);
+        }
+        self.expect(&Token::RParen)?;
+        if elements.len() < 2 {
+            return Err(
+                self.error("a tuple type needs at least two element types, e.g. `(int, str)`")
+            );
+        }
+        Ok(SparType::Tuple(elements))
     }
 
     fn parse_callable_type(&mut self) -> Result<SparType, SparError> {
@@ -1480,7 +1655,19 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut params = Vec::new();
         while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
-            params.push(self.parse_type()?);
+            let index = params.len();
+            let (name, ty) = if matches!(self.peek(), Token::Ident(_))
+                && self.tokens.get(self.pos + 1).map(|token| &token.token) == Some(&Token::Colon)
+            {
+                let (name, _) = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                (name, self.parse_type()?)
+            } else {
+                // Compatibility window for the historical `fn(int) -> int`
+                // spelling. The canonical formatter always emits a name.
+                (format!("arg{index}"), self.parse_type()?)
+            };
+            params.push(CallableParamType { name, ty });
             if self.at(&Token::Comma) {
                 self.advance();
                 if self.at(&Token::RParen) {
@@ -1503,14 +1690,30 @@ impl Parser {
     }
 
     fn parse_scalar_type(&mut self) -> Result<SparType, SparError> {
-        if matches!(
-            self.peek(),
-            Token::Ident(_) | Token::KwCommand | Token::KwExec
-        ) {
+        if matches!(self.peek(), Token::Ident(_) | Token::KwExec) {
             // Native-shell words are contextual here too: a user-declared
             // type named `command` or `exec` remains referenceable outside
             // the actual native-shell construct positions.
-            let (name, _) = self.expect_ident()?;
+            let (mut name, _) = self.expect_ident()?;
+            while self.at(&Token::ColonColon) {
+                self.advance();
+                name.push_str("::");
+                name.push_str(&self.expect_ident()?.0);
+            }
+            if name == "shell" {
+                return Err(self.error(
+                    "the `shell` type is internal; use `ShellResult<T, E>` for functions that run commands, or prefix a single command with `~`",
+                ));
+            }
+            if name == "str" {
+                return Err(self.error("`str` is no longer a source type; use `string`"));
+            }
+            if name == "Any" {
+                if self.at(&Token::Lt) {
+                    return Err(self.error("Any does not accept type arguments"));
+                }
+                return Ok(SparType::Any);
+            }
             if self.at(&Token::Lt) {
                 let arguments = self.parse_type_arguments_required()?;
                 if name == "List" {
@@ -1533,11 +1736,17 @@ impl Parser {
         let ty = match self.peek() {
             Token::TypeStr     => SparType::Str,
             Token::TypeInt     => SparType::Int,
+            Token::TypeUInt    => SparType::UInt,
+            Token::TypeFixed(kind) => SparType::Fixed(*kind),
             Token::TypeFloat   => SparType::Float,
             Token::TypeBool    => SparType::Bool,
-            Token::TypeSection => SparType::Section,
+            Token::TypeSection => {
+                return Err(self.error(
+                    "the `section` type was removed; use a named type, `Record`, or `Map<K, V>`",
+                ));
+            }
             Token::TypeShell   => SparType::Shell,
-            _ => return Err(self.error(format!("expected a type ('str', 'int', 'float', 'bool', 'section', 'shell', or a declared type name), found {}", self.peek().human_name()))),
+            _ => return Err(self.error(format!("expected a type ('string', 'int', 'float', 'bool', 'shell', or a declared type name), found {}", self.peek().human_name()))),
         };
         self.advance();
         Ok(ty)
@@ -1663,6 +1872,7 @@ impl Parser {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
                 Token::Slash => BinOp::Div,
+                Token::Percent => BinOp::Rem,
                 _ => break,
             };
             self.advance();
@@ -1700,6 +1910,10 @@ impl Parser {
         if self.at(&Token::Minus) {
             let span = self.peek_span();
             self.advance();
+            if self.at(&Token::I64MinMagnitude) {
+                self.advance();
+                return Ok(Expr::Literal(Literal::Int(i64::MIN)));
+            }
             let operand = self.parse_unary()?;
             return Ok(Expr::Unary {
                 op: UnOp::Neg,
@@ -1716,6 +1930,31 @@ impl Parser {
                 let st = self.advance().clone();
                 if let Token::IntLit(n) = st.token {
                     Ok(Expr::Literal(Literal::Int(n)))
+                } else {
+                    unreachable!()
+                }
+            }
+            Token::I64MinMagnitude => Err(self.error("positive i64 literal is out of range; use a leading `-` for i64::MIN")),
+            Token::UIntLit(_) => {
+                let st = self.advance().clone();
+                if let Token::UIntLit(n) = st.token {
+                    Ok(Expr::Literal(Literal::UInt(n)))
+                } else {
+                    unreachable!()
+                }
+            }
+            Token::FixedIntLit(_, _) => {
+                let st = self.advance().clone();
+                if let Token::FixedIntLit(kind, value) = st.token {
+                    Ok(Expr::Literal(Literal::FixedInt(kind, value)))
+                } else {
+                    unreachable!()
+                }
+            }
+            Token::FixedFloatLit(_) => {
+                let st = self.advance().clone();
+                if let Token::FixedFloatLit(value) = st.token {
+                    Ok(Expr::Literal(Literal::FixedFloat(value)))
                 } else {
                     unreachable!()
                 }
@@ -1740,15 +1979,38 @@ impl Parser {
                 let s = self.parse_interp_string()?;
                 Ok(Expr::String(s))
             }
-            Token::KwFn => self.parse_closure_expr(),
+            Token::Pipe | Token::OrOr => self.parse_pipe_closure_expr(),
+            Token::KwFn => self.parse_legacy_closure_expr(),
+            Token::KwMatch => self.parse_match_expr(),
             Token::LBracket => self.parse_list_literal(),
             Token::LBrace => self.parse_object_literal(),
             Token::LParen => {
                 let span = self.peek_span();
                 self.advance();
                 let inner = self.parse_expr()?;
-                self.expect(&Token::RParen)?;
-                Ok(Expr::Grouped(Box::new(inner), span))
+                if self.at(&Token::Comma) {
+                    let mut elements = vec![inner];
+                    while self.at(&Token::Comma) {
+                        self.advance();
+                        if self.at(&Token::RParen) {
+                            break;
+                        }
+                        elements.push(self.parse_expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    if elements.len() < 2 {
+                        return Err(SparError::ParseError {
+                            message:
+                                "single-element tuples are not supported; use the value itself"
+                                    .into(),
+                            span,
+                        });
+                    }
+                    Ok(Expr::Tuple(elements, span))
+                } else {
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Grouped(Box::new(inner), span))
+                }
             }
             Token::Ident(_) | Token::TypeShell => self.parse_namespace_ref_or_fn_call(),
             Token::TypeStr => {
@@ -1760,6 +2022,17 @@ impl Parser {
                 let span = self.peek_span();
                 self.advance();
                 self.parse_fn_call("int".to_string(), span)
+            }
+            Token::TypeUInt => {
+                let span = self.peek_span();
+                self.advance();
+                self.parse_fn_call("u64".to_string(), span)
+            }
+            Token::TypeFixed(kind) => {
+                let name = kind.name().to_string();
+                let span = self.peek_span();
+                self.advance();
+                self.parse_fn_call(name, span)
             }
             Token::TypeFloat => {
                 let span = self.peek_span();
@@ -1774,7 +2047,7 @@ impl Parser {
             Token::ShellBlockStart | Token::ShellForeignBlockStart(_) => {
                 self.parse_mixed_shell_block()
             }
-            Token::KwCommand
+            Token::ShellMarker
                 if matches!(
                     self.tokens.get(self.pos + 1).map(|token| &token.token),
                     Some(Token::ShellWord(_)) | Some(Token::ShellLiteralWord(_))
@@ -1802,7 +2075,15 @@ impl Parser {
                 }
                 Ok(Expr::ExecShell(shell))
             }
-            Token::KwCommand | Token::KwExec => self.parse_namespace_ref_or_fn_call(),
+            Token::KwExec => {
+                if matches!(self.tokens.get(self.pos + 1).map(|t| &t.token), Some(Token::Ident(n)) if n == "shell")
+                {
+                    return Err(self.error(
+                        "the `shell` type is internal; use `ShellResult<T, E>` for functions that run commands, or prefix a single command with `~`",
+                    ));
+                }
+                self.parse_namespace_ref_or_fn_call()
+            }
             Token::CommandSubStart => {
                 let (shell, consumed) = parse_command_substitution(&self.tokens[self.pos..])?;
                 self.pos += consumed;
@@ -1831,23 +2112,49 @@ impl Parser {
             } else {
                 let span = self.peek_span();
                 self.advance(); // consume '.'
+                if let Token::IntLit(index) = self.peek().clone() {
+                    let index_span = self.peek_span();
+                    self.advance();
+                    expr = Expr::TupleField {
+                        base: Box::new(expr),
+                        index: index as usize,
+                        index_span,
+                        span,
+                    };
+                    continue;
+                }
+                if matches!(self.peek(), Token::FloatLit(_)) {
+                    return Err(self.error(
+                        "nested tuple access like `t.0.1` lexes as a float; write `(t.0).1`",
+                    ));
+                }
                 let (field, field_span) = self.expect_ident()?;
+                let type_arguments = self.try_parse_call_type_arguments()?.unwrap_or_default();
                 if self.at(&Token::LParen) {
                     self.advance();
-                    let mut args = Vec::new();
-                    while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
-                        args.push(self.parse_expr()?);
-                        if self.at(&Token::Comma) {
-                            self.advance();
-                        } else {
-                            break;
+                    let args = self.parse_named_call_args()?;
+                    self.expect(&Token::RParen)?;
+                    let mut span = span;
+                    span.end = self.tokens[self.pos - 1].span.end;
+                    if let Expr::NamespaceRef(reference) = &expr {
+                        if reference.segments.len() == 1
+                            && self.whole_import_names.contains(&reference.segments[0])
+                        {
+                            expr = Expr::Call {
+                                name: format!("{}::{field}", reference.segments[0]),
+                                name_span: field_span,
+                                type_arguments,
+                                args,
+                                span,
+                            };
+                            continue;
                         }
                     }
-                    self.expect(&Token::RParen)?;
                     expr = Expr::MethodCall {
                         receiver: Box::new(expr),
                         method: field,
                         method_span: field_span,
+                        type_arguments,
                         args,
                         span,
                     };
@@ -1865,7 +2172,72 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_closure_expr(&mut self) -> Result<Expr, SparError> {
+    fn parse_pipe_closure_expr(&mut self) -> Result<Expr, SparError> {
+        let span = self.peek_span();
+        let mut params = Vec::new();
+
+        if self.at(&Token::OrOr) {
+            self.advance();
+        } else {
+            self.expect(&Token::Pipe)?;
+            while !self.at(&Token::Pipe) && !self.at(&Token::Eof) {
+                let param_span = self.peek_span();
+                let (name, _) = self.expect_ident()?;
+                let ty = if self.at(&Token::Colon) {
+                    self.advance();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                params.push(ClosureParam {
+                    name,
+                    ty,
+                    span: param_span,
+                });
+                if self.at(&Token::Comma) {
+                    self.advance();
+                } else if !self.at(&Token::Pipe) {
+                    return Err(self.error(format!(
+                        "expected ',' or '|' in closure parameter list, found {}",
+                        self.peek().human_name()
+                    )));
+                }
+            }
+            self.expect(&Token::Pipe)?;
+        }
+
+        let return_type = if self.at(&Token::Arrow) {
+            self.advance();
+            Some(self.parse_function_return_type()?)
+        } else {
+            None
+        };
+
+        let body = if self.at(&Token::LBrace) {
+            self.advance();
+            let mut stmts = Vec::new();
+            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+                stmts.push(self.parse_func_stmt()?);
+            }
+            let body_span = self.peek_span();
+            self.expect(&Token::RBrace)?;
+            ClosureBody::Block(FunctionBody {
+                stmts,
+                span: body_span,
+            })
+        } else {
+            ClosureBody::Expr(Box::new(self.parse_fallback_expr()?))
+        };
+
+        Ok(Expr::Closure {
+            params,
+            return_type,
+            body,
+            span,
+        })
+    }
+
+    fn parse_legacy_closure_expr(&mut self) -> Result<Expr, SparError> {
         let span = self.peek_span();
         self.expect(&Token::KwFn)?;
         self.expect(&Token::LParen)?;
@@ -1951,12 +2323,17 @@ impl Parser {
         let end = self.expect(&Token::ShellBlockEnd)?.span;
         let all_commands = statements.iter().all(|statement| {
             matches!(statement, Statement::Expression(Expr::Shell(shell), _)
-                if shell.statements.is_empty()
-                    && !shell.steps.iter().any(|(_, step)| match step {
-                        ShellStep::Command(command) => command.background,
-                        ShellStep::Pipeline(commands) => commands.last().is_some_and(|command| command.background),
-                        ShellStep::MixedPipeline(_) => false,
-                    }))
+            if shell.statements.is_empty()
+                && !shell.steps.iter().any(|(_, step)| match step {
+                    ShellStep::Command(command) => {
+                        command.background || command_references_last_status(command)
+                    }
+                    ShellStep::Pipeline(commands) => {
+                        commands.last().is_some_and(|command| command.background)
+                            || commands.iter().any(command_references_last_status)
+                    }
+                    ShellStep::MixedPipeline(_) => false,
+                }))
         });
         let steps = if all_commands {
             let mut flattened = Vec::new();
@@ -1978,9 +2355,10 @@ impl Parser {
         Ok(Expr::Shell(ShellExpr {
             statements,
             steps,
-            span: Span::new(start.start, end.end, start.line, start.col),
+            span: Span::new(start.start, end.end, start.line, start.col).with_file(start.file),
             foreign_shell,
             end_line: end.line,
+            run_now: false,
         }))
     }
 
@@ -2014,7 +2392,7 @@ impl Parser {
         let close = self.expect(&Token::RBrace)?.span.clone();
         // Cover the whole `{ ... }` so the formatter can tell which comments
         // sit inside it.
-        let span = Span::new(open.start, close.end, open.line, open.col);
+        let span = Span::new(open.start, close.end, open.line, open.col).with_file(open.file);
         Ok(Expr::Object(items, span))
     }
 
@@ -2023,29 +2401,26 @@ impl Parser {
     /// contextual identifier `shell`; it must not be reinterpreted as a
     /// declaration of type `shell`. Typed section fields continue to use
     /// `parse_field_decl`.
-    fn parse_object_item(&mut self) -> Result<SectionItem, SparError> {
+    fn parse_object_item(&mut self) -> Result<ObjectItem, SparError> {
         if self.at(&Token::DotDotDot) {
-            return Ok(SectionItem::Spread(self.parse_spread()?));
+            return Ok(ObjectItem::Spread(self.parse_spread()?));
         }
 
         let span = self.peek_span();
-        let (name, _) = self.expect_ident()?;
-        self.expect(&Token::Colon)?;
-        let value = if self.at(&Token::LBrace) {
-            self.expect(&Token::LBrace)?;
-            let mut items = Vec::new();
-            while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                items.push(self.parse_object_item()?);
+        let name = if self.at(&Token::StringStart) {
+            let string = self.parse_interp_string()?;
+            match string.parts.as_slice() {
+                [StringPart::Literal(name)] => name.clone(),
+                _ => return Err(self.error("object keys cannot contain interpolation")),
             }
-            self.expect(&Token::RBrace)?;
-            FieldValue::Nested(items)
         } else {
-            FieldValue::Expr(self.parse_expr()?)
+            self.expect_ident()?.0
         };
+        self.expect(&Token::Colon)?;
+        let value = FieldValue::Expr(self.parse_expr()?);
         self.expect(&Token::Semicolon)?;
-        Ok(SectionItem::Field(FieldDecl {
+        Ok(ObjectItem::Field(FieldDecl {
             name,
-            optional: false,
             ty: None,
             value: Some(value),
             span,
@@ -2093,16 +2468,21 @@ impl Parser {
         let span = self.peek_span();
         let (name, name_span) = self.expect_ident()?;
 
+        if name == "shell" && !self.in_block_head && self.at(&Token::LBrace) {
+            return Err(self.error(
+                "the `shell` type is internal; use `ShellResult<T, E>` for functions that run commands, or prefix a single command with `~`",
+            ));
+        }
+
         if let Some(type_arguments) = self.try_parse_call_type_arguments()? {
             return self.parse_user_call(name, name_span, type_arguments);
         }
 
         if self.at(&Token::LParen) {
-            if name == "env" || name == "str" || !self.call_uses_named_arguments() {
+            if matches!(name.as_str(), "env" | "str" | "int" | "float" | "bool") {
                 return self.parse_fn_call(name, span);
-            } else {
-                return self.parse_user_call(name, name_span, Vec::new());
             }
+            return self.parse_user_call(name, name_span, Vec::new());
         }
 
         let mut segments = vec![name];
@@ -2130,40 +2510,29 @@ impl Parser {
             (Some(first), Some(second))
                 if matches!(
                     first.token,
-                    Token::Ident(_) | Token::KwCommand | Token::KwExec | Token::TypeShell
+                    Token::Ident(_) | Token::KwExec | Token::TypeShell
                 ) && second.token == Token::Colon
         )
     }
 
-    fn parse_fn_call(&mut self, name: String, span: Span) -> Result<Expr, SparError> {
+    fn parse_fn_call(&mut self, name: String, mut span: Span) -> Result<Expr, SparError> {
         self.expect(&Token::LParen)?;
-
-        let mut args = Vec::new();
-        if !self.at(&Token::RParen) {
-            args.push(self.parse_expr()?);
-            while self.at(&Token::Comma) {
-                self.advance();
-                if self.at(&Token::RParen) {
-                    break;
-                }
-                args.push(self.parse_expr()?);
-            }
-        }
-
+        let args = self.parse_named_call_args()?;
         self.expect(&Token::RParen)?;
+        span.end = self.tokens[self.pos - 1].span.end;
         Ok(Expr::FnCall(FnCall { name, args, span }))
     }
 
-    fn parse_user_call(
-        &mut self,
-        name: String,
-        name_span: Span,
-        type_arguments: Vec<SparType>,
-    ) -> Result<Expr, SparError> {
-        let span = name_span.clone();
-        self.expect(&Token::LParen)?;
+    fn parse_named_call_args(&mut self) -> Result<Vec<CallArg>, SparError> {
         let mut args = Vec::new();
         while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
+            if !self.at_ident()
+                || self.tokens.get(self.pos + 1).map(|token| &token.token) != Some(&Token::Colon)
+            {
+                return Err(self.error(
+                    "positional arguments were removed; pass arguments by name, for example `value: ...`",
+                ));
+            }
             let param_name_span = self.peek_span();
             let (param_name, _) = self.expect_ident()?;
             self.expect(&Token::Colon)?;
@@ -2176,9 +2545,27 @@ impl Parser {
             });
             if self.at(&Token::Comma) {
                 self.advance();
+                if self.at(&Token::RParen) {
+                    break;
+                }
+            } else if !self.at(&Token::RParen) {
+                return Err(self.error("expected ',' or ')' after named argument"));
             }
         }
+        Ok(args)
+    }
+
+    fn parse_user_call(
+        &mut self,
+        name: String,
+        name_span: Span,
+        type_arguments: Vec<SparType>,
+    ) -> Result<Expr, SparError> {
+        let mut span = name_span.clone();
+        self.expect(&Token::LParen)?;
+        let args = self.parse_named_call_args()?;
         self.expect(&Token::RParen)?;
+        span.end = self.tokens[self.pos - 1].span.end;
         Ok(Expr::Call {
             name,
             name_span,
@@ -2193,7 +2580,7 @@ impl Parser {
         self.expect(&Token::KwFor)?;
         let (var_name, var_name_span) = self.expect_ident()?;
         self.expect(&Token::KwIn)?;
-        let source = self.parse_expr()?;
+        let source = self.parse_block_head_expr()?;
         self.expect(&Token::LBrace)?;
         let body = self.parse_expr()?;
         self.expect(&Token::RBrace)?;
@@ -2206,6 +2593,15 @@ impl Parser {
         })
     }
 
+    fn expect_function_keyword(&mut self) -> Result<(), SparError> {
+        if self.at(&Token::KwFn) || self.at(&Token::KwFunction) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.error(format!("expected 'fn', found {}", self.peek().human_name())))
+        }
+    }
+
     fn parse_function_decl(
         &mut self,
         is_private: bool,
@@ -2215,7 +2611,7 @@ impl Parser {
         if is_async {
             self.expect(&Token::KwAsync)?;
         }
-        self.expect(&Token::KwFunction)?;
+        self.expect_function_keyword()?;
         let (name, name_span) = self.expect_ident()?;
         let type_parameters = self.parse_type_parameters()?;
         let previous_type_parameters =
@@ -2265,6 +2661,7 @@ impl Parser {
         Ok(FunctionDecl {
             name,
             name_span,
+            attributes: Vec::new(),
             type_parameters,
             params,
             ret,
@@ -2299,7 +2696,11 @@ impl Parser {
         let (name, name_span) = self.expect_ident()?;
         self.expect(&Token::LBrace)?;
         let mut functions = Vec::new();
-        while self.at(&Token::KwFunction) || self.at(&Token::KwAsync) || self.at(&Token::Private) {
+        while self.at(&Token::KwFunction)
+            || self.at(&Token::KwFn)
+            || self.at(&Token::KwAsync)
+            || self.at(&Token::Private)
+        {
             if self.at(&Token::Private) {
                 self.advance();
                 let is_async = self.at(&Token::KwAsync);
@@ -2363,36 +2764,17 @@ impl Parser {
         if self.at(&Token::KwFor) {
             return self.parse_for_stmt();
         }
+        if self.at(&Token::KwWhile) || self.at(&Token::KwLoop) {
+            return self.parse_while_stmt();
+        }
         if self.at(&Token::KwReturn) {
             let start_span = self.peek_span();
             self.advance(); // consume 'return'
             let ret_value = if self.at(&Token::Semicolon) {
                 ReturnValue::Void
-            } else if self.at(&Token::LBrace) {
-                self.advance(); // consume '{'
-                let mut fields = Vec::new();
-                while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
-                    let field_span = self.peek_span();
-                    let (field_name, _) = self.expect_ident()?;
-                    self.expect(&Token::Colon)?;
-                    let (ty, value) = if self.at_type_start() {
-                        let ty = self.parse_type()?;
-                        self.expect(&Token::Eq)?;
-                        (Some(ty), self.parse_expr()?)
-                    } else {
-                        (None, self.parse_expr()?)
-                    };
-                    self.expect(&Token::Semicolon)?;
-                    fields.push(ReturnField {
-                        name: field_name,
-                        ty,
-                        value,
-                        span: field_span,
-                    });
-                }
-                self.expect(&Token::RBrace)?;
-                ReturnValue::SectionBlock(fields)
             } else {
+                // Object returns are ordinary expressions. There is no
+                // section-specific return grammar anymore.
                 ReturnValue::Expr(self.parse_expr()?)
             };
             self.expect(&Token::Semicolon)?;
@@ -2410,7 +2792,15 @@ impl Parser {
             self.expect(&Token::Semicolon)?;
             return Ok(FuncStmt::Continue(span));
         }
-        if self.at(&Token::Var) {
+        if self.at(&Token::Var)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| token.token == Token::LParen)
+        {
+            return self.parse_tuple_binding();
+        }
+        if self.at(&Token::Var) || self.at(&Token::KwConst) {
             return Ok(FuncStmt::LocalVar(self.parse_local_var_decl()?));
         }
 
@@ -2481,6 +2871,7 @@ impl Parser {
         }
 
         let span = self.peek_span();
+        let stmt_start = self.pos;
         let expression = self.parse_expr()?;
         if !matches!(
             expression,
@@ -2491,13 +2882,83 @@ impl Parser {
                 | Expr::ExecShell(_)
                 | Expr::StructuredPipe { .. }
         ) {
-            return Err(SparError::ParseError {
-                message: "only function calls may be used as expression statements".into(),
-                span,
-            });
+            let mut message =
+                "only function calls may be used as expression statements".to_string();
+            if self.looks_like_command(stmt_start) {
+                let removed_keyword = matches!(
+                    self.tokens.get(stmt_start).map(|t| &t.token),
+                    Some(Token::Ident(name)) if name == "command"
+                );
+                let text_start = if removed_keyword {
+                    stmt_start + 1
+                } else {
+                    stmt_start
+                };
+                let shown = self
+                    .exact_command_text(text_start)
+                    .unwrap_or_else(|| "<command>".into());
+                if removed_keyword {
+                    message = format!(
+                        "the `command` keyword was removed; write `~ {shown}` to run a shell command, or move shell-heavy code into a function returning `ShellResult<T, E>`"
+                    );
+                } else {
+                    message.push_str(&format!(
+                        "; if you meant to run a shell command here, write `~ {shown}`, or move shell-heavy code into a function returning `ShellResult<T, E>`"
+                    ));
+                }
+            }
+            return Err(SparError::ParseError { message, span });
         }
         self.expect(&Token::Semicolon)?;
         Ok(FuncStmt::Expression(expression, span))
+    }
+
+    /// True when the statement starting at token `start` reads like a shell
+    /// command (`echo hi`, `ls -la`, `cat /etc/hosts`).
+    fn looks_like_command(&self, start: usize) -> bool {
+        let Some(first) = self.tokens.get(start) else {
+            return false;
+        };
+        if !matches!(first.token, Token::Ident(_)) {
+            return false;
+        }
+        let Some(second) = self.tokens.get(start + 1) else {
+            return false;
+        };
+        match &second.token {
+            Token::Ident(_) | Token::IntLit(_) | Token::FloatLit(_) | Token::StringStart => true,
+            // `ls -la`, `cat /etc`: space before the sign, none after it.
+            Token::Minus | Token::Slash => self.tokens.get(start + 2).is_some_and(|after| {
+                second.span.start > first.span.end && second.span.end == after.span.start
+            }),
+            _ => false,
+        }
+    }
+
+    /// The statement's text rebuilt from tokens, only when the rebuild is
+    /// provably the user's text: identifiers, `-`, `/`, `.` up to the `;`.
+    /// Anything else (strings, numbers, `=`, globs) yields None.
+    fn exact_command_text(&self, start: usize) -> Option<String> {
+        let mut text = String::new();
+        let mut prev_end: Option<usize> = None;
+        for st in &self.tokens[start..] {
+            let piece = match &st.token {
+                Token::Semicolon => return Some(text),
+                Token::Ident(name) => name.as_str(),
+                Token::Minus => "-",
+                Token::Slash => "/",
+                Token::Dot => ".",
+                _ => return None,
+            };
+            if let Some(end) = prev_end {
+                if st.span.start > end {
+                    text.push(' ');
+                }
+            }
+            text.push_str(piece);
+            prev_end = Some(st.span.end);
+        }
+        None
     }
 
     fn parse_try_stmt(&mut self) -> Result<FuncStmt, SparError> {
@@ -2532,6 +2993,29 @@ impl Parser {
         }))
     }
 
+    fn parse_while_stmt(&mut self) -> Result<FuncStmt, SparError> {
+        let span = self.peek_span();
+        let condition = if self.at(&Token::KwLoop) {
+            self.advance();
+            None
+        } else {
+            self.expect(&Token::KwWhile)?;
+            Some(self.parse_block_head_expr()?)
+        };
+        self.expect(&Token::LBrace)?;
+        let mut body = Vec::new();
+        while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
+            body.push(self.parse_func_stmt()?);
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(FuncStmt::While(WhileStmt {
+            condition,
+            body,
+            span,
+            end_line: self.prev_line(),
+        }))
+    }
+
     fn parse_for_stmt(&mut self) -> Result<FuncStmt, SparError> {
         let span = self.peek_span();
         self.expect(&Token::KwFor)?;
@@ -2561,7 +3045,7 @@ impl Parser {
             }
         };
         self.expect(&Token::KwIn)?;
-        let iterable = self.parse_expr()?;
+        let iterable = self.parse_block_head_expr()?;
         self.expect(&Token::LBrace)?;
         let mut body = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
@@ -2577,10 +3061,60 @@ impl Parser {
         }))
     }
 
-    fn parse_local_var_decl(&mut self) -> Result<LocalVarDecl, SparError> {
+    fn parse_tuple_binding(&mut self) -> Result<FuncStmt, SparError> {
         let span = self.peek_span();
         self.expect(&Token::Var)?;
+        self.expect(&Token::LParen)?;
+        let mut names = vec![self.expect_ident()?];
+        while self.at(&Token::Comma) {
+            self.advance();
+            if self.at(&Token::RParen) {
+                break;
+            }
+            names.push(self.expect_ident()?);
+        }
+        self.expect(&Token::RParen)?;
+        if names.len() < 2 {
+            return Err(self.error("tuple binding needs at least two names"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (name, name_span) in &names {
+            if !seen.insert(name) {
+                return Err(SparError::ParseError {
+                    message: format!("duplicate tuple binding `{name}`"),
+                    span: name_span.clone(),
+                });
+            }
+        }
+        let ty = if self.at(&Token::Colon) {
+            self.advance();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&Token::Eq)?;
+        let value = self.parse_expr()?;
+        self.expect(&Token::Semicolon)?;
+        Ok(FuncStmt::TupleBinding {
+            names,
+            ty,
+            value,
+            span,
+        })
+    }
+
+    fn parse_local_var_decl(&mut self) -> Result<LocalVarDecl, SparError> {
+        let span = self.peek_span();
+        let is_const = self.at(&Token::KwConst);
+        if is_const {
+            self.advance();
+        } else {
+            self.expect(&Token::Var)?;
+        }
         let mutable = if self.at(&Token::KwMut) {
+            if is_const {
+                return Err(self.error("`const` bindings cannot be `mut`"));
+            }
             self.advance();
             true
         } else {
@@ -2599,6 +3133,7 @@ impl Parser {
         Ok(LocalVarDecl {
             name,
             mutable,
+            is_const,
             ty,
             value,
             span,
@@ -2608,7 +3143,7 @@ impl Parser {
     fn parse_if_stmt(&mut self) -> Result<IfStmt, SparError> {
         let span = self.peek_span();
         self.expect(&Token::KwIf)?;
-        let condition = self.parse_expr()?;
+        let condition = self.parse_block_head_expr()?;
         self.expect(&Token::LBrace)?;
         let mut then_stmts = Vec::new();
         while !self.at(&Token::RBrace) && !self.at(&Token::Eof) {
@@ -2728,7 +3263,7 @@ impl Parser {
                 let field_span = self.peek_span();
                 self.advance();
                 ("private".to_string(), field_span)
-            } else if self.at(&Token::TypeShell) {
+            } else if matches!(self.peek(), Token::Ident(n) if n == "shell") {
                 return Err(self.error(
                     "the task 'shell' field is removed; use run bash { ... } to select a shell",
                 ));
@@ -2816,23 +3351,12 @@ impl Parser {
                 "dependsOn" => {
                     self.expect(&Token::Colon)?;
                     self.expect(&Token::LBracket)?;
-                    if !self.at(&Token::RBracket) {
-                        let (dep_name, dep_span) = self.expect_ident()?;
-                        depends_on.push(TaskRef {
-                            name: dep_name,
-                            span: dep_span,
-                        });
-                        while self.at(&Token::Comma) {
-                            self.advance();
-                            if self.at(&Token::RBracket) {
-                                break;
-                            }
-                            let (dep_name, dep_span) = self.expect_ident()?;
-                            depends_on.push(TaskRef {
-                                name: dep_name,
-                                span: dep_span,
-                            });
+                    while !self.at(&Token::RBracket) && !self.at(&Token::Eof) {
+                        depends_on.push(self.parse_task_ref()?);
+                        if !self.at(&Token::Comma) {
+                            break;
                         }
+                        self.advance();
                     }
                     self.expect(&Token::RBracket)?;
                     self.expect(&Token::Semicolon)?;
@@ -2889,6 +3413,31 @@ impl Parser {
             field_spans,
             closing_span,
         })
+    }
+
+    fn parse_task_ref(&mut self) -> Result<TaskRef, SparError> {
+        let (name, span) = self.expect_ident()?;
+        let mut args = Vec::new();
+        if self.at(&Token::LParen) {
+            self.advance();
+            while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
+                let (param_name, param_name_span) = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                let value = self.parse_expr()?;
+                args.push(CallArg {
+                    param_name,
+                    param_name_span: param_name_span.clone(),
+                    value,
+                    span: param_name_span,
+                });
+                if !self.at(&Token::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(TaskRef { name, args, span })
     }
 
     /// Parses the optional `[spar|bash] [linux|macos|windows]` words between
@@ -3058,6 +3607,44 @@ impl Parser {
     }
 }
 
+/// True if `word` contains a bare `$?` or `$!` reference. Used to keep a
+/// block containing one out of the `.steps` flattening
+/// `parse_mixed_shell_block` otherwise applies to a run of plain commands
+/// (see the `all_commands` check there) — flattening word-expands every
+/// step upfront, before any of them run, so `$?`/`$!` would only ever see
+/// whatever value preceded the whole block instead of the immediately
+/// preceding step's outcome. Keeping the block as separate statements
+/// instead makes each one execute (and update `$?`/`$!`'s backing state)
+/// before the next one's words are built.
+fn word_references_last_status(word: &ShellWord) -> bool {
+    word.parts
+        .iter()
+        .any(|part| matches!(part, ShellWordPart::Environment(name) if name == "?" || name == "!"))
+}
+
+/// Same check as `word_references_last_status`, applied to every word a
+/// command touches: its program name, arguments, environment assignment
+/// values, and redirect targets.
+fn command_references_last_status(command: &ShellCommandExpr) -> bool {
+    word_references_last_status(&command.program)
+        || command.args.iter().any(word_references_last_status)
+        || command
+            .environment
+            .iter()
+            .any(|entry| word_references_last_status(&entry.value))
+        || [&command.stdin, &command.stdout, &command.stderr]
+            .into_iter()
+            .flatten()
+            .any(|redirect| word_references_last_status(&redirect.target))
+        || command
+            .redirections
+            .iter()
+            .any(|redirect| match &redirect.target {
+                ShellFdRedirectTarget::File(file) => word_references_last_status(&file.target),
+                ShellFdRedirectTarget::Duplicate(_) => false,
+            })
+}
+
 /// Trims leading/trailing whitespace-only literal parts and, if anything
 /// meaningful remains, appends one `ShellCommand` built from `parts` (which
 /// is left empty for the caller to reuse).
@@ -3089,7 +3676,7 @@ fn push_shell_command(
 mod tests {
     use super::*;
     use crate::ast::{
-        BinOp, Expr, FieldValue, FnCall, Literal, SectionItem, SparType, StringPart, TopLevelItem,
+        BinOp, Expr, FnCall, Literal, SparType, StringPart, TopLevelItem,
     };
 
     fn parse_str(src: &str) -> Program {
@@ -3119,19 +3706,31 @@ mod tests {
         assert_eq!(
             decl.ty,
             SparType::Function {
-                params: vec![SparType::Int],
+                params: vec![CallableParamType {
+                    name: "arg0".into(),
+                    ty: SparType::Int
+                }],
                 return_type: Box::new(SparType::Int),
             }
         );
 
-        let item = first_item("var map: fn(str, int) -> bool;");
+        let item = first_item("var map: fn(string, int) -> bool;");
         let TopLevelItem::Var(decl) = item else {
             panic!("not var")
         };
         assert_eq!(
             decl.ty,
             SparType::Function {
-                params: vec![SparType::Str, SparType::Int],
+                params: vec![
+                    CallableParamType {
+                        name: "arg0".into(),
+                        ty: SparType::Str
+                    },
+                    CallableParamType {
+                        name: "arg1".into(),
+                        ty: SparType::Int
+                    },
+                ],
                 return_type: Box::new(SparType::Bool),
             }
         );
@@ -3196,27 +3795,27 @@ mod tests {
 
     #[test]
     fn test_import_no_alias() {
-        let item = first_item(r#"import "base.spar";"#);
+        let item = first_item(r#"use mod base;"#);
         let TopLevelItem::Import(decl) = item else {
             panic!("not import")
         };
-        assert_eq!(decl.path, "base.spar");
-        assert!(matches!(decl.kind, ImportKind::Aliased(None)));
+        assert_eq!(decl.path, "base");
+        assert!(matches!(decl.kind, ImportKind::Bare(None)));
     }
 
     #[test]
     fn test_import_with_alias() {
-        let item = first_item(r#"import "config/base.spar" as config;"#);
+        let item = first_item(r#"use mod config::base as config;"#);
         let TopLevelItem::Import(decl) = item else {
             panic!("not import")
         };
-        assert_eq!(decl.path, "config/base.spar");
-        assert!(matches!(decl.kind, ImportKind::Aliased(Some(ref a)) if a == "config"));
+        assert_eq!(decl.path, "config/base");
+        assert!(matches!(decl.kind, ImportKind::Bare(Some(ref a)) if a == "config"));
     }
 
     #[test]
     fn test_package_selective_import_is_explicit() {
-        let item = first_item(r#"import pkg { println } from "std";"#);
+        let item = first_item(r#"use pkg std::{ println };"#);
         let TopLevelItem::Import(decl) = item else {
             panic!("not import")
         };
@@ -3229,7 +3828,7 @@ mod tests {
 
     #[test]
     fn test_package_submodule_import_keeps_package_intent() {
-        let item = first_item(r#"import pkg { createFile } from "std/fs";"#);
+        let item = first_item(r#"use pkg std::fs::{ createFile };"#);
         let TopLevelItem::Import(decl) = item else {
             panic!("not import")
         };
@@ -3239,19 +3838,19 @@ mod tests {
 
     #[test]
     fn test_local_extensionless_import_is_not_a_package() {
-        let item = first_item(r#"import { helper } from "./utils/helper";"#);
+        let item = first_item(r#"use mod utils::helper::{ helper };"#);
         let TopLevelItem::Import(decl) = item else {
             panic!("not import")
         };
         assert!(!decl.package);
-        assert_eq!(decl.path, "./utils/helper");
+        assert_eq!(decl.path, "utils/helper");
     }
 
     #[test]
     fn test_import_interpolation_error() {
         let err = parse_err(r#"import "${bad}.spar";"#);
         assert!(
-            err.contains("import paths cannot contain interpolation"),
+            err.contains("`import` source syntax was removed"),
             "got: {err}"
         );
     }
@@ -3264,7 +3863,6 @@ mod tests {
         };
         assert!(!decl.exported);
         assert_eq!(decl.name, "port");
-        assert!(!decl.optional);
         assert_eq!(decl.ty, SparType::Int);
         assert!(decl.value.is_some());
         let val = decl.value.unwrap();
@@ -3272,19 +3870,14 @@ mod tests {
     }
 
     #[test]
-    fn test_optional_var_no_value() {
-        let item = first_item("var log_level?: str;");
-        let TopLevelItem::Var(decl) = item else {
-            panic!("not var")
-        };
-        assert!(decl.optional);
-        assert_eq!(decl.ty, SparType::Str);
-        assert!(decl.value.is_none());
+    fn test_nullable_var_question_mark_is_rejected() {
+        let err = parse_err("var logLevel?: string;");
+        assert!(err.contains("Option<T>"), "got: {err}");
     }
 
     #[test]
     fn test_exported_var() {
-        let item = first_item(r#"export var version: str = "1.0.0";"#);
+        let item = first_item(r#"export var version: string = "1.0.0";"#);
         let TopLevelItem::Var(decl) = item else {
             panic!("not var")
         };
@@ -3309,18 +3902,13 @@ mod tests {
             panic!("not dynamic")
         };
         assert_eq!(decl.name, "tags");
-        assert!(!decl.optional);
         assert!(matches!(decl.value, Some(Expr::List(_, _))));
     }
 
     #[test]
-    fn test_dynamic_var_optional_no_value() {
-        let item = first_item("dynamic var meta?;");
-        let TopLevelItem::Dynamic(decl) = item else {
-            panic!("not dynamic")
-        };
-        assert!(decl.optional);
-        assert!(decl.value.is_none());
+    fn test_dynamic_nullable_question_mark_is_rejected() {
+        let err = parse_err("dynamic var meta?;");
+        assert!(err.contains("Option<T>"), "got: {err}");
     }
 
     #[test]
@@ -3333,84 +3921,33 @@ mod tests {
     }
 
     #[test]
-    fn test_simple_section() {
-        let item = first_item("[server]{ port: int = 3000; };");
-        let TopLevelItem::Section(decl) = item else {
-            panic!("not section")
-        };
-        assert!(!decl.exported);
-        assert_eq!(decl.path, vec!["server"]);
-        assert_eq!(decl.items.len(), 1);
-        assert!(matches!(decl.items[0], SectionItem::Field(_)));
-    }
-
-    #[test]
-    fn test_exported_section() {
-        let item = first_item("export [defaults]{ workers: int = 4; };");
-        let TopLevelItem::Section(decl) = item else {
-            panic!("not section")
-        };
-        assert!(decl.exported);
-    }
-
-    #[test]
-    fn dot_path_section_name_is_rejected() {
-        let src = "[templates.CustomFolder]{ x: int = 1; };";
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        let result = Parser::new(tokens).parse();
-        assert!(result.is_err(), "dot-path section names must be rejected");
-        let err = result.unwrap_err();
-        let msg = match &err {
-            crate::error::SparError::ParseError { message, .. } => message.clone(),
-            _ => panic!("expected ParseError"),
-        };
+    fn legacy_section_declaration_is_rejected() {
+        let err = parse_err("[server]{ port: int = 3000; };");
         assert!(
-            msg.contains("'.'") || msg.contains("section"),
-            "error message should explain the dot restriction, got: {msg}"
+            err.contains("legacy section") && err.contains("struct"),
+            "got: {err}"
         );
     }
 
     #[test]
-    fn test_optional_field_in_section() {
-        let item = first_item("[server]{ log_level?: str; };");
-        let TopLevelItem::Section(decl) = item else {
-            panic!("not section")
-        };
-        let SectionItem::Field(f) = &decl.items[0] else {
-            panic!("not field")
-        };
-        assert!(f.optional);
-        assert!(f.value.is_none());
+    fn exported_legacy_section_is_rejected() {
+        let err = parse_err("export [Defaults]{ workers: int = 4; };");
+        assert!(
+            err.contains("legacy section") && err.contains("export struct"),
+            "got: {err}"
+        );
     }
 
     #[test]
-    fn test_local_spread() {
-        let item = first_item("[project]{ ...base_project; };");
-        let TopLevelItem::Section(decl) = item else {
-            panic!("not section")
-        };
-        let SectionItem::Spread(s) = &decl.items[0] else {
-            panic!("not spread")
-        };
-        let Expr::NamespaceRef(nr) = &s.expr else {
-            panic!("expected NamespaceRef")
-        };
-        assert_eq!(nr.segments, vec!["base_project"]);
+    fn canonical_struct_rejects_declaration_spread() {
+        let error = parse_err("struct Project { ...baseProject; };");
+        assert!(error.contains("expected a name"), "{error}");
     }
 
     #[test]
-    fn test_namespaced_spread() {
-        let item = first_item("[project]{ ...global::base_project; };");
-        let TopLevelItem::Section(decl) = item else {
-            panic!("not section")
-        };
-        let SectionItem::Spread(s) = &decl.items[0] else {
-            panic!("not spread")
-        };
-        let Expr::NamespaceRef(nr) = &s.expr else {
-            panic!("expected NamespaceRef")
-        };
-        assert_eq!(nr.segments, vec!["global", "base_project"]);
+    fn nullable_struct_field_question_mark_is_rejected() {
+        let err = parse_err("struct Server { logLevel?: string; };");
+        assert!(err.contains("Option<T>"), "got: {err}");
     }
 
     #[test]
@@ -3429,7 +3966,7 @@ mod tests {
 
     #[test]
     fn test_fallback_expr() {
-        let item = first_item(r#"var port: int = env("PORT") ?? 3000;"#);
+        let item = first_item(r#"var port: int = env(name: "PORT") ?? 3000;"#);
         let TopLevelItem::Var(decl) = item else {
             panic!("not var")
         };
@@ -3455,7 +3992,7 @@ mod tests {
 
     #[test]
     fn test_interpolated_string_expr() {
-        let item = first_item(r#"var url: str = "http://${global::host}";"#);
+        let item = first_item(r#"var url: string = "http://${global::host}";"#);
         let TopLevelItem::Var(decl) = item else {
             panic!("not var")
         };
@@ -3476,7 +4013,7 @@ mod tests {
 
     #[test]
     fn test_env_fn_call() {
-        let item = first_item(r#"var mode: str = env("APP_MODE");"#);
+        let item = first_item(r#"var mode: string = env(name: "APP_MODE");"#);
         let TopLevelItem::Var(decl) = item else {
             panic!("not var")
         };
@@ -3485,34 +4022,30 @@ mod tests {
         };
         assert_eq!(fc.name, "env");
         assert_eq!(fc.args.len(), 1);
-        assert!(matches!(fc.args[0], Expr::String(_)));
+        assert_eq!(fc.args[0].param_name, "name");
+        assert!(matches!(&fc.args[0].value, Expr::String(_)));
     }
 
     #[test]
-    fn positional_call_syntax_is_parsed_before_semantic_resolution() {
-        let program = parse_str(r#"var x: str = foo("bar");"#);
-        let TopLevelItem::Var(var) = &program.items[0] else {
-            panic!("expected var");
-        };
-        assert!(matches!(var.value, Some(Expr::FnCall(_))));
+    fn positional_call_syntax_is_rejected_with_named_argument_migration_hint() {
+        let error = parse_err(r#"var x: string = foo("bar");"#);
+        assert!(
+            error.contains("positional arguments were removed"),
+            "{error}"
+        );
+        assert!(error.contains("value:"), "{error}");
     }
 
     #[test]
-    fn test_unclosed_section_error() {
+    fn malformed_legacy_section_reports_migration_error() {
         let err = parse_err("[server]{");
-        assert!(err.contains("unclosed section"), "got: {err}");
+        assert!(err.contains("legacy section"), "got: {err}");
     }
 
     #[test]
-    fn test_missing_semicolon_after_section() {
-        let err = parse_err("[server]{ port: int = 3000; }");
-        assert!(err.contains("expected"), "got: {err}");
-    }
-
-    #[test]
-    fn top_level_type_requires_trailing_semicolon() {
-        assert!(parse_err("type [User]{ name: str; }").contains("expected ';'"));
-        parse_str("type [User]{ name: str; };");
+    fn top_level_struct_requires_trailing_semicolon() {
+        assert!(parse_err("struct User { name: string; }").contains("expected ';'"));
+        parse_str("struct User { name: string; };");
     }
 
     #[test]
@@ -3537,80 +4070,48 @@ mod tests {
     }
 
     #[test]
-    fn test_full_program_multiple_decls() {
+    fn full_program_uses_struct_instead_of_section() {
         let src = r#"
-            import "base.spar";
+            use mod base;
             var port: int = 3000;
-            [server]{ host: str = "localhost"; };
+            struct Server { host: string = "localhost"; };
         "#;
         let prog = parse_str(src);
         assert_eq!(prog.items.len(), 3);
+        assert!(matches!(&prog.items[2], TopLevelItem::Struct(decl) if decl.name == "Server"));
     }
 
     #[test]
-    fn section_field_type_parses() {
-        let src = r#"[MetaData]{ manual: section = { author: str = "occ"; }; };"#;
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        let result = Parser::new(tokens).parse();
+    fn section_type_is_rejected_everywhere() {
+        let err = parse_err("struct MetaData { manual: section; };");
         assert!(
-            result.is_ok(),
-            "section field should parse: {:?}",
-            result.err()
+            err.contains("section") && err.contains("named"),
+            "got: {err}"
         );
     }
 
     #[test]
-    fn nested_section_twice_deep_parses() {
-        let src = "[A]{ b: section = { c: section = { val: int = 1; }; }; };";
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        assert!(
-            Parser::new(tokens).parse().is_ok(),
-            "two-deep nesting should parse"
-        );
-    }
-
-    #[test]
-    fn empty_nested_section_parses() {
-        let src = "[A]{ inner: section = { }; };";
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        assert!(
-            Parser::new(tokens).parse().is_ok(),
-            "empty nested section should parse"
-        );
-    }
-
-    #[test]
-    fn list_section_type_rejected() {
-        let src = "[A]{ x: [section]; };";
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        let result = Parser::new(tokens).parse();
-        assert!(result.is_err(), "[section] should be rejected");
-    }
-
-    #[test]
-    fn section_field_value_is_nested() {
-        let src = r#"[A]{ inner: section = { key: str = "v"; }; };"#;
-        let prog = parse_str(src);
-        let TopLevelItem::Section(decl) = &prog.items[0] else {
-            panic!()
+    fn dynamic_object_literal_still_parses() {
+        let item = first_item(r#"var metadata: Record = { author: "occ"; };"#);
+        let TopLevelItem::Var(decl) = item else {
+            panic!("not var")
         };
-        let SectionItem::Field(f) = &decl.items[0] else {
-            panic!()
-        };
-        assert!(matches!(f.value, Some(FieldValue::Nested(_))));
+        assert!(matches!(decl.value, Some(Expr::Object(_, _))));
     }
 
     #[test]
-    fn private_section_parses() {
-        let src = "private [Defaults]{ timeout: int = 30; };";
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        assert!(Parser::new(tokens).parse().is_ok());
+    fn private_legacy_section_is_rejected() {
+        let err = parse_err("private [Defaults]{ timeout: int = 30; };");
+        assert!(
+            err.contains("legacy section") && err.contains("private struct"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn return_inside_bare_if_parses() {
         let src = r#"
-function f(score: int) -> str {
+function f(score: int) -> string {
     if score >= 90 { return "A"; }
     return "C";
 };
@@ -3631,17 +4132,14 @@ function f(debug: bool) -> int {
     }
 
     #[test]
-    fn return_with_section_block_inside_if_parses() {
+    fn return_with_section_type_is_rejected() {
         let src = r#"
 function f(debug: bool) -> section {
-    if debug {
-        return { mode: str = str(true); };
-    }
-    return { mode: str = str(false); };
+    return { mode: string(true); };
 };
 "#;
-        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
-        assert!(Parser::new(tokens).parse().is_ok());
+        let err = parse_err(src);
+        assert!(err.contains("section"), "got: {err}");
     }
 
     #[test]
@@ -3660,8 +4158,8 @@ function f(a: int) -> int {
     #[test]
     fn shell_block_parses_spar_statements_and_native_commands_together() {
         let src = r#"
-function install(files: [str]) -> shell {
-    return shell {
+function install(files: [string]) -> __shell {
+    return __shell {
         var mut installed: int = 0;
         for file in files {
             echo "Installing ${file}";
@@ -3682,13 +4180,13 @@ function install(files: [str]) -> shell {
     #[test]
     fn shell_block_parses_multiline_lists_and_named_calls() {
         let src = r#"
-function verifyZip(archive: str) -> shell {
-    return shell { unzip -l "${archive}"; };
+function verifyZip(archive: string) -> __shell {
+    return __shell { unzip -l "${archive}"; };
 };
 
-function main() -> shell {
-    return shell {
-        var files: [str] = [
+function main() -> __shell {
+    return __shell {
+        var files: [string] = [
             "Cargo.toml",
             "Cargo.lock",
             "src/main.rs",
@@ -3708,8 +4206,8 @@ function main() -> shell {
     #[test]
     fn shell_block_parses_multiline_native_commands_with_and_without_backslash() {
         let src = r#"
-function main() -> shell {
-    return shell {
+function main() -> __shell {
+    return __shell {
         printf "%s\\n"
             one
             two;
@@ -3729,10 +4227,10 @@ function main() -> shell {
     #[test]
     fn shell_background_command_can_be_followed_by_spar_and_native_statements() {
         let src = r#"
-function main() -> shell {
-    return shell {
+function main() -> __shell {
+    return __shell {
         sleep 1 &
-        println(message: "background started");
+        println(value: "background started");
         echo done;
     };
 };
@@ -3849,7 +4347,7 @@ function f(flag: bool) -> int {
     #[test]
     fn task_parameters_parse() {
         let task = task_decl(
-            r#"task Deploy(environment: str) {
+            r#"task Deploy(environment: string) {
     run bash {
         ./deploy.sh ${environment};
     };
@@ -3868,7 +4366,7 @@ function f(flag: bool) -> int {
     #[test]
     fn task_parameters_support_defaults_and_a_final_variadic() {
         let task = task_decl(
-            r#"task Deploy(environment: str = "staging", *extra: str) {
+            r#"task Deploy(environment: string = "staging", *extra: string) {
     run { echo ${environment} ${extra}; };
 };"#,
         );
@@ -3890,10 +4388,10 @@ function f(flag: bool) -> int {
     #[test]
     fn task_parameters_reject_invalid_default_and_variadic_ordering() {
         for src in [
-            "task Deploy(*first: str, *second: str) { run { echo hi; }; }",
-            "task Deploy(*extra: str, environment: str) { run { echo hi; }; }",
-            "task Deploy(*extra: str = \"x\") { run { echo hi; }; }",
-            "task Deploy(optional: str = \"x\", required: str) { run { echo hi; }; };",
+            "task Deploy(*first: string, *second: string) { run { echo hi; }; }",
+            "task Deploy(*extra: string, environment: string) { run { echo hi; }; }",
+            "task Deploy(*extra: string = \"x\") { run { echo hi; }; }",
+            "task Deploy(optional: string = \"x\", required: string) { run { echo hi; }; };",
         ] {
             assert!(
                 Parser::new(crate::lexer::Lexer::new(src).tokenize().unwrap())
@@ -4014,19 +4512,19 @@ function f(flag: bool) -> int {
     }
 
     #[test]
-    fn load_env_pragma_defaults_to_dotenv_and_must_be_first() {
+    fn load_env_attribute_defaults_to_dotenv_and_must_be_first() {
         let program = Parser::new(
-            crate::lexer::Lexer::new("@LoadEnv\ntask Build { run { echo build; }; };")
+            crate::lexer::Lexer::new("#![LoadEnv]\ntask Build { run { echo build; }; };")
                 .tokenize()
                 .unwrap(),
         )
         .parse()
-        .expect("@LoadEnv must parse");
+        .expect("#![LoadEnv] must parse");
         assert_eq!(program.load_env.as_deref(), Some(".env"));
         assert!(!program.is_schema_file);
         assert!(Parser::new(
             crate::lexer::Lexer::new(
-                "var name: str = \"spar\";\n@LoadEnv\ntask Build { run { echo build; }; };",
+                "var name: string = \"spar\";\n#![LoadEnv]\ntask Build { run { echo build; }; };",
             )
             .tokenize()
             .unwrap(),
@@ -4036,33 +4534,36 @@ function f(flag: bool) -> int {
     }
 
     #[test]
-    fn load_env_pragma_accepts_a_custom_path() {
+    fn load_env_attribute_accepts_a_custom_path() {
         let program =
-            parse_str("@LoadEnv(\".env.production\")\ntask Build { run { echo build; }; };");
+            parse_str("#![LoadEnv(path:\".env.production\")]\ntask Build { run { echo build; }; };");
         assert_eq!(program.load_env.as_deref(), Some(".env.production"));
     }
 
     #[test]
-    fn unknown_file_pragma_lists_supported_names() {
-        let message = parse_err("@Unknown\ntask Build { run { echo build; }; };");
+    fn unknown_file_attribute_is_rejected() {
+        let message = parse_err("#![Unknown]\ntask Build { run { echo build; }; };");
         assert!(
-            message.contains("unknown file pragma `@Unknown`; only `@LoadEnv` is supported"),
+            message.contains("unknown file attribute `Unknown`"),
             "got: {message}"
         );
     }
 
     #[test]
     fn native_shell_words_are_contextual_identifiers_outside_construct_position() {
+        // `type` declarations were removed (use `struct`) and struct/type
+        // names must be PascalCase now, so a lowercase `command` type name
+        // is no longer expressible — this still covers "exec"/
+        // "shell" as ordinary field and function/param names.
         parse_str(
             r#"
-            type [command] { value: str; };
             struct Holder {
-                command: str = "field";
-                exec: str = "value";
-                shell: str = "name";
+                command: string = "field";
+                exec: string = "value";
+                shell: string = "name";
             };
-            function command(exec: str) -> str { return exec; };
-            var commandValue: str = command(exec: "ok");
+            function command(exec: string) -> string { return exec; };
+            var commandValue: string = command(exec: "ok");
             "#,
         );
     }

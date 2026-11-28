@@ -10,16 +10,27 @@ use std::path::{Path, PathBuf};
 
 use crate::package::error::PackageError;
 use crate::package::github::{NetworkPolicy, PackageProvider};
-use crate::package::lockfile::{
-    LockedSource, Lockfile, PackageId, LEGACY_PACKAGE_LOCK_FILE, PACKAGE_LOCK_FILE,
-};
+use crate::package::lockfile::{LockedSource, Lockfile, PackageId, PACKAGE_LOCK_FILE};
 use crate::package::manifest::{PackageKind, PackageManifest};
+use crate::package::metadata::PACKAGE_MANIFEST_FILE;
 use crate::package::resolver::DependencyResolver;
 use crate::package::source::PackageSource;
 use crate::package::store::PackageStore;
 
 fn manifest_path(dir: &Path) -> PathBuf {
-    dir.join("spar.package.spar")
+    dir.join(PACKAGE_MANIFEST_FILE)
+}
+
+const OLD_MANIFEST_FILES: &[&str] = &["spar.package.spar", "Sparfile", "spar.project.spar", "spar.manifest.spar"];
+const OLD_LOCK_FILES: &[&str] = &["spar.package.lock.spar", "spar.lock", "Sparlock"];
+
+fn reject_old_names(dir: &Path, new_name: &str, old_names: &[&str]) -> Result<(), PackageError> {
+    if let Some(old) = old_names.iter().map(|name| dir.join(name)).find(|path| path.exists()) {
+        return Err(PackageError::Conflict {
+            message: format!("obsolete project file {} exists; move it to {} after reviewing its contents (no file was changed)", old.display(), dir.join(new_name).display()),
+        });
+    }
+    Ok(())
 }
 
 fn lockfile_path(dir: &Path) -> PathBuf {
@@ -27,10 +38,11 @@ fn lockfile_path(dir: &Path) -> PathBuf {
 }
 
 fn read_manifest(dir: &Path) -> Result<PackageManifest, PackageError> {
+    reject_old_names(dir, PACKAGE_MANIFEST_FILE, OLD_MANIFEST_FILES)?;
     let path = manifest_path(dir);
     let text = std::fs::read_to_string(&path).map_err(|e| PackageError::NotFound {
         message: format!(
-            "no spar.package.spar in {} — run `spar init` first: {e}",
+            "no SparManifest.spar in {} — run `spar init` first: {e}",
             dir.display()
         ),
     })?;
@@ -38,26 +50,19 @@ fn read_manifest(dir: &Path) -> Result<PackageManifest, PackageError> {
 }
 
 fn read_lockfile(dir: &Path) -> Result<Option<Lockfile>, PackageError> {
+    reject_old_names(dir, PACKAGE_LOCK_FILE, OLD_LOCK_FILES)?;
     let path = lockfile_path(dir);
     if !path.is_file() {
-        let legacy = dir.join(LEGACY_PACKAGE_LOCK_FILE);
-        if legacy.is_file() {
-            return Err(PackageError::Lockfile {
-                message: format!(
-                    "found obsolete {}; regenerate it as {} with `spar install`",
-                    legacy.display(),
-                    PACKAGE_LOCK_FILE
-                ),
-            });
-        }
         return Ok(None);
     }
     Lockfile::read(&path).map(Some)
 }
 
-/// Creates `spar.package.spar` and, if it doesn't already exist, a stub
+/// Creates `SparManifest.spar` and, if it doesn't already exist, a stub
 /// entry file. Refuses to overwrite an existing manifest.
 pub fn init(dir: &Path, name: &str, kind: PackageKind) -> Result<PackageManifest, PackageError> {
+    reject_old_names(dir, PACKAGE_MANIFEST_FILE, OLD_MANIFEST_FILES)?;
+    reject_old_names(dir, PACKAGE_LOCK_FILE, OLD_LOCK_FILES)?;
     let path = manifest_path(dir);
     if path.exists() {
         return Err(PackageError::Conflict {
@@ -71,6 +76,9 @@ pub fn init(dir: &Path, name: &str, kind: PackageKind) -> Result<PackageManifest
         entry: PathBuf::from(kind.conventional_entry()),
         dependencies: BTreeMap::new(),
         overrides: BTreeMap::new(),
+        native: None,
+        runtime: Default::default(),
+        config: BTreeMap::new(),
     };
     manifest.write(&path)?;
 
@@ -82,7 +90,7 @@ pub fn init(dir: &Path, name: &str, kind: PackageKind) -> Result<PackageManifest
             })?;
         }
         let stub = match kind {
-            PackageKind::Application => "function main() -> int {\n    return 0;\n};\n",
+            PackageKind::Application => "fn main() -> int {\n    return 0;\n};\n",
             PackageKind::Library => "// This library's public exports go here.\n",
             PackageKind::Config => "",
         };
@@ -114,6 +122,7 @@ fn resolve_and_materialize(
         let mut locked = node.locked;
         if matches!(locked.source, LockedSource::Github { .. }) {
             let snapshot = store.materialize(&id, &node.content_dir)?;
+            store.verify(&snapshot)?;
             locked.integrity = Some(store.read_integrity(&snapshot)?);
         }
         packages.insert(id, locked);
@@ -160,7 +169,7 @@ fn validate_alias(alias: &str) -> Result<(), PackageError> {
 }
 
 /// Adds (or updates) one dependency: validates the request, writes it
-/// into the manifest's `[Dependencies]`, re-resolves the whole graph,
+/// into the manifest's `struct Dependencies`, re-resolves the whole graph,
 /// materializes it, and writes both the manifest and the lockfile.
 /// Nothing is written if resolution fails partway through.
 pub fn add(
@@ -171,6 +180,7 @@ pub fn add(
     network: NetworkPolicy,
     store: &PackageStore,
 ) -> Result<Lockfile, PackageError> {
+    read_lockfile(dir)?;
     validate_alias(alias)?;
     PackageSource::parse(request)?; // validate before touching the manifest
     let mut manifest = read_manifest(dir)?;
@@ -195,6 +205,7 @@ pub fn remove(
     network: NetworkPolicy,
     store: &PackageStore,
 ) -> Result<Lockfile, PackageError> {
+    read_lockfile(dir)?;
     let mut manifest = read_manifest(dir)?;
     if manifest.dependencies.remove(alias).is_none() {
         return Err(PackageError::NotFound {
@@ -232,6 +243,10 @@ pub fn install(
                 } = &package.source
                 {
                     if store.is_materialized(id) {
+                        store.verify(&store.snapshot_path(id))?;
+                        if store.read_integrity(&store.snapshot_path(id))? != package.integrity.as_deref().unwrap_or("") {
+                            return Err(PackageError::IntegrityMismatch { message: format!("cached package '{id}' does not match {}", lockfile_path(dir).display()) });
+                        }
                         continue;
                     }
                     let fetched = provider.fetch_github(
@@ -240,15 +255,19 @@ pub fn install(
                         &crate::package::source::GitHubSelector::Revision(revision.clone()),
                         network,
                     )?;
-                    store.materialize(id, fetched.directory.path())?;
+                    let snapshot = store.materialize(id, fetched.directory.path())?;
+                    store.verify(&snapshot)?;
+                    if store.read_integrity(&snapshot)? != package.integrity.as_deref().unwrap_or("") {
+                        return Err(PackageError::IntegrityMismatch { message: format!("fetched package '{id}' does not match {}", lockfile_path(dir).display()) });
+                    }
                 }
             }
             Ok(lockfile)
         }
         None => {
-            resolve_and_materialize(&manifest, dir, provider, network, store).inspect(|lockfile| {
-                let _ = lockfile.write_atomically(&lockfile_path(dir));
-            })
+            let lockfile = resolve_and_materialize(&manifest, dir, provider, network, store)?;
+            lockfile.write_atomically(&lockfile_path(dir))?;
+            Ok(lockfile)
         }
     }
 }
@@ -265,6 +284,7 @@ pub fn update(
     provider: &dyn PackageProvider,
     store: &PackageStore,
 ) -> Result<Lockfile, PackageError> {
+    read_lockfile(dir)?;
     let manifest = read_manifest(dir)?;
     if let Some(alias) = alias {
         if !manifest.dependencies.contains_key(alias) {

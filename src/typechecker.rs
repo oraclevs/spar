@@ -523,7 +523,8 @@ pub(crate) fn unify_generic(
             SparType::Applied {
                 name: actual_name,
                 arguments: actual_arguments,
-            } if pattern_name == actual_name
+            } if (pattern_name == actual_name
+                || pattern_name == "Result" && actual_name == "ShellResult")
                 && pattern_arguments.len() == actual_arguments.len() =>
             {
                 for (pattern, actual) in pattern_arguments.iter().zip(actual_arguments) {

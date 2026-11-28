@@ -1130,6 +1130,9 @@ impl ModuleGraphBuilder {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let returns: HashMap<FunctionId, SparType> = self.modules.iter().flat_map(|module| {
+            module.functions.iter().map(|function| (function.id, function.return_type.clone()))
+        }).collect();
         let lowered = self
             .modules
             .iter()
@@ -1145,6 +1148,7 @@ impl ModuleGraphBuilder {
                                 imports: &module.import_modules,
                                 functions: &function_ids,
                                 parameters: &parameters,
+                                returns: &returns,
                             },
                         )
                     })
@@ -1172,6 +1176,9 @@ impl ModuleGraphBuilder {
                 (function.id, declaration.params.iter().map(|parameter| (parameter.name.clone(), parameter.ty.clone())).collect())
             }).collect::<Vec<_>>()
         }).collect();
+        let returns: HashMap<FunctionId, SparType> = self.modules.iter().flat_map(|module| {
+            module.functions.iter().map(|function| (function.id, function.return_type.clone()))
+        }).collect();
         for module in &mut self.modules {
             for item in &module.checked.program.items {
                 let TopLevelItem::Var(declaration) = item else { continue };
@@ -1181,6 +1188,7 @@ impl ModuleGraphBuilder {
                     imports: &module.import_modules,
                     functions: &function_ids,
                     parameters: &parameters,
+                    returns: &returns,
                 })?;
                 module.runtime_initializers.push(CompiledInitializer {
                     name: declaration.name.clone(), value, slot_count, span: declaration.span.clone(),

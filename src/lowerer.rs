@@ -88,6 +88,7 @@ pub(crate) struct LoweringContext<'a> {
     pub imports: &'a HashMap<String, ModuleId>,
     pub functions: &'a HashMap<FunctionKey, FunctionId>,
     pub parameters: &'a HashMap<FunctionId, Vec<(String, SparType)>>,
+    pub returns: &'a HashMap<FunctionId, SparType>,
 }
 
 pub(crate) struct LoweredFunction {
@@ -1898,16 +1899,30 @@ impl FunctionLowerer<'_> {
             let mut ordered = Vec::with_capacity(parameters.len());
             let mut substitutions = TypeSubstitution::new();
             for (parameter_name, parameter_type) in parameters {
+                if let Some(argument) = arguments.iter().find(|argument| &argument.param_name == parameter_name) {
+                    if crate::typechecker::mentions_type_parameter(parameter_type) {
+                        if let Some(actual) = self.locals.expression_type(&argument.value) {
+                            unify_generic(parameter_type, &actual, &mut substitutions, span)?;
+                        }
+                    }
+                }
+            }
+            if let (Some(declared), Some(expected)) =
+                (self.context.returns.get(&function), return_type.as_ref())
+            {
+                let mut trial = substitutions.clone();
+                if unify_generic(declared, expected, &mut trial, span).is_ok() {
+                    substitutions = trial;
+                }
+            }
+            for (parameter_name, parameter_type) in parameters {
                 if let Some(argument) = arguments
                     .iter()
                     .find(|argument| &argument.param_name == parameter_name)
                 {
-                    if crate::typechecker::mentions_type_parameter(parameter_type) {
-                        let actual = self.locals.expression_type(&argument.value).ok_or_else(|| internal_lowering("missing checked generic argument type", span))?;
-                        unify_generic(parameter_type, &actual, &mut substitutions, span)?;
-                    }
+                    let expected = substitute_type(parameter_type, &substitutions);
                     ordered.push(
-                        self.lower_expression_expected(&argument.value, Some(parameter_type))?,
+                        self.lower_expression_expected(&argument.value, Some(&expected))?,
                     );
                 } else {
                     ordered.push(CompiledExpression::DefaultArgument(span.clone()));

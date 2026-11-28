@@ -2521,6 +2521,9 @@ impl Runtime<'_> {
                             })
                     })
                     .collect();
+                let returns: HashMap<FunctionId, SparType> = self.program.modules.iter().flat_map(|module| {
+                    module.functions.iter().map(|function| (function.id, function.return_type.clone()))
+                }).collect();
                 let mut default_fault = None;
                 let mut evaluate_default = |expression: &crate::ast::Expr, ty: &SparType| {
                     let (expression, slots) = crate::lowerer::lower_default(
@@ -2532,6 +2535,7 @@ impl Runtime<'_> {
                             imports: &imports,
                             functions: &functions,
                             parameters: &parameters,
+                            returns: &returns,
                         },
                     )?;
                     self.eval_expression(&expression, &mut Frame::new(slots), target.module)

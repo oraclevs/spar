@@ -32,6 +32,8 @@ jobs:
           ref: beta-2026-12
           path: spar-libraries
       - run: cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
+      - run: cp -R spar-libraries/sdk/spar-native-macros spar-native-macros
+      - run: cp -R spar-libraries/sdk/spar-native spar-native
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

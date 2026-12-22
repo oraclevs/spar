@@ -34,7 +34,7 @@ This example passes `spar check` and `spar exec` against local beta source. `spa
 
 ## Build from source
 
-Install Rust and Cargo. Spar uses sibling repositories through Cargo path dependencies. After the coordinated beta branches are published, build their matching sources with:
+Install Rust and Cargo. Spar uses sibling repositories through Cargo path dependencies. Build from the matching public beta branches:
 
 ```sh
 mkdir spar-beta
@@ -45,6 +45,8 @@ git clone --branch beta-2026-12 https://github.com/oraclevs/spar-process.git
 git clone https://github.com/oraclevs/scoc.git
 git clone --branch beta-2026-12 https://github.com/oraclevs/spar-libraries.git
 cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
+cp -R spar-libraries/sdk/spar-native-macros spar-native-macros
+cp -R spar-libraries/sdk/spar-native spar-native
 cd spar
 cargo build --release --locked
 cargo test --locked
@@ -52,7 +54,7 @@ cargo test --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
-The source installer in [Sparsh](https://github.com/oraclevs/sparsh) automates matching checkout and installs compiler, language server, shell, and standard library together. The matching `beta-2026-12` branches must be published before its remote install command works for this candidate.
+The source installer in [Sparsh](https://github.com/oraclevs/sparsh) checks out matching public source and installs the compiler, language server, shell, and standard library together. All three native SDK crates are required when running Spar's native-module integration tests.
 
 ## Language and tools
 

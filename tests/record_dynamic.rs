@@ -30,7 +30,7 @@ fn record_fields_are_dynamic_and_compare_with_primitives() {
 #[test]
 fn as_methods_bridge_dynamic_values_to_static_types() {
     let status = run(r#"
-        var name: str = payload.name.asStr();
+        var name: string = payload.name.asStr();
         var age: int = payload.age.asInt();
         var active: bool = payload.active.asBool();
         var ratio: float = payload.ratio.asFloat();
@@ -38,8 +38,8 @@ fn as_methods_bridge_dynamic_values_to_static_types() {
         if age + 1 != 4 { return 2; }
         if !active { return 3; }
         if ratio != 2.0 { return 4; }
-        if !payload.has("name") { return 5; }
-        if payload.has("missing") { return 6; }
+        if !payload.has(name: "name") { return 5; }
+        if payload.has(name: "missing") { return 6; }
         if payload.keys().length() != 4 { return 7; }
     "#)
     .unwrap();
@@ -48,7 +48,7 @@ fn as_methods_bridge_dynamic_values_to_static_types() {
 
 #[test]
 fn a_dynamic_value_is_not_silently_a_static_type() {
-    let error = run(r#"var name: str = payload.name;"#).unwrap_err();
+    let error = run(r#"var name: string = payload.name;"#).unwrap_err();
     assert!(error.contains("TypeError"), "{error}");
     let error = run(r#"var age: int = payload.age + 1;"#).unwrap_err();
     assert!(error.contains("TypeError"), "{error}");
@@ -56,7 +56,8 @@ fn a_dynamic_value_is_not_silently_a_static_type() {
 
 #[test]
 fn a_wrong_conversion_fails_at_runtime_with_a_clear_message() {
-    let error = run(r#"var age: int = payload.name.asInt();"#).unwrap_err();
+    let error =
+        run(r#"var age: int = payload.name.asInt(); if age > 0 { return 1; }"#).unwrap_err();
     assert!(error.contains("asInt() expected a int value"), "{error}");
 }
 

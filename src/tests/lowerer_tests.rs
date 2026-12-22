@@ -11,9 +11,10 @@ fn function_ids_are_deterministic_and_include_imported_functions() {
         "function helper() -> int { return 2; }; function main() -> int { return 99; };",
     )
     .unwrap();
-    let source = "import \"lib.spar\" as lib; function main() -> int { return 0; };";
+    let source = "use mod lib as lib; function main() -> int { return 0; };";
     let engine = Engine::new(CompileOptions {
         base_dir: dir.path().into(),
+        lint_enabled: false,
         ..Default::default()
     });
 
@@ -32,7 +33,12 @@ fn function_ids_are_deterministic_and_include_imported_functions() {
 #[test]
 fn parameters_locals_loop_bindings_and_shadows_get_stable_slots() {
     let source = "function f(input: int) -> int { var mut total: int = input; if true { var total: int = 2; } for (index, value) in [3] { total = total + index + value; } return total; };";
-    let program = Engine::default().compile_source(source).unwrap();
+    let program = Engine::new(CompileOptions {
+        lint_enabled: false,
+        ..Default::default()
+    })
+    .compile_source(source)
+    .unwrap();
     let function = &program.modules[0].functions[0];
 
     assert_eq!(function.parameter_slots, [LocalSlot(0)]);

@@ -24,15 +24,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    Expr, Program, RunBody, ShellTemplatePart, SparType, StringPart, TaskDecl, TopLevelItem,
+    BinOp, Expr, FunctionBody, FunctionDecl, FunctionGroupDecl, Literal, Param, Program,
+    ReturnValue, RunBlock, RunBody, ShellTemplatePart, SparType, Statement, StringPart, TaskDecl,
+    TopLevelItem, UnOp,
 };
 use crate::error::{Span, SparError};
 use crate::evaluator::{ConfigValue, EvalResult, Evaluator};
 use crate::resolver::SymbolTable;
 use crate::runner::{
-    CommandTemplate, NativeCommand, ScalarKind, Task, TaskCommand, TaskParameter, TaskSet,
-    TemplatePart,
+    CommandTemplate, NativeCommand, PlanningComparison, PlanningExpr, ScalarKind, Task,
+    TaskCommand, TaskDependency, TaskDependencyArg, TaskParameter, TaskSet, TemplatePart,
 };
+
+/// Reserved function-group name for the synthetic `-> shell` functions
+/// `inject_task_functions` builds from native `run{}` blocks. Contains
+/// `$`, a character the lexer never produces inside an identifier, so it
+/// can never collide with a real `functionGroup` declared in source —
+/// these functions are compiler-internal and never resolvable by name
+/// from user code.
+pub(crate) const TASK_FUNCTION_GROUP: &str = "$task";
 
 /// A `${...}` interpolation lowered to `TemplatePart::Expr` because it
 /// mentions a task parameter without being a bare reference to one.
@@ -64,6 +74,7 @@ pub fn lower_tasks(
     eval_result: &EvalResult,
     base_dir: &Path,
     expr_table: &mut Vec<TaskExprEntry>,
+    native_task_names: &mut Vec<String>,
 ) -> Result<Option<TaskSet>, Vec<SparError>> {
     let decls: Vec<&TaskDecl> = program
         .items
@@ -82,7 +93,15 @@ pub fn lower_tasks(
     let mut tasks: Vec<Task> = Vec::new();
 
     for decl in &decls {
-        match lower_one_task(decl, program, symbols, eval_result, base_dir, expr_table) {
+        match lower_one_task(
+            decl,
+            program,
+            symbols,
+            eval_result,
+            base_dir,
+            expr_table,
+            native_task_names,
+        ) {
             Ok(task) => tasks.push(task),
             Err(mut errs) => errors.append(&mut errs),
         }
@@ -94,7 +113,7 @@ pub fn lower_tasks(
 
     let default_names: Vec<String> = tasks
         .iter()
-        .filter(|t| t.default)
+        .filter(|t| t.default && !t.private)
         .map(|t| t.name.clone())
         .collect();
     if default_names.len() > 1 {
@@ -116,6 +135,90 @@ pub fn lower_tasks(
     }
 }
 
+/// Picks the run block for the current OS: an exact `run <os> {}` match,
+/// or the OS-agnostic `run {}` fallback if there's no exact match.
+fn select_run_block(decl: &TaskDecl) -> Option<&RunBlock> {
+    let current_os = std::env::consts::OS;
+    decl.run_blocks
+        .iter()
+        .find(|block| block.os.as_deref() == Some(current_os))
+        .or_else(|| decl.run_blocks.iter().find(|block| block.os.is_none()))
+}
+
+/// Synthesizes one `-> shell` function per task whose selected `run{}`
+/// block is native (Spar-language, not `run bash {}`), and appends them
+/// to `program.items` as a single `$task` function group. Must run
+/// after `Compiler::compile()` (so `RunBody::Native` bodies are already
+/// resolved and typechecked) and before `CompiledProgram::from_compilation`
+/// (so `ModuleGraphBuilder::lower_functions` picks the synthetic
+/// functions up through its normal `program.items` scan).
+///
+/// Each synthetic function's body is `return shell { <original ShellExpr> };`
+/// — the exact node the resolver/typechecker already validated, reused
+/// as-is (same spans). `lower_function` (`lowerer.rs`) is self-contained
+/// — it does its own name-based local resolution via `LocalAllocator`,
+/// independent of resolver-time bookkeeping tied to a specific
+/// pre-existing function's identity — so this needs no changes to
+/// `resolver.rs`/`typechecker.rs`.
+pub fn inject_task_functions(program: &mut Program) {
+    let mut functions = Vec::new();
+    for item in &program.items {
+        let TopLevelItem::Task(decl) = item else {
+            continue;
+        };
+        let Some(block) = select_run_block(decl) else {
+            continue;
+        };
+        let RunBody::Native(shell) = &block.body else {
+            continue;
+        };
+        let params: Vec<Param> = decl
+            .params
+            .iter()
+            .map(|p| Param {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+                default: p.default.clone(),
+                span: p.span.clone(),
+            })
+            .collect();
+        functions.push(FunctionDecl {
+            name: decl.name.clone(),
+            name_span: decl.name_span.clone(),
+            attributes: Vec::new(),
+            type_parameters: Vec::new(),
+            params,
+            ret: SparType::Shell,
+            ret_span: shell.span.clone(),
+            body: FunctionBody {
+                stmts: vec![Statement::Return(
+                    ReturnValue::Expr(Expr::Shell(shell.clone())),
+                    shell.span.clone(),
+                )],
+                span: shell.span.clone(),
+            },
+            is_async: false,
+            is_const: false,
+            is_private: true,
+            decorator_factory: false,
+            trusted_native: false,
+            span: shell.span.clone(),
+        });
+    }
+    if functions.is_empty() {
+        return;
+    }
+    program
+        .items
+        .push(TopLevelItem::FunctionGroup(FunctionGroupDecl {
+            is_private: true,
+            name: TASK_FUNCTION_GROUP.to_string(),
+            name_span: Span::dummy(),
+            functions,
+            span: Span::dummy(),
+        }));
+}
+
 fn lower_one_task(
     decl: &TaskDecl,
     program: &Program,
@@ -123,6 +226,7 @@ fn lower_one_task(
     eval_result: &EvalResult,
     base_dir: &Path,
     expr_table: &mut Vec<TaskExprEntry>,
+    native_task_names: &mut Vec<String>,
 ) -> Result<Task, Vec<SparError>> {
     let mut errors: Vec<SparError> = Vec::new();
 
@@ -159,12 +263,12 @@ fn lower_one_task(
         .and_then(|e| eval_str(program, symbols, eval_result, e, &mut errors))
         .map(PathBuf::from);
 
+    // `#![LoadEnv]` values take precedence over the host environment a task
+    // command inherits — a key the file declares wins; the host environment
+    // only fills in keys the file doesn't mention.
     let mut environment = if let Some(path) = &program.load_env {
-        match crate::dotenv::load(&base_dir.join(path)) {
-            Ok(values) => values
-                .into_iter()
-                .filter(|(key, _)| std::env::var_os(key).is_none())
-                .collect(),
+        match crate::dotenv::load_relative(base_dir, path) {
+            Ok(values) => values.into_iter().collect(),
             Err(error) => {
                 errors.push(error);
                 BTreeMap::new()
@@ -194,17 +298,51 @@ fn lower_one_task(
             default: p
                 .default
                 .as_ref()
-                .and_then(|e| eval_str(program, symbols, eval_result, e, &mut errors)),
+                .and_then(|expr| match planning_literal(expr) {
+                    Some(value) => Some(value),
+                    None => {
+                        errors.push(SparError::EvalError {
+                            message: "task parameter defaults must be side-effect-free literals"
+                                .into(),
+                            span: p.span.clone(),
+                        });
+                        None
+                    }
+                }),
             variadic: p.variadic,
         })
         .collect();
-
-    let current_os = std::env::consts::OS;
-    let selected_block = decl
-        .run_blocks
+    let dependencies = decl
+        .depends_on
         .iter()
-        .find(|block| block.os.as_deref() == Some(current_os))
-        .or_else(|| decl.run_blocks.iter().find(|block| block.os.is_none()));
+        .map(|dependency| {
+            let arguments = dependency
+                .args
+                .iter()
+                .filter_map(|argument| match planning_expr(
+                    &argument.value,
+                    &param_kinds,
+                    symbols.tasks.get(&dependency.name)
+                        .and_then(|task| task.params.iter().find(|(name, _)| name == &argument.param_name))
+                        .map(|(_, ty)| scalar_kind(ty))
+                        .unwrap_or(ScalarKind::Str),
+                ) {
+                    Some(value) => Some(TaskDependencyArg { name: argument.param_name.clone(), value }),
+                    None => {
+                        errors.push(SparError::EvalError {
+                            message: "task dependency arguments must be side-effect-free literals, task parameters, or checked scalar operations"
+                                .into(),
+                            span: argument.span.clone(),
+                        });
+                        None
+                    }
+                })
+                .collect();
+            TaskDependency { task: dependency.name.clone(), arguments }
+        })
+        .collect();
+
+    let selected_block = select_run_block(decl);
 
     let mut commands: Vec<TaskCommand> = Vec::new();
     match selected_block {
@@ -247,13 +385,9 @@ fn lower_one_task(
                 }
             }
             RunBody::Native(shell) => {
-                let native_expr = Expr::Shell(shell.clone());
-                let id = expr_table.len();
-                let source = native_block_source(&native_expr);
-                expr_table.push(TaskExprEntry {
-                    expr: native_expr,
-                    param_kinds: param_kinds.clone(),
-                });
+                let id = native_task_names.len();
+                native_task_names.push(decl.name.clone());
+                let source = native_block_source(&Expr::Shell(shell.clone()));
                 commands.push(TaskCommand::Native(NativeCommand { id, source }));
             }
         },
@@ -265,8 +399,9 @@ fn lower_one_task(
                 .collect();
             errors.push(SparError::EvalError {
                 message: format!(
-                    "task '{}' has no run block for `{current_os}` (defined: {}) and no default 'run {{}}' block",
+                    "task '{}' has no run block for `{}` (defined: {}) and no default 'run {{}}' block",
                     decl.name,
+                    std::env::consts::OS,
                     labels.join(", ")
                 ),
                 span: decl.span.clone(),
@@ -280,6 +415,7 @@ fn lower_one_task(
 
     Ok(Task {
         name: decl.name.clone(),
+        origin: decl.origin.clone(),
         source_line: Some(decl.span.line),
         description,
         default,
@@ -287,12 +423,175 @@ fn lower_one_task(
         private,
         group,
         confirm,
-        dependencies: decl.depends_on.iter().map(|d| d.name.clone()).collect(),
+        dependencies,
         parameters,
         environment,
+        no_env: program.no_env,
         cwd,
         commands,
     })
+}
+
+fn planning_literal(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(Literal::Int(value)) => Some(value.to_string()),
+        Expr::Literal(Literal::Float(value)) => Some(value.to_string()),
+        Expr::Literal(Literal::Bool(value)) => Some(value.to_string()),
+        Expr::String(value) => value
+            .parts
+            .iter()
+            .map(|part| match part {
+                StringPart::Literal(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.concat()),
+        Expr::Grouped(inner, _) => planning_literal(inner),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::Literal(Literal::Int(value)) => {
+                value.checked_neg().map(|value| value.to_string())
+            }
+            Expr::Literal(Literal::Float(value)) => Some((-value).to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn planning_kind(expr: &Expr, params: &HashMap<String, ScalarKind>) -> Option<ScalarKind> {
+    match expr {
+        Expr::Literal(Literal::Int(_)) => Some(ScalarKind::Int),
+        Expr::Literal(Literal::Float(_)) => Some(ScalarKind::Float),
+        Expr::Literal(Literal::Bool(_)) => Some(ScalarKind::Bool),
+        Expr::String(_) => Some(ScalarKind::Str),
+        Expr::NamespaceRef(reference) if reference.segments.len() == 1 => {
+            params.get(&reference.segments[0]).copied()
+        }
+        Expr::Grouped(inner, _)
+        | Expr::Unary {
+            operand: inner,
+            op: UnOp::Neg,
+            ..
+        } => planning_kind(inner, params),
+        Expr::Unary { op: UnOp::Not, .. } => Some(ScalarKind::Bool),
+        Expr::BinaryOp(binary) => match binary.op {
+            BinOp::Eq
+            | BinOp::NotEq
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::LtEq
+            | BinOp::GtEq
+            | BinOp::And
+            | BinOp::Or => Some(ScalarKind::Bool),
+            _ => planning_kind(&binary.lhs, params),
+        },
+        _ => None,
+    }
+}
+
+fn planning_expr(
+    expr: &Expr,
+    params: &HashMap<String, ScalarKind>,
+    kind: ScalarKind,
+) -> Option<PlanningExpr> {
+    if let Some(value) = planning_literal(expr) {
+        return Some(PlanningExpr::Literal(value));
+    }
+    match expr {
+        Expr::String(value) if kind == ScalarKind::Str => {
+            let mut parts = value.parts.iter().map(|part| match part {
+                StringPart::Literal(text) => Some(PlanningExpr::Literal(text.clone())),
+                StringPart::Expr(inner) => {
+                    planning_expr(inner, params, planning_kind(inner, params)?)
+                }
+            });
+            let first = match parts.next() {
+                Some(Some(first)) => first,
+                Some(None) => return None,
+                None => PlanningExpr::Literal(String::new()),
+            };
+            parts.try_fold(first, |left, right| {
+                Some(PlanningExpr::Concat(Box::new(left), Box::new(right?)))
+            })
+        }
+        Expr::NamespaceRef(reference)
+            if reference.segments.len() == 1 && params.contains_key(&reference.segments[0]) =>
+        {
+            Some(PlanningExpr::Parameter(reference.segments[0].clone()))
+        }
+        Expr::Grouped(inner, _) => planning_expr(inner, params, kind),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+            ..
+        } if kind == ScalarKind::Int => Some(PlanningExpr::Neg(Box::new(planning_expr(
+            operand, params, kind,
+        )?))),
+        Expr::Unary {
+            op: UnOp::Not,
+            operand,
+            ..
+        } if kind == ScalarKind::Bool => Some(PlanningExpr::Not(Box::new(planning_expr(
+            operand, params, kind,
+        )?))),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+            ..
+        } if kind == ScalarKind::Float => Some(PlanningExpr::FloatNeg(Box::new(planning_expr(
+            operand, params, kind,
+        )?))),
+        Expr::BinaryOp(binary) => {
+            if kind == ScalarKind::Bool {
+                let op = match binary.op {
+                    BinOp::Eq => Some(PlanningComparison::Eq),
+                    BinOp::NotEq => Some(PlanningComparison::NotEq),
+                    BinOp::Lt => Some(PlanningComparison::Lt),
+                    BinOp::Gt => Some(PlanningComparison::Gt),
+                    BinOp::LtEq => Some(PlanningComparison::LtEq),
+                    BinOp::GtEq => Some(PlanningComparison::GtEq),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    let operand_kind = planning_kind(&binary.lhs, params)?;
+                    if planning_kind(&binary.rhs, params)? != operand_kind {
+                        return None;
+                    }
+                    return Some(PlanningExpr::Compare {
+                        kind: operand_kind,
+                        op,
+                        left: Box::new(planning_expr(&binary.lhs, params, operand_kind)?),
+                        right: Box::new(planning_expr(&binary.rhs, params, operand_kind)?),
+                    });
+                }
+            }
+            let left = Box::new(planning_expr(&binary.lhs, params, kind)?);
+            let right = Box::new(planning_expr(&binary.rhs, params, kind)?);
+            match (kind, binary.op) {
+                (ScalarKind::Str, BinOp::Add) => Some(PlanningExpr::Concat(left, right)),
+                (ScalarKind::Bool, BinOp::And) => Some(PlanningExpr::And(left, right)),
+                (ScalarKind::Bool, BinOp::Or) => Some(PlanningExpr::Or(left, right)),
+                (ScalarKind::Float, BinOp::Add) => Some(PlanningExpr::FloatAdd(left, right)),
+                (ScalarKind::Float, BinOp::Sub) => Some(PlanningExpr::FloatSub(left, right)),
+                (ScalarKind::Float, BinOp::Mul) => Some(PlanningExpr::FloatMul(left, right)),
+                (ScalarKind::Float, BinOp::Div) => Some(PlanningExpr::FloatDiv(left, right)),
+                (ScalarKind::Int, op) => match op {
+                    BinOp::Add => Some(PlanningExpr::Add(left, right)),
+                    BinOp::Sub => Some(PlanningExpr::Sub(left, right)),
+                    BinOp::Mul => Some(PlanningExpr::Mul(left, right)),
+                    BinOp::Div => Some(PlanningExpr::Div(left, right)),
+                    BinOp::Rem => Some(PlanningExpr::Rem(left, right)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn scalar_kind(ty: &SparType) -> ScalarKind {
@@ -304,10 +603,17 @@ fn scalar_kind(ty: &SparType) -> ScalarKind {
         // The typechecker rejects `list`/`section` task parameters before
         // lowering ever runs — this arm is unreachable in practice, but a
         // safe fallback beats a panic if that invariant ever slips.
-        SparType::List(_)
-        | SparType::Section
+        SparType::Any
+        | SparType::List(_)
+        | SparType::FixedList { .. }
+        | SparType::UInt
+        | SparType::Fixed(_)
+        | SparType::Tuple(_)
+        | SparType::Union(_)
+        | SparType::InlineRecord
         | SparType::Named(_)
         | SparType::TypeParameter(_)
+        | SparType::ConstLength(_)
         | SparType::Applied { .. }
         | SparType::Function { .. }
         | SparType::Void
@@ -325,7 +631,7 @@ fn scalar_kind(ty: &SparType) -> ScalarKind {
 fn native_block_source(expr: &Expr) -> String {
     let full = format_expr_source(expr);
     let inner = full
-        .strip_prefix("shell {")
+        .strip_prefix("__shell {")
         .and_then(|rest| rest.strip_suffix('}'))
         .unwrap_or(&full);
     inner
@@ -372,15 +678,13 @@ fn bare_param_ref(expr: &Expr, param_names: &HashSet<String>) -> Option<String> 
 fn stmts_mention_any(stmts: &[crate::ast::FuncStmt], param_names: &HashSet<String>) -> bool {
     stmts.iter().any(|stmt| match stmt {
         crate::ast::Statement::LocalVar(local) => expr_mentions_any(&local.value, param_names),
+        crate::ast::Statement::TupleBinding { value, .. } => expr_mentions_any(value, param_names),
         crate::ast::Statement::Assignment { value, .. }
         | crate::ast::Statement::FieldAssignment { value, .. }
         | crate::ast::Statement::Expression(value, _) => expr_mentions_any(value, param_names),
         crate::ast::Statement::Return(crate::ast::ReturnValue::Expr(value), _) => {
             expr_mentions_any(value, param_names)
         }
-        crate::ast::Statement::Return(crate::ast::ReturnValue::SectionBlock(fields), _) => fields
-            .iter()
-            .any(|field| expr_mentions_any(&field.value, param_names)),
         crate::ast::Statement::If(statement) => {
             expr_mentions_any(&statement.condition, param_names)
                 || stmts_mention_any(&statement.then_stmts, param_names)
@@ -388,6 +692,13 @@ fn stmts_mention_any(stmts: &[crate::ast::FuncStmt], param_names: &HashSet<Strin
         }
         crate::ast::Statement::For(statement) => {
             expr_mentions_any(&statement.iterable, param_names)
+                || stmts_mention_any(&statement.body, param_names)
+        }
+        crate::ast::Statement::While(statement) => {
+            statement
+                .condition
+                .as_ref()
+                .is_some_and(|condition| expr_mentions_any(condition, param_names))
                 || stmts_mention_any(&statement.body, param_names)
         }
         crate::ast::Statement::Try(statement) => {
@@ -402,6 +713,22 @@ fn stmts_mention_any(stmts: &[crate::ast::FuncStmt], param_names: &HashSet<Strin
 
 fn expr_mentions_any(expr: &Expr, param_names: &HashSet<String>) -> bool {
     match expr {
+        Expr::Scope {
+            statements, tail, ..
+        } => {
+            stmts_mention_any(statements, param_names)
+                || tail
+                    .as_ref()
+                    .is_some_and(|tail| expr_mentions_any(tail, param_names))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_mentions_any(scrutinee, param_names)
+                || arms
+                    .iter()
+                    .any(|arm| expr_mentions_any(&arm.body, param_names))
+        }
         Expr::NamespaceRef(nr) => nr.segments.len() == 1 && param_names.contains(&nr.segments[0]),
         Expr::Literal(_) | Expr::Shell(_) | Expr::ExecShell(_) | Expr::CommandSubstitution(_) => {
             false
@@ -424,17 +751,26 @@ fn expr_mentions_any(expr: &Expr, param_names: &HashSet<String>) -> bool {
             expr_mentions_any(input, param_names) || expr_mentions_any(stage, param_names)
         }
         Expr::FieldAccess { base, .. } => expr_mentions_any(base, param_names),
-        Expr::FnCall(fc) => fc.args.iter().any(|a| expr_mentions_any(a, param_names)),
+        Expr::FnCall(fc) => fc
+            .args
+            .iter()
+            .any(|a| expr_mentions_any(&a.value, param_names)),
         Expr::BinaryOp(op) => {
             expr_mentions_any(&op.lhs, param_names) || expr_mentions_any(&op.rhs, param_names)
         }
-        Expr::List(items, _) => items.iter().any(|i| expr_mentions_any(i, param_names)),
-        Expr::Grouped(inner, _) => expr_mentions_any(inner, param_names),
+        Expr::List(items, _) | Expr::Tuple(items, _) => {
+            items.iter().any(|i| expr_mentions_any(i, param_names))
+        }
+        Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+            expr_mentions_any(inner, param_names)
+        }
         Expr::Call { args, .. } => args
             .iter()
             .any(|a| expr_mentions_any(&a.value, param_names)),
         Expr::Unary { operand, .. } => expr_mentions_any(operand, param_names),
-        Expr::Await { value, .. } => expr_mentions_any(value, param_names),
+        Expr::Await { value, .. } | Expr::Cast { value, .. } => {
+            expr_mentions_any(value, param_names)
+        }
         Expr::Index { source, index, .. } => {
             expr_mentions_any(source, param_names) || expr_mentions_any(index, param_names)
         }
@@ -442,11 +778,14 @@ fn expr_mentions_any(expr: &Expr, param_names: &HashSet<String>) -> bool {
             expr_mentions_any(source, param_names) || expr_mentions_any(body, param_names)
         }
         Expr::Object(items, _) => items.iter().any(|item| match item {
-            crate::ast::SectionItem::Field(f) => match &f.value {
+            crate::ast::ObjectItem::MapEntry { key, value, .. } => {
+                expr_mentions_any(key, param_names) || expr_mentions_any(value, param_names)
+            }
+            crate::ast::ObjectItem::Field(f) => match &f.value {
                 Some(crate::ast::FieldValue::Expr(e)) => expr_mentions_any(e, param_names),
                 _ => false,
             },
-            crate::ast::SectionItem::Spread(s) => expr_mentions_any(&s.expr, param_names),
+            crate::ast::ObjectItem::Spread(s) => expr_mentions_any(&s.expr, param_names),
         }),
     }
 }

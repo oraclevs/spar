@@ -39,6 +39,40 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, String>, SparError> {
     Ok(values)
 }
 
+pub fn load_relative(base_dir: &Path, path: &str) -> Result<BTreeMap<String, String>, SparError> {
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(error_at_path(
+            relative,
+            "LoadEnv path must stay inside the source directory".into(),
+        ));
+    }
+    let base = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
+    let base = base
+        .canonicalize()
+        .map_err(|error| error_at_path(base_dir, error.to_string()))?;
+    let file = base.join(relative);
+    if file.exists()
+        && !file
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(&base))
+    {
+        return Err(error_at_path(
+            &file,
+            "LoadEnv path resolves outside the source directory".into(),
+        ));
+    }
+    load(&file)
+}
+
 fn strip_comment(value: &str) -> &str {
     let mut quote = None;
     for (index, character) in value.char_indices() {
@@ -73,7 +107,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
-    use super::load;
+    use super::{load, load_relative};
 
     #[test]
     fn parses_dotenv_values_comments_and_quotes() {
@@ -106,6 +140,18 @@ mod tests {
             let path = dir.path().join("invalid.env");
             fs::write(&path, contents).unwrap();
             assert!(load(&path).is_err(), "must reject {contents}");
+        }
+    }
+
+    #[test]
+    fn rejects_parent_and_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(load_relative(root.path(), "../outside.env").is_err());
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.path().join(".env")).unwrap();
+            assert!(load_relative(root.path(), ".env").is_err());
         }
     }
 }

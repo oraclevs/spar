@@ -9,9 +9,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: spar
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-command
+          ref: main
+          path: spar-command
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-process
+          ref: beta-2026-12
+          path: spar-process
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/scoc
+          ref: main
+          path: scoc
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-libraries
+          ref: beta-2026-12
+          path: spar-libraries
+      - run: cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
+      - run: cp -R spar-libraries/sdk/spar-native-macros spar-native-macros
+      - run: cp -R spar-libraries/sdk/spar-native spar-native
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test --all-features
+        working-directory: spar
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: spar
+      - run: cargo test --locked
+        working-directory: spar
+      - run: cargo build --release --locked
+        working-directory: spar

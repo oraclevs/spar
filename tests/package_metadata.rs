@@ -12,24 +12,27 @@ fn manifest() -> PackageManifest {
         entry: PathBuf::from("src/main.spar"),
         dependencies: BTreeMap::new(),
         overrides: BTreeMap::new(),
+        native: None,
+        runtime: Default::default(),
+        config: Default::default(),
     }
 }
 
 #[test]
 fn manifest_renderer_binds_package_to_builtin_shape() {
     let source = manifest().render();
-    assert!(source.starts_with("struct Package: SparPackage {"));
-    assert!(PackageManifest::parse(&source, Path::new("spar.package.spar")).is_ok());
+    assert!(source.starts_with("var sparConfig: Record = {"));
+    assert!(PackageManifest::parse(&source, Path::new("SparManifest.spar")).is_ok());
 }
 
 #[test]
 fn compiler_preloads_manifest_shape_and_reports_missing_required_fields() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("spar.package.spar");
+    let path = temp.path().join("SparManifest.spar");
     let source = concat!(
-        "struct Package: SparPackage {\n",
-        "    version = \"1.0.0\";\n",
-        "    kind = \"application\";\n",
+        "var sparConfig: Record = {\n",
+        "    version: \"1.0.0\";\n",
+        "    kind: \"application\";\n",
         "};\n",
     );
     let compilation = Compiler::new(CompileOptions {
@@ -56,12 +59,12 @@ fn compiler_preloads_manifest_shape_and_reports_missing_required_fields() {
 #[test]
 fn compiler_preloads_generated_lock_shapes() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("spar.package.lock.spar");
+    let path = temp.path().join("SparLock.spar");
     let source = concat!(
-        "struct Lock: SparPackageLock {\n",
-        "    formatVersion = 1;\n",
-        "    root: List<SparLockedDependency> = [];\n",
-        "    packages: List<SparLockedPackage> = [];\n",
+        "struct Lock {\n",
+        "    formatVersion: int = 1;\n",
+        "    root: List<Record> = [];\n",
+        "    packages: List<Record> = [];\n",
         "};\n",
     );
     let compilation = Compiler::new(CompileOptions {
@@ -83,7 +86,7 @@ fn compiler_preloads_generated_lock_shapes() {
 #[test]
 fn compiler_checks_a_nonempty_generated_lock_against_builtin_shapes() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("spar.package.lock.spar");
+    let path = temp.path().join("SparLock.spar");
     let mut lock = Lockfile::default();
     lock.root.insert("toolkit".into(), "path-toolkit".into());
     lock.packages.insert(
@@ -114,7 +117,7 @@ fn ordinary_spar_files_do_not_receive_reserved_metadata_types() {
         evaluate: false,
         ..CompileOptions::for_path("app.spar")
     })
-    .compile("[Config] { enabled: bool = true; };");
+    .compile("struct Config { enabled: bool = true; };");
     assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
     assert!(!compilation
         .symbols

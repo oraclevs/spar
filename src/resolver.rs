@@ -6,8 +6,37 @@ use crate::error::{Span, SparError};
 use crate::loader::LoadedImport;
 use crate::naming;
 
+struct LoopDepthGuard<'a> {
+    depth: &'a std::cell::Cell<usize>,
+    previous: usize,
+}
+
+impl Drop for LoopDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.previous);
+    }
+}
+
 fn find_exec_shell_span(expr: &Expr) -> Option<Span> {
     match expr {
+        Expr::Scope {
+            statements, tail, ..
+        } => statements
+            .iter()
+            .find_map(|stmt| match stmt {
+                Statement::LocalVar(local) => find_exec_shell_span(&local.value),
+                Statement::TupleBinding { value, .. }
+                | Statement::Assignment { value, .. }
+                | Statement::FieldAssignment { value, .. }
+                | Statement::Expression(value, _)
+                | Statement::Return(ReturnValue::Expr(value), _) => find_exec_shell_span(value),
+                _ => None,
+            })
+            .or_else(|| tail.as_ref().and_then(|tail| find_exec_shell_span(tail))),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => find_exec_shell_span(scrutinee)
+            .or_else(|| arms.iter().find_map(|arm| find_exec_shell_span(&arm.body))),
         Expr::ExecShell(shell) => Some(shell.span.clone()),
         Expr::Shell(_)
         | Expr::CommandSubstitution(_)
@@ -17,23 +46,29 @@ fn find_exec_shell_span(expr: &Expr) -> Option<Span> {
             StringPart::Literal(_) => None,
             StringPart::Expr(expr) => find_exec_shell_span(expr),
         }),
-        Expr::FieldAccess { base, .. } | Expr::Grouped(base, _) => find_exec_shell_span(base),
-        Expr::MethodCall { receiver, args, .. } => {
-            find_exec_shell_span(receiver).or_else(|| args.iter().find_map(find_exec_shell_span))
+        Expr::FieldAccess { base, .. } | Expr::Grouped(base, _) | Expr::TupleField { base, .. } => {
+            find_exec_shell_span(base)
         }
+        Expr::MethodCall { receiver, args, .. } => find_exec_shell_span(receiver).or_else(|| {
+            args.iter()
+                .find_map(|argument| find_exec_shell_span(&argument.value))
+        }),
         Expr::StructuredPipe { input, stage, .. } => {
             find_exec_shell_span(input).or_else(|| find_exec_shell_span(stage))
         }
-        Expr::FnCall(call) => call.args.iter().find_map(find_exec_shell_span),
+        Expr::FnCall(call) => call
+            .args
+            .iter()
+            .find_map(|argument| find_exec_shell_span(&argument.value)),
         Expr::BinaryOp(binary) => {
             find_exec_shell_span(&binary.lhs).or_else(|| find_exec_shell_span(&binary.rhs))
         }
-        Expr::List(items, _) => items.iter().find_map(find_exec_shell_span),
+        Expr::List(items, _) | Expr::Tuple(items, _) => items.iter().find_map(find_exec_shell_span),
         Expr::Call { args, .. } => args
             .iter()
             .find_map(|argument| find_exec_shell_span(&argument.value)),
         Expr::Unary { operand, .. } => find_exec_shell_span(operand),
-        Expr::Await { value, .. } => find_exec_shell_span(value),
+        Expr::Await { value, .. } | Expr::Cast { value, .. } => find_exec_shell_span(value),
         Expr::Index { source, index, .. } => {
             find_exec_shell_span(source).or_else(|| find_exec_shell_span(index))
         }
@@ -46,6 +81,7 @@ fn find_exec_shell_span(expr: &Expr) -> Option<Span> {
             ClosureBody::Block(body) => body.stmts.iter().find_map(|stmt| match stmt {
                 Statement::Expression(expr, _) => find_exec_shell_span(expr),
                 Statement::LocalVar(local) => find_exec_shell_span(&local.value),
+                Statement::TupleBinding { value, .. } => find_exec_shell_span(value),
                 Statement::Assignment { value, .. } | Statement::FieldAssignment { value, .. } => {
                     find_exec_shell_span(value)
                 }
@@ -56,14 +92,17 @@ fn find_exec_shell_span(expr: &Expr) -> Option<Span> {
     }
 }
 
-fn find_exec_shell_span_in_items(items: &[SectionItem]) -> Option<Span> {
+fn find_exec_shell_span_in_items(items: &[ObjectItem]) -> Option<Span> {
     items.iter().find_map(|item| match item {
-        SectionItem::Field(field) => match &field.value {
+        ObjectItem::MapEntry { key, value, .. } => {
+            find_exec_shell_span(key).or_else(|| find_exec_shell_span(value))
+        }
+        ObjectItem::Field(field) => match &field.value {
             Some(FieldValue::Expr(expr)) => find_exec_shell_span(expr),
-            Some(FieldValue::Nested(items)) => find_exec_shell_span_in_items(items),
+            Some(FieldValue::Object(items)) => find_exec_shell_span_in_items(items),
             None => None,
         },
-        SectionItem::Spread(spread) => find_exec_shell_span(&spread.expr),
+        ObjectItem::Spread(spread) => find_exec_shell_span(&spread.expr),
     })
 }
 
@@ -78,6 +117,15 @@ pub(crate) fn sequence_exit_scope(stmts: &[FuncStmt]) -> Option<HashMap<String, 
             FuncStmt::Return(_, _) => return None,
             FuncStmt::LocalVar(local) => {
                 scope.insert(local.name.clone(), local.ty.clone());
+            }
+            FuncStmt::TupleBinding { names, ty, .. } => {
+                for (index, (name, _)) in names.iter().enumerate() {
+                    let item = match ty {
+                        Some(SparType::Tuple(items)) => items.get(index).cloned(),
+                        _ => None,
+                    };
+                    scope.insert(name.clone(), item);
+                }
             }
             FuncStmt::Expression(Expr::Call { name, .. }, _) if name == "panic" => return None,
             FuncStmt::Expression(_, _) => {}
@@ -100,6 +148,13 @@ pub(crate) fn sequence_exit_scope(stmts: &[FuncStmt]) -> Option<HashMap<String, 
             }
             // A for-loop never guarantees execution (iterable may be empty).
             FuncStmt::For(_) => {}
+            // `loop` with no `break` of its own never falls through; a `while`
+            // may run zero times.
+            FuncStmt::While(statement) => {
+                if statement.condition.is_none() && !contains_own_break(&statement.body) {
+                    return None;
+                }
+            }
             FuncStmt::Try(statement) => {
                 let body_exit = sequence_exit_scope(&statement.body);
                 let handler_exit = sequence_exit_scope(&statement.handler);
@@ -112,6 +167,21 @@ pub(crate) fn sequence_exit_scope(stmts: &[FuncStmt]) -> Option<HashMap<String, 
     Some(scope)
 }
 
+/// Whether `body` has a `break` that targets the loop that owns it (a `break` inside a
+/// nested loop targets that loop instead).
+pub(crate) fn contains_own_break(body: &[FuncStmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        FuncStmt::Break(_) => true,
+        FuncStmt::If(if_stmt) => {
+            contains_own_break(&if_stmt.then_stmts) || contains_own_break(&if_stmt.else_stmts)
+        }
+        FuncStmt::Try(try_stmt) => {
+            contains_own_break(&try_stmt.body) || contains_own_break(&try_stmt.handler)
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn stmts_always_return(stmts: &[FuncStmt]) -> bool {
     sequence_exit_scope(stmts).is_none()
 }
@@ -119,42 +189,38 @@ pub(crate) fn stmts_always_return(stmts: &[FuncStmt]) -> bool {
 fn func_stmt_span(stmt: &FuncStmt) -> Span {
     match stmt {
         FuncStmt::LocalVar(l) => l.span.clone(),
+        FuncStmt::TupleBinding { span, .. } => span.clone(),
         FuncStmt::Expression(_, span) => span.clone(),
         FuncStmt::Assignment { span, .. } | FuncStmt::FieldAssignment { span, .. } => span.clone(),
         FuncStmt::If(i) => i.span.clone(),
         FuncStmt::Return(_, s) => s.clone(),
         FuncStmt::For(statement) => statement.span.clone(),
+        FuncStmt::While(statement) => statement.span.clone(),
         FuncStmt::Break(span) | FuncStmt::Continue(span) => span.clone(),
         FuncStmt::Try(statement) => statement.span.clone(),
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum GlobalEntry {
     Var {
         ty: SparType,
-        optional: bool,
         exported: bool,
         mutable: bool,
-        emit: bool,
         span: Span,
     },
     Dynamic {
-        optional: bool,
         span: Span,
     },
 }
 
-#[derive(Debug, Clone)]
-pub struct SectionEntry {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StructEntry {
     pub fields: HashMap<String, FieldEntry>,
-    pub canonical: bool,
     pub exported: bool,
     pub private: bool,
-    /// True when the declaration carries `#[emit]`.
-    pub emit: bool,
-    /// The section's `-> TypeName` binding, if any. Only ever set for a
-    /// top-level section (nested sections can't declare their own binding —
+    /// The struct's `-> TypeName` binding, if any. Only ever set for a
+    /// top-level struct (nested structs can't declare their own binding —
     /// their shape comes from the enclosing binding's `TypeFieldShape`).
     /// Lets the typechecker resolve a spread source's declared shape
     /// without needing to walk back through the raw `Program` AST.
@@ -162,96 +228,174 @@ pub struct SectionEntry {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FieldEntry {
     /// `None` when the field's type is inferred from a `-> TypeName`
     /// binding rather than declared explicitly (see `FieldDecl.ty`).
     pub ty: Option<SparType>,
-    pub optional: bool,
+    #[serde(default)]
+    pub is_private: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportEntry {
     pub path: String,
     pub span: Span,
+    #[serde(default)]
+    pub global_types: HashMap<String, SparType>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionEntry {
     pub type_parameters: Vec<TypeParameter>,
     pub params: Vec<(String, SparType)>,
     pub default_params: HashSet<String>,
     pub ret: SparType,
     pub is_async: bool,
+    #[serde(default)]
+    pub is_const: bool,
     pub span: Span,
     pub closure_deps: HashSet<DeclId>,
     pub is_private: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MethodEntry {
     pub function: FunctionEntry,
     pub owner: String,
     pub has_receiver: bool,
     pub receiver_mutable: bool,
+    #[serde(default)]
+    pub is_constructor: bool,
     /// Present for runtime-native methods. User `impl` methods leave this unset.
     pub native_method: Option<crate::runtime::NativeMethodId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypeEntry {
     pub type_parameters: Vec<TypeParameter>,
+    #[serde(default)]
+    pub alias: Option<SparType>,
     pub fields: Vec<TypeField>,
     pub exported: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionGroupEntry {
     pub is_private: bool,
     pub functions: HashMap<String, FunctionEntry>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EnumEntry {
     pub variants: Vec<String>,
+    /// Named fields per variant; unit variants are absent or empty.
+    pub variant_fields: HashMap<String, Vec<(String, SparType)>>,
     pub exported: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+pub type EnumConstructor = (String, String, Vec<(String, SparType)>);
+
+impl SymbolTable {
+    pub fn constructor_for(&self, owner: &str) -> Option<(&str, &MethodEntry)> {
+        self.methods
+            .get(owner)?
+            .iter()
+            .find_map(|(name, method)| method.is_constructor.then_some((name.as_str(), method)))
+    }
+
+    /// `Enum::Variant` for a payload variant: `(enum, variant, declared fields)`.
+    pub fn enum_constructor(&self, name: &str) -> Option<EnumConstructor> {
+        let (enum_name, variant) = name.split_once("::")?;
+        let fields = self.enums.get(enum_name)?.variant_fields.get(variant)?;
+        Some((enum_name.to_string(), variant.to_string(), fields.clone()))
+    }
+}
+
+impl EnumEntry {
+    /// True when at least one variant carries fields; such enums use the payload runtime shape.
+    pub fn is_payload(&self) -> bool {
+        !self.variant_fields.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskEntry {
     pub params: Vec<(String, SparType)>,
+    #[serde(default)]
+    pub default_params: HashSet<String>,
+    #[serde(default)]
+    pub variadic_params: HashSet<String>,
     pub depends_on: Vec<String>,
     pub span: Span,
     pub name_span: Span,
 }
 
-#[derive(Debug, Clone)]
+pub type OverloadSelections = std::sync::Arc<std::sync::Mutex<HashMap<(u32, usize, usize), Span>>>;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SymbolTable {
     pub globals: HashMap<String, GlobalEntry>,
-    pub sections: HashMap<Vec<String>, SectionEntry>,
+    #[serde(with = "crate::compiled::map_as_pairs")]
+    pub structs: HashMap<Vec<String>, StructEntry>,
     pub imports: HashMap<String, ImportEntry>,
     pub functions: HashMap<String, FunctionEntry>,
+    /// Additional same-name declarations, in source order. The first remains
+    /// in `functions` so existing single-function lookup stays unchanged.
+    #[serde(default)]
+    pub overloads: HashMap<String, Vec<FunctionEntry>>,
+    /// Call name span -> selected declaration name span, filled by type checking.
+    #[serde(skip)]
+    pub overload_selections: OverloadSelections,
     pub imported_functions: HashMap<String, FunctionEntry>,
     pub methods: HashMap<String, HashMap<String, MethodEntry>>,
+    /// Qualified imported method -> namespace alias and provider impl owner.
+    #[serde(default)]
+    pub imported_method_targets: HashMap<String, (String, String)>,
+    pub traits: HashMap<String, TraitDecl>,
+    pub trait_impls: HashSet<(String, String)>,
     pub types: HashMap<String, TypeEntry>,
     pub enums: HashMap<String, EnumEntry>,
     pub function_groups: HashMap<String, FunctionGroupEntry>,
     pub tasks: HashMap<String, TaskEntry>,
     /// Registered host functions' signatures, keyed by (namespace, name) —
     /// empty unless the resolver was built with `Resolver::new().with_hosts(...)`.
+    #[serde(with = "crate::compiled::map_as_pairs")]
     pub hosts: HashMap<(String, String), crate::host::HostSignature>,
     /// Built-in/private runtime-native function signatures.
+    #[serde(with = "crate::compiled::map_as_pairs")]
     pub natives: HashMap<(String, String), crate::runtime::NativeSignature>,
     /// Interactive input may `await` at the top level (the session runs the
     /// expression inside an async wrapper); ordinary programs may not.
     pub top_level_await: bool,
+    /// Values of top-level `const` declarations, evaluated at compile time.
+    pub constants: HashMap<String, crate::ConfigValue>,
+    #[serde(skip)]
+    pub warnings: Vec<naming::NamingWarning>,
 }
 
 impl SymbolTable {
+    pub fn implements_trait(&self, ty: &SparType, trait_name: &str) -> bool {
+        let Some(declaration) = self.traits.get(trait_name) else {
+            return false;
+        };
+        if trait_identity(declaration).starts_with("builtin::")
+            && core_primitive_trait(ty, trait_name)
+        {
+            return true;
+        }
+        let owner = match ty {
+            SparType::Named(name) | SparType::Applied { name, .. } => name,
+            _ => return false,
+        };
+        self.trait_impls
+            .contains(&(trait_identity(declaration), owner.clone()))
+    }
+
     pub fn lookup_task(&self, name: &str) -> Option<&TaskEntry> {
         self.tasks.get(name)
     }
@@ -259,8 +403,8 @@ impl SymbolTable {
         self.globals.get(name)
     }
 
-    pub fn lookup_section(&self, path: &[String]) -> Option<&SectionEntry> {
-        self.sections.get(path)
+    pub fn lookup_struct(&self, path: &[String]) -> Option<&StructEntry> {
+        self.structs.get(path)
     }
 
     pub fn lookup_import(&self, alias: &str) -> Option<&ImportEntry> {
@@ -279,6 +423,15 @@ impl SymbolTable {
         self.methods
             .get(owner)
             .and_then(|methods| methods.get(name))
+            .or_else(|| {
+                (owner != "Any")
+                    .then(|| {
+                        self.methods
+                            .get("Any")
+                            .and_then(|methods| methods.get(name))
+                    })
+                    .flatten()
+            })
     }
 
     pub fn lookup_type(&self, name: &str) -> Option<&TypeEntry> {
@@ -286,9 +439,67 @@ impl SymbolTable {
     }
 }
 
+fn trait_identity(declaration: &TraitDecl) -> String {
+    declaration.origin.as_ref().map_or_else(
+        || format!("local::{}", declaration.name),
+        |origin| {
+            format!(
+                "{}::{}",
+                origin.display(),
+                declaration
+                    .origin_name
+                    .as_deref()
+                    .unwrap_or(&declaration.name)
+            )
+        },
+    )
+}
+
+fn core_primitive_trait(ty: &SparType, trait_name: &str) -> bool {
+    match ty {
+        SparType::Str | SparType::Int | SparType::UInt | SparType::Bool => matches!(
+            trait_name,
+            "Debug" | "Clone" | "PartialEq" | "Eq" | "Hash" | "Default"
+        ),
+        SparType::Fixed(kind) if kind.is_integer() => matches!(
+            trait_name,
+            "Debug" | "Clone" | "PartialEq" | "Eq" | "Hash" | "Default"
+        ),
+        SparType::Float | SparType::Fixed(_) => {
+            matches!(trait_name, "Debug" | "Clone" | "PartialEq" | "Default")
+        }
+        _ => false,
+    }
+}
+
+fn scoped_native_signatures(
+    program: &Program,
+    registry: &crate::runtime::NativeRegistry,
+) -> HashMap<(String, String), crate::runtime::NativeSignature> {
+    let mut signatures = registry.signatures();
+    for item in &program.items {
+        let TopLevelItem::Struct(decl) = item else {
+            continue;
+        };
+        let Some((path, original)) = &decl.origin else {
+            continue;
+        };
+        if !crate::stdlib::is_bundled_std_path(path) {
+            continue;
+        }
+        for signature in signatures.values_mut() {
+            crate::loader::rename_spar_type(&mut signature.ret, original, &decl.name);
+            for (_, ty) in &mut signature.params {
+                crate::loader::rename_spar_type(ty, original, &decl.name);
+            }
+        }
+    }
+    signatures
+}
+
 // ── Levenshtein + suggestion helpers ─────────────────────────────────────────
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let m = a.len();
@@ -331,9 +542,10 @@ pub(crate) fn suggest(
 
 pub struct Resolver {
     globals: HashMap<String, GlobalEntry>,
-    sections: HashMap<Vec<String>, SectionEntry>,
+    structs: HashMap<Vec<String>, StructEntry>,
     imports: HashMap<String, ImportEntry>,
     functions: HashMap<String, FunctionEntry>,
+    overloads: HashMap<String, Vec<FunctionEntry>>,
     types: HashMap<String, TypeEntry>,
     enums: HashMap<String, EnumEntry>,
     function_groups: HashMap<String, FunctionGroupEntry>,
@@ -341,16 +553,171 @@ pub struct Resolver {
     loaded_exports: HashMap<String, HashSet<String>>, // alias → exported names
     imported_functions: HashMap<String, FunctionEntry>,
     methods: HashMap<String, HashMap<String, MethodEntry>>,
+    traits: HashMap<String, TraitDecl>,
+    trait_impls: HashSet<(String, String)>,
+    foreign_structs: HashSet<String>,
     hosts: crate::host::HostRegistry,
     natives: crate::runtime::NativeRegistry,
     errors: Vec<SparError>,
-    current_section: Option<Vec<String>>,
+    warnings: std::cell::RefCell<Vec<naming::NamingWarning>>,
+    current_struct: Option<Vec<String>>,
     current_type_parameters: Vec<TypeParameter>,
     current_native_trusted: bool,
     current_impl: Option<String>,
+    current_impl_type: Option<SparType>,
+    current_trait_signature: bool,
+    active_loop_depth: std::cell::Cell<usize>,
 }
 
 impl Resolver {
+    fn trait_type_matches(expected: &SparType, actual: &SparType, target: &SparType) -> bool {
+        match (expected, actual) {
+            (SparType::Named(name), _) if name == "Self" => {
+                actual == target || matches!(actual, SparType::Named(other) if other == "Self")
+            }
+            (SparType::List(left), SparType::List(right)) => {
+                Self::trait_type_matches(left, right, target)
+            }
+            (
+                SparType::FixedList {
+                    element: left,
+                    length: left_length,
+                },
+                SparType::FixedList {
+                    element: right,
+                    length: right_length,
+                },
+            ) => left_length == right_length && Self::trait_type_matches(left, right, target),
+            (SparType::Tuple(left), SparType::Tuple(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(a, b)| Self::trait_type_matches(a, b, target))
+            }
+            (SparType::Union(left), SparType::Union(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(a, b)| Self::trait_type_matches(a, b, target))
+            }
+            (
+                SparType::Applied {
+                    name: left_name,
+                    arguments: left,
+                },
+                SparType::Applied {
+                    name: right_name,
+                    arguments: right,
+                },
+            ) => {
+                left_name == right_name
+                    && left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(a, b)| Self::trait_type_matches(a, b, target))
+            }
+            (
+                SparType::Function {
+                    params: left,
+                    return_type: left_ret,
+                },
+                SparType::Function {
+                    params: right,
+                    return_type: right_ret,
+                },
+            ) => {
+                left.len() == right.len()
+                    && left.iter().zip(right).all(|(a, b)| {
+                        a.name == b.name && Self::trait_type_matches(&a.ty, &b.ty, target)
+                    })
+                    && Self::trait_type_matches(left_ret, right_ret, target)
+            }
+            _ => expected == actual,
+        }
+    }
+
+    fn supports_map_key_type(&self, ty: &SparType, parameters: &[TypeParameter]) -> bool {
+        match ty {
+            SparType::Str
+            | SparType::Int
+            | SparType::UInt
+            | SparType::Fixed(_)
+            | SparType::Float
+            | SparType::Bool => true,
+            SparType::Named(name) => {
+                self.enum_has_stable_key_equality(name, &mut HashSet::new())
+                    || self.struct_has_key_contract(name)
+            }
+            SparType::Applied { name, arguments } => {
+                self.struct_has_key_contract(name)
+                    && arguments
+                        .iter()
+                        .all(|argument| self.supports_map_key_type(argument, parameters))
+            }
+            SparType::TypeParameter(name) => parameters.iter().any(|parameter| {
+                parameter.name == *name
+                    && ["Eq", "Hash"]
+                        .iter()
+                        .all(|bound| parameter.bounds.iter().any(|declared| declared == bound))
+            }),
+            _ => false,
+        }
+    }
+
+    fn struct_has_key_contract(&self, name: &str) -> bool {
+        self.structs.contains_key(&vec![name.to_string()])
+            && ["Eq", "Hash"].iter().all(|trait_name| {
+                self.traits.get(*trait_name).is_some_and(|declaration| {
+                    trait_identity(declaration).starts_with("builtin::")
+                        && self
+                            .trait_impls
+                            .contains(&(trait_identity(declaration), name.to_string()))
+                })
+            })
+    }
+
+    fn stable_struct_key_field(&self, ty: &SparType) -> bool {
+        match ty {
+            SparType::Str | SparType::Int | SparType::UInt | SparType::Bool => true,
+            SparType::Fixed(kind) => kind.is_integer(),
+            SparType::Named(name) => {
+                self.enum_has_stable_key_equality(name, &mut HashSet::new())
+                    || self.struct_has_key_contract(name)
+            }
+            SparType::Applied { name, arguments } => {
+                self.struct_has_key_contract(name)
+                    && arguments.iter().all(|ty| self.stable_struct_key_field(ty))
+            }
+            _ => false,
+        }
+    }
+
+    fn enum_has_stable_key_equality(&self, name: &str, visiting: &mut HashSet<String>) -> bool {
+        let Some(entry) = self.enums.get(name) else {
+            return false;
+        };
+        if !visiting.insert(name.to_string()) {
+            return false;
+        }
+        // shortcut: payload enums use ordinary Value equality, so recursive
+        // payloads and nested floats need the trait-backed key contract.
+        let stable = entry
+            .variant_fields
+            .values()
+            .flatten()
+            .all(|(_, ty)| match ty {
+                SparType::Str | SparType::Int | SparType::UInt | SparType::Bool => true,
+                SparType::Fixed(kind) if kind.is_integer() => true,
+                SparType::Named(nested) => self.enum_has_stable_key_equality(nested, visiting),
+                _ => false,
+            });
+        visiting.remove(name);
+        stable
+    }
+
     fn function_entry_for_call(&self, name: &str) -> Option<FunctionEntry> {
         let segments: Vec<&str> = name.split("::").collect();
         match segments.as_slice() {
@@ -393,26 +760,55 @@ impl Resolver {
                     span: span.clone(),
                 });
             }
+            for (parameter, argument) in entry.type_parameters.iter().zip(arguments) {
+                if parameter.is_const != matches!(argument, SparType::ConstLength(_)) {
+                    return Err(SparError::ResolveError {
+                        message: format!(
+                            "parameter '{}' expects {}",
+                            parameter.name,
+                            if parameter.is_const {
+                                "a compile-time integer"
+                            } else {
+                                "a type"
+                            }
+                        ),
+                        hint: None,
+                        span: span.clone(),
+                    });
+                }
+            }
             return Ok(());
         }
 
         let segments: Vec<&str> = name.split("::").collect();
-        if segments.len() == 2
-            && (self.hosts.get(segments[0], segments[1]).is_some()
-                || self.natives.get(segments[0], segments[1]).is_some())
-            && !arguments.is_empty()
-        {
-            return Err(SparError::ResolveError {
-                message: format!("native/host function '{name}' does not accept type arguments"),
-                hint: None,
-                span: span.clone(),
-            });
+        if let [namespace, function] = segments.as_slice() {
+            if let Some((_, native)) = self.natives.get(namespace, function) {
+                return validate_external_type_argument_arity(
+                    "native function",
+                    name,
+                    &native.params,
+                    &native.ret,
+                    arguments,
+                    span,
+                );
+            }
+            if let Some(host) = self.hosts.get(namespace, function) {
+                return validate_external_type_argument_arity(
+                    "host function",
+                    name,
+                    &host.params,
+                    &host.ret,
+                    arguments,
+                    span,
+                );
+            }
         }
         Ok(())
     }
 
     fn validate_explicit_type_argument(&self, ty: &SparType, span: &Span) -> Result<(), SparError> {
         match ty {
+            SparType::UInt | SparType::Fixed(_) => Ok(()),
             SparType::TypeParameter(name) => {
                 if self
                     .current_type_parameters
@@ -429,8 +825,10 @@ impl Resolver {
                 }
             }
             SparType::Named(name) => {
-                if matches!(name.as_str(), "Map" | "Lookup" | "Result")
-                    && !self.types.contains_key(name)
+                if matches!(
+                    name.as_str(),
+                    "Map" | "Lookup" | "Result" | "ShellResult" | "MapEntry"
+                ) && !self.types.contains_key(name)
                 {
                     Err(SparError::ResolveError {
                         message: format!("type '{name}' expects 2 type arguments"),
@@ -446,13 +844,10 @@ impl Resolver {
                         hint: None,
                         span: span.clone(),
                     })
-                } else if matches!(name.as_str(), "Record" | "Schema")
+                } else if matches!(name.as_str(), "Record" | "Schema" | "Args")
                     || self.types.contains_key(name)
                     || self.enums.contains_key(name)
-                    || self
-                        .sections
-                        .get(&vec![name.clone()])
-                        .is_some_and(|section| section.canonical)
+                    || self.structs.contains_key(&vec![name.clone()])
                 {
                     Ok(())
                 } else {
@@ -464,7 +859,22 @@ impl Resolver {
                 }
             }
             SparType::Applied { name, arguments } => {
-                if matches!(name.as_str(), "Map" | "Lookup" | "Result") {
+                if name == "Map"
+                    && arguments.first().is_some_and(|key| {
+                        !self.supports_map_key_type(key, &self.current_type_parameters)
+                    })
+                {
+                    let key = &arguments[0];
+                    return Err(SparError::ResolveError {
+                        message: format!("map key type `{}` has no established stable equality and hash contract", crate::typechecker::display_type(key)),
+                        hint: Some("use `string`, `int`, `bool`, `float`, or an enum whose payload fields have stable equality; struct keys need checked Eq and Hash implementations".into()),
+                        span: span.clone(),
+                    });
+                }
+                if matches!(
+                    name.as_str(),
+                    "Map" | "Lookup" | "Result" | "ShellResult" | "MapEntry"
+                ) {
                     if arguments.len() != 2 {
                         return Err(SparError::ResolveError {
                             message: format!(
@@ -519,26 +929,75 @@ impl Resolver {
                         span: span.clone(),
                     });
                 }
+                for (parameter, argument) in entry.type_parameters.iter().zip(arguments) {
+                    if parameter.is_const != matches!(argument, SparType::ConstLength(_)) {
+                        return Err(SparError::ResolveError {
+                            message: format!(
+                                "parameter '{}' expects {}",
+                                parameter.name,
+                                if parameter.is_const {
+                                    "a compile-time integer"
+                                } else {
+                                    "a type"
+                                }
+                            ),
+                            hint: None,
+                            span: span.clone(),
+                        });
+                    }
+                }
                 for argument in arguments {
                     self.validate_explicit_type_argument(argument, span)?;
                 }
                 Ok(())
             }
             SparType::List(inner) => self.validate_explicit_type_argument(inner, span),
+            SparType::FixedList { element, .. } => {
+                self.validate_explicit_type_argument(element, span)
+            }
+            SparType::ConstLength(length) => match length.as_ref() {
+                FixedListLength::Resolved(_) => Ok(()),
+                FixedListLength::Parameter(name)
+                    if self
+                        .current_type_parameters
+                        .iter()
+                        .any(|parameter| parameter.is_const && parameter.name == *name) =>
+                {
+                    Ok(())
+                }
+                _ => Err(SparError::ResolveError {
+                    message: "const argument must be a nonnegative compile-time integer".into(),
+                    hint: None,
+                    span: span.clone(),
+                }),
+            },
+            SparType::Union(members) => {
+                for member in members {
+                    self.validate_explicit_type_argument(member, span)?;
+                }
+                Ok(())
+            }
+            SparType::Tuple(items) => {
+                for item in items {
+                    self.validate_explicit_type_argument(item, span)?;
+                }
+                Ok(())
+            }
             SparType::Function {
                 params,
                 return_type,
             } => {
                 for param in params {
-                    self.validate_explicit_type_argument(param, span)?;
+                    self.validate_explicit_type_argument(&param.ty, span)?;
                 }
                 self.validate_explicit_type_argument(return_type, span)
             }
-            SparType::Str
+            SparType::Any
+            | SparType::Str
             | SparType::Int
             | SparType::Float
             | SparType::Bool
-            | SparType::Section
+            | SparType::InlineRecord
             | SparType::Void
             | SparType::Shell
             | SparType::Error => Ok(()),
@@ -548,9 +1007,10 @@ impl Resolver {
     pub fn new() -> Self {
         Self {
             globals: HashMap::new(),
-            sections: HashMap::new(),
+            structs: HashMap::new(),
             imports: HashMap::new(),
             functions: HashMap::new(),
+            overloads: HashMap::new(),
             types: HashMap::new(),
             enums: HashMap::new(),
             function_groups: HashMap::new(),
@@ -558,13 +1018,20 @@ impl Resolver {
             loaded_exports: HashMap::new(),
             imported_functions: HashMap::new(),
             methods: HashMap::new(),
+            traits: HashMap::new(),
+            trait_impls: HashSet::new(),
+            foreign_structs: HashSet::new(),
             hosts: crate::host::HostRegistry::default(),
             natives: crate::stdlib::native_registry(),
             errors: Vec::new(),
-            current_section: None,
+            warnings: std::cell::RefCell::new(Vec::new()),
+            current_struct: None,
             current_type_parameters: Vec::new(),
             current_native_trusted: false,
             current_impl: None,
+            current_impl_type: None,
+            current_trait_signature: false,
+            active_loop_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -584,9 +1051,10 @@ impl Resolver {
     fn with_loaded(exports: HashMap<String, HashSet<String>>) -> Self {
         Self {
             globals: HashMap::new(),
-            sections: HashMap::new(),
+            structs: HashMap::new(),
             imports: HashMap::new(),
             functions: HashMap::new(),
+            overloads: HashMap::new(),
             types: HashMap::new(),
             enums: HashMap::new(),
             function_groups: HashMap::new(),
@@ -594,6 +1062,9 @@ impl Resolver {
             loaded_exports: exports,
             imported_functions: HashMap::new(),
             methods: HashMap::new(),
+            traits: HashMap::new(),
+            trait_impls: HashSet::new(),
+            foreign_structs: HashSet::new(),
             hosts: crate::host::HostRegistry::default(),
             // Imported-module resolution is still ordinary Spar resolution.
             // In particular, bundled std/prelude functions may contain
@@ -606,10 +1077,14 @@ impl Resolver {
             // `resolve_with_imports_hosts_and_natives`.
             natives: crate::stdlib::native_registry(),
             errors: Vec::new(),
-            current_section: None,
+            warnings: std::cell::RefCell::new(Vec::new()),
+            current_struct: None,
             current_type_parameters: Vec::new(),
             current_native_trusted: false,
             current_impl: None,
+            current_impl_type: None,
+            current_trait_signature: false,
+            active_loop_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -629,7 +1104,8 @@ impl Resolver {
                 .unwrap_or(&li.path)
                 .trim_end_matches(".spar")
                 .to_string();
-            self.loaded_exports.insert(alias, li.exports.clone());
+            self.loaded_exports
+                .insert(alias.clone(), li.exports.clone());
             for (name, declaration) in &li.functions {
                 let entry = self.build_function_entry(declaration);
                 self.imported_functions.insert(
@@ -644,27 +1120,75 @@ impl Resolver {
                     entry,
                 );
             }
+            for (name, declarations) in &li.overloads {
+                let qualified = format!("{alias}::{name}");
+                for declaration in declarations {
+                    let entry = self.build_function_entry(declaration);
+                    self.overloads
+                        .entry(qualified.clone())
+                        .or_default()
+                        .push(entry);
+                }
+            }
+            for group in li.function_groups.values() {
+                self.register_imported_function_group(&alias, group);
+            }
+            for (name, declaration) in &li.enums {
+                self.register_imported_enum(&alias, name, declaration);
+            }
         }
         self.register_native_methods();
         self.register(program);
+        for import in self.imports.values_mut() {
+            if let Some(loaded) = loaded_imports
+                .iter()
+                .find(|loaded| loaded.path == import.path)
+            {
+                import.global_types = loaded.global_types.clone();
+            }
+        }
         self.check_function_group_import_collisions();
+        self.infer_global_types(program);
         self.resolve_program(program);
         self.resolve_function_bodies(program);
+        let named_imports: HashMap<String, LoadedImport> = loaded_imports
+            .iter()
+            .map(|import| {
+                let alias = import
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&import.path)
+                    .trim_end_matches(".spar")
+                    .to_string();
+                (alias, import.clone())
+            })
+            .collect();
+        let (constants, const_errors) =
+            crate::constants::check_program_with_imports(program, &named_imports);
+        self.errors.extend(const_errors);
         if self.errors.is_empty() {
             Ok(SymbolTable {
                 globals: self.globals,
-                sections: self.sections,
+                structs: self.structs,
                 imports: self.imports,
                 functions: self.functions,
+                overloads: self.overloads,
+                overload_selections: Default::default(),
                 imported_functions: self.imported_functions,
                 methods: self.methods,
+                imported_method_targets: HashMap::new(),
+                traits: self.traits,
+                trait_impls: self.trait_impls,
                 types: self.types,
                 enums: self.enums,
                 function_groups: self.function_groups,
                 tasks: self.tasks,
                 hosts: self.hosts.signatures(),
-                natives: self.natives.signatures(),
+                natives: scoped_native_signatures(program, &self.natives),
                 top_level_await: false,
+                constants,
+                warnings: self.warnings.into_inner(),
             })
         } else {
             Err(self.errors)
@@ -697,6 +1221,19 @@ impl Resolver {
         hosts: crate::host::HostRegistry,
         natives: crate::runtime::NativeRegistry,
     ) -> Result<SymbolTable, Vec<SparError>> {
+        Self::resolve_with_imports_hosts_and_natives_with_warnings(program, loaded, hosts, natives)
+            .0
+    }
+
+    pub fn resolve_with_imports_hosts_and_natives_with_warnings(
+        program: &Program,
+        loaded: &HashMap<String, LoadedImport>,
+        hosts: crate::host::HostRegistry,
+        natives: crate::runtime::NativeRegistry,
+    ) -> (
+        Result<SymbolTable, Vec<SparError>>,
+        Vec<naming::NamingWarning>,
+    ) {
         // Build alias → exported names map
         let exports: HashMap<String, HashSet<String>> = loaded
             .iter()
@@ -707,35 +1244,194 @@ impl Resolver {
         r.hosts = hosts;
         r.natives = natives;
         r.register_native_methods();
+        let mut imported_method_targets = HashMap::new();
         for (alias, loaded_import) in loaded {
             for (name, declaration) in &loaded_import.functions {
                 let entry = r.build_function_entry(declaration);
                 r.imported_functions
                     .insert(format!("{alias}::{name}"), entry);
             }
+            for (name, declarations) in &loaded_import.overloads {
+                let qualified = format!("{alias}::{name}");
+                for declaration in declarations {
+                    let entry = r.build_function_entry(declaration);
+                    r.overloads
+                        .entry(qualified.clone())
+                        .or_default()
+                        .push(entry);
+                }
+            }
+            for group in loaded_import.function_groups.values() {
+                r.register_imported_function_group(alias, group);
+            }
+            for (name, declaration) in &loaded_import.enums {
+                r.register_imported_enum(alias, name, declaration);
+            }
+            for (name, declaration) in &loaded_import.structs {
+                let qualified = format!("{alias}::{name}");
+                let ty = declaration.type_decl();
+                r.types.insert(
+                    qualified.clone(),
+                    TypeEntry {
+                        type_parameters: ty.type_parameters,
+                        alias: ty.alias,
+                        fields: ty.fields,
+                        exported: false,
+                        span: declaration.span.clone(),
+                    },
+                );
+                let fields = declaration
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ObjectItem::Field(field) => Some((
+                            field.name.clone(),
+                            FieldEntry {
+                                ty: field.ty.clone(),
+                                is_private: field.is_private,
+                                span: field.span.clone(),
+                            },
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                r.structs.insert(
+                    vec![qualified],
+                    StructEntry {
+                        fields,
+                        type_binding: declaration
+                            .type_binding
+                            .as_ref()
+                            .map(|binding| binding.ty.clone()),
+                        exported: false,
+                        private: true,
+                        span: declaration.span.clone(),
+                    },
+                );
+            }
+            for (canonical, declaration) in &loaded_import.hidden_structs {
+                let ty = declaration.type_decl();
+                r.types.entry(canonical.clone()).or_insert(TypeEntry {
+                    type_parameters: ty.type_parameters,
+                    alias: ty.alias,
+                    fields: ty.fields,
+                    exported: false,
+                    span: declaration.span.clone(),
+                });
+                let fields = declaration
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ObjectItem::Field(field) => Some((
+                            field.name.clone(),
+                            FieldEntry {
+                                ty: field.ty.clone(),
+                                is_private: field.is_private,
+                                span: field.span.clone(),
+                            },
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                r.structs
+                    .entry(vec![canonical.clone()])
+                    .or_insert(StructEntry {
+                        fields,
+                        type_binding: declaration
+                            .type_binding
+                            .as_ref()
+                            .map(|binding| binding.ty.clone()),
+                        exported: false,
+                        private: true,
+                        span: declaration.span.clone(),
+                    });
+            }
+            for (name, methods) in &loaded_import.methods {
+                let owner = format!("{alias}::{name}");
+                for method in methods {
+                    let method_name = method.declaration.function.name.clone();
+                    let function = r.build_function_entry(&method.declaration.function);
+                    if method.declaration.receiver.is_none() && !function.is_private {
+                        r.imported_functions
+                            .insert(format!("{owner}::{method_name}"), function.clone());
+                    }
+                    let entry = MethodEntry {
+                        function,
+                        owner: owner.clone(),
+                        has_receiver: method.declaration.receiver.is_some(),
+                        receiver_mutable: method
+                            .declaration
+                            .receiver
+                            .as_ref()
+                            .is_some_and(|receiver| receiver.mutable),
+                        is_constructor: method
+                            .declaration
+                            .function
+                            .attributes
+                            .iter()
+                            .any(|attribute| attribute.name == "constructor"),
+                        native_method: None,
+                    };
+                    if r.methods
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(method_name.clone(), entry)
+                        .is_some()
+                    {
+                        r.push_error(
+                            format!(
+                                "method '{method_name}' is already defined for struct '{owner}'"
+                            ),
+                            method.declaration.function.name_span.clone(),
+                        );
+                    }
+                    imported_method_targets.insert(
+                        format!("{owner}::{method_name}"),
+                        (alias.clone(), method.module_owner.clone()),
+                    );
+                }
+            }
         }
         r.register(program);
+        for (alias, import) in &mut r.imports {
+            if let Some(loaded_import) = loaded.get(alias) {
+                import.global_types = loaded_import.global_types.clone();
+            }
+        }
         r.check_function_group_import_collisions();
+        r.infer_global_types(program);
         r.resolve_program(program);
         r.resolve_function_bodies(program);
+        let (constants, const_errors) =
+            crate::constants::check_program_with_imports(program, loaded);
+        r.errors.extend(const_errors);
+        let warnings = r.warnings.into_inner();
         if r.errors.is_empty() {
-            Ok(SymbolTable {
+            let symbols = SymbolTable {
                 globals: r.globals,
-                sections: r.sections,
+                structs: r.structs,
                 imports: r.imports,
                 functions: r.functions,
+                overloads: r.overloads,
+                overload_selections: Default::default(),
                 imported_functions: r.imported_functions,
                 methods: r.methods,
+                imported_method_targets,
+                traits: r.traits,
+                trait_impls: r.trait_impls,
                 types: r.types,
                 enums: r.enums,
                 function_groups: r.function_groups,
                 tasks: r.tasks,
                 hosts: r.hosts.signatures(),
-                natives: r.natives.signatures(),
+                natives: scoped_native_signatures(program, &r.natives),
                 top_level_await: false,
-            })
+                constants,
+                warnings: warnings.clone(),
+            };
+            (Ok(symbols), warnings)
         } else {
-            Err(r.errors)
+            (Err(r.errors), warnings)
         }
     }
 
@@ -856,6 +1552,12 @@ fn collect_type_parameters(ty: &SparType, out: &mut Vec<String>) {
     match ty {
         SparType::TypeParameter(name) => out.push(name.clone()),
         SparType::List(inner) => collect_type_parameters(inner, out),
+        SparType::FixedList { element, .. } => collect_type_parameters(element, out),
+        SparType::Tuple(items) => {
+            for item in items {
+                collect_type_parameters(item, out);
+            }
+        }
         SparType::Applied { arguments, .. } => {
             for argument in arguments {
                 collect_type_parameters(argument, out);
@@ -866,7 +1568,7 @@ fn collect_type_parameters(ty: &SparType, out: &mut Vec<String>) {
             return_type,
         } => {
             for param in params {
-                collect_type_parameters(param, out);
+                collect_type_parameters(&param.ty, out);
             }
             collect_type_parameters(return_type, out);
         }
@@ -874,24 +1576,71 @@ fn collect_type_parameters(ty: &SparType, out: &mut Vec<String>) {
     }
 }
 
+fn external_type_parameter_names(params: &[(String, SparType)], ret: &SparType) -> Vec<String> {
+    let mut names = Vec::new();
+    for (_, ty) in params {
+        collect_type_parameters(ty, &mut names);
+    }
+    collect_type_parameters(ret, &mut names);
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
+}
+
+fn validate_external_type_argument_arity(
+    kind: &str,
+    name: &str,
+    params: &[(String, SparType)],
+    ret: &SparType,
+    arguments: &[SparType],
+    span: &Span,
+) -> Result<(), SparError> {
+    let arity = external_type_parameter_names(params, ret).len();
+    if arity == 0 && !arguments.is_empty() {
+        return Err(SparError::ResolveError {
+            message: format!("{kind} '{name}' does not accept type arguments"),
+            hint: None,
+            span: span.clone(),
+        });
+    }
+    if arguments.len() > arity {
+        return Err(SparError::ResolveError {
+            message: format!(
+                "{kind} '{name}' accepts at most {arity} type argument{}, found {}",
+                if arity == 1 { "" } else { "s" },
+                arguments.len()
+            ),
+            hint: None,
+            span: span.clone(),
+        });
+    }
+    Ok(())
+}
+
 // ── Pass 1: Registration ──────────────────────────────────────────────────────
 
 impl Resolver {
     fn register(&mut self, program: &Program) {
         for item in &program.items {
+            if let TopLevelItem::Trait(decl) = item {
+                self.register_trait(decl);
+            }
+        }
+        for item in &program.items {
             match item {
                 TopLevelItem::Import(decl) => self.register_import(decl),
-                TopLevelItem::Var(decl) => self.register_var(decl),
+                TopLevelItem::Var(_) => {}
                 TopLevelItem::Dynamic(decl) => self.register_dynamic(decl),
-                TopLevelItem::Section(decl) => self.register_section(decl),
+                TopLevelItem::Struct(decl) => self.register_struct(decl),
+                TopLevelItem::Trait(_) => {}
                 TopLevelItem::Impl(_) => {}
                 TopLevelItem::Function(decl) => self.register_function(decl),
-                TopLevelItem::SchemaSection(_) => {}
+                TopLevelItem::Schema(_) => {}
                 TopLevelItem::Type(decl) => self.register_type(decl),
                 TopLevelItem::Enum(decl) => self.register_enum(decl),
                 TopLevelItem::FunctionGroup(decl) => self.register_function_group(decl),
                 TopLevelItem::SchemaFrom(_) => {} // never reaches the resolver — schema files aren't resolved (loader.rs handles them out-of-band)
-                TopLevelItem::Task(decl) => self.register_task(decl),
+                TopLevelItem::Task(_) => {}
                 TopLevelItem::Statement(_) => {}
             }
         }
@@ -900,9 +1649,60 @@ impl Resolver {
                 self.register_impl(decl);
             }
         }
+        for item in &program.items {
+            match item {
+                TopLevelItem::Var(decl) => self.register_var(decl),
+                TopLevelItem::Task(decl) => self.register_task(decl),
+                _ => {}
+            }
+        }
+        for item in &program.items {
+            let TopLevelItem::Impl(decl) = item else {
+                continue;
+            };
+            if decl.trait_name.as_deref() != Some("Hash") {
+                continue;
+            }
+            let Some(owner) = self.impl_target_name(&decl.target) else {
+                continue;
+            };
+            if !self.struct_has_key_contract(&owner) {
+                self.push_error(format!("Hash for '{owner}' requires Eq"), decl.span.clone());
+                continue;
+            }
+            let fields: Vec<_> = self
+                .structs
+                .get(&vec![owner.clone()])
+                .into_iter()
+                .flat_map(|entry| {
+                    entry.fields.iter().filter_map(|(name, field)| {
+                        field.ty.as_ref().map(|ty| (name.clone(), ty.clone()))
+                    })
+                })
+                .collect();
+            for (field, ty) in fields {
+                if !self.stable_struct_key_field(&ty)
+                    && !matches!(&ty, SparType::TypeParameter(name) if decl.type_parameters.iter().any(|parameter| parameter.name == *name && parameter.bounds.contains(&"Eq".to_string()) && parameter.bounds.contains(&"Hash".to_string())))
+                {
+                    self.push_error(
+                        format!(
+                            "field '{field}' of '{owner}' lacks a stable Eq and Hash key contract"
+                        ),
+                        decl.span.clone(),
+                    );
+                }
+            }
+        }
     }
 
     fn register_type(&mut self, decl: &TypeDecl) {
+        if decl.name == "Self" {
+            self.push_error(
+                "`Self` is reserved for the implementing type",
+                decl.name_span.clone(),
+            );
+            return;
+        }
         if decl.name == "Schema" {
             self.push_error(
                 "'Schema' is reserved and cannot be used as a type name — \
@@ -947,6 +1747,7 @@ impl Resolver {
             decl.name.clone(),
             TypeEntry {
                 type_parameters: decl.type_parameters.clone(),
+                alias: decl.alias.clone(),
                 fields: decl.fields.clone(),
                 exported: decl.exported,
                 span: decl.span.clone(),
@@ -955,6 +1756,13 @@ impl Resolver {
     }
 
     fn register_enum(&mut self, decl: &EnumDecl) {
+        if decl.name == "Self" {
+            self.push_error(
+                "`Self` is reserved for the implementing type",
+                decl.name_span.clone(),
+            );
+            return;
+        }
         if !naming::is_pascal_case(&decl.name) {
             self.push_error_hint(
                 format!(
@@ -986,10 +1794,43 @@ impl Resolver {
             return;
         }
 
+        // A payload variant is callable as `Enum::Variant(field: value, ...)`; registering it as a
+        // function lets name resolution and type checking treat it like any other call. The
+        // lowerer turns the call into a variant value instead of a function call.
+        for variant in decl
+            .variants
+            .iter()
+            .filter(|variant| !variant.fields.is_empty())
+        {
+            self.functions.insert(
+                format!("{}::{}", decl.name, variant.name),
+                FunctionEntry {
+                    type_parameters: Vec::new(),
+                    params: variant.fields.clone(),
+                    default_params: HashSet::new(),
+                    ret: SparType::Named(decl.name.clone()),
+                    is_async: false,
+                    is_const: false,
+                    span: decl.span.clone(),
+                    closure_deps: HashSet::new(),
+                    is_private: false,
+                },
+            );
+        }
         self.enums.insert(
             decl.name.clone(),
             EnumEntry {
-                variants: decl.variants.clone(),
+                variants: decl
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect(),
+                variant_fields: decl
+                    .variants
+                    .iter()
+                    .filter(|variant| !variant.fields.is_empty())
+                    .map(|variant| (variant.name.clone(), variant.fields.clone()))
+                    .collect(),
                 exported: decl.exported,
                 span: decl.span.clone(),
             },
@@ -997,15 +1838,78 @@ impl Resolver {
     }
 
     fn register_function(&mut self, decl: &FunctionDecl) {
-        if self.functions.contains_key(&decl.name) {
-            self.push_error(
-                format!("function '{}' is already defined", decl.name),
-                decl.name_span.clone(),
-            );
-            return;
-        }
         let entry = self.build_function_entry(decl);
-        self.functions.insert(decl.name.clone(), entry);
+        if let Some(first) = self.functions.get(&decl.name) {
+            let same_parameters = |other: &FunctionEntry| {
+                other.params.len() == entry.params.len()
+                    && other
+                        .params
+                        .iter()
+                        .zip(&entry.params)
+                        .all(|(left, right)| left == right)
+            };
+            if same_parameters(first)
+                || self
+                    .overloads
+                    .get(&decl.name)
+                    .is_some_and(|others| others.iter().any(same_parameters))
+            {
+                self.push_error(
+                    format!(
+                        "function '{}' has a duplicate parameter signature",
+                        decl.name
+                    ),
+                    decl.name_span.clone(),
+                );
+            } else {
+                self.overloads
+                    .entry(decl.name.clone())
+                    .or_default()
+                    .push(entry);
+            }
+        } else {
+            self.functions.insert(decl.name.clone(), entry);
+        }
+    }
+
+    fn register_imported_function_group(&mut self, alias: &str, group: &FunctionGroupDecl) {
+        for declaration in group
+            .functions
+            .iter()
+            .filter(|function| !function.is_private)
+        {
+            let qualified = format!("{alias}::{}::{}", group.name, declaration.name);
+            let entry = self.build_function_entry(declaration);
+            match self.imported_functions.entry(qualified.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    self.overloads.entry(qualified).or_default().push(entry);
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+            }
+        }
+    }
+
+    fn register_imported_enum(&mut self, alias: &str, name: &str, declaration: &EnumDecl) {
+        self.enums.insert(
+            format!("{alias}::{name}"),
+            EnumEntry {
+                variants: declaration
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect(),
+                variant_fields: declaration
+                    .variants
+                    .iter()
+                    .filter(|variant| !variant.fields.is_empty())
+                    .map(|variant| (variant.name.clone(), variant.fields.clone()))
+                    .collect(),
+                exported: false,
+                span: declaration.span.clone(),
+            },
+        );
     }
 
     /// Builds a `FunctionEntry` for a single function declaration — naming
@@ -1015,36 +1919,30 @@ impl Resolver {
     /// insert into any map — callers own that.
     fn build_function_entry(&mut self, decl: &FunctionDecl) -> FunctionEntry {
         self.validate_type_parameters(&decl.type_parameters);
-        if !naming::is_camel_case(&decl.name) {
+        if !naming::is_lower_camel_case(&decl.name) {
             self.push_error_hint(
-                format!(
-                    "function name '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                    decl.name
-                ),
-                Some(naming::camel_case_hint(&decl.name)),
+                format!("function name '{}' must be lowerCamelCase", decl.name),
+                Some(naming::lower_camel_case_hint(&decl.name)),
                 decl.name_span.clone(),
             );
             // continue — still register so subsequent errors can be found
         }
         let mut params: Vec<(String, SparType)> = Vec::new();
         for param in &decl.params {
-            if matches!(param.ty, SparType::Section) {
+            if matches!(param.ty, SparType::InlineRecord) {
                 self.push_error(
                     format!(
-                        "param '{}': section type is not allowed for function parameters",
+                        "param '{}': struct type is not allowed for function parameters",
                         param.name
                     ),
                     param.span.clone(),
                 );
                 // Do NOT return — collect further errors
             }
-            if !naming::is_camel_case(&param.name) {
+            if !naming::is_lower_camel_case(&param.name) {
                 self.push_error_hint(
-                    format!(
-                        "param '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                        param.name
-                    ),
-                    Some(naming::camel_case_hint(&param.name)),
+                    format!("param '{}' must be lowerCamelCase", param.name),
+                    Some(naming::lower_camel_case_hint(&param.name)),
                     param.span.clone(),
                 );
             }
@@ -1061,6 +1959,7 @@ impl Resolver {
                 .collect(),
             ret: decl.ret.clone(),
             is_async: decl.is_async,
+            is_const: decl.is_const,
             span: decl.name_span.clone(),
             closure_deps: HashSet::new(), // computed in Pass 3
             is_private: decl.is_private,
@@ -1088,18 +1987,30 @@ impl Resolver {
 
         let mut functions: HashMap<String, FunctionEntry> = HashMap::new();
         for f in &decl.functions {
-            if functions.contains_key(&f.name) {
-                self.push_error(
-                    format!(
-                        "function '{}' is already defined in functionGroup '{}'",
-                        f.name, decl.name
-                    ),
-                    f.name_span.clone(),
-                );
-                continue;
-            }
             let entry = self.build_function_entry(f);
-            functions.insert(f.name.clone(), entry);
+            if let Some(first) = functions.get(&f.name) {
+                let qualified = format!("{}::{}", decl.name, f.name);
+                let duplicate = std::iter::once(first)
+                    .chain(self.overloads.get(&qualified).into_iter().flatten())
+                    .any(|other| {
+                        other.params.len() == entry.params.len()
+                            && other
+                                .params
+                                .iter()
+                                .zip(&entry.params)
+                                .all(|(left, right)| left == right)
+                    });
+                if duplicate {
+                    self.push_error(
+                        format!("function '{}' has a duplicate parameter signature in functionGroup '{}'", f.name, decl.name),
+                        f.name_span.clone(),
+                    );
+                } else {
+                    self.overloads.entry(qualified).or_default().push(entry);
+                }
+            } else {
+                functions.insert(f.name.clone(), entry);
+            }
         }
 
         self.function_groups.insert(
@@ -1116,7 +2027,7 @@ impl Resolver {
         match ty {
             SparType::Named(name) => Some(name.clone()),
             SparType::Applied { name, .. } => Some(name.clone()),
-            SparType::Str => Some("str".into()),
+            SparType::Str => Some("string".into()),
             SparType::List(_) => Some("List".into()),
             _ => None,
         }
@@ -1131,12 +2042,17 @@ impl Resolver {
                 collect_type_parameters(ty, &mut type_parameter_names);
             }
             collect_type_parameters(&signature.ret, &mut type_parameter_names);
+            if owner == "Any" && name == "is" {
+                type_parameter_names.push("T".into());
+            }
             type_parameter_names.sort();
             type_parameter_names.dedup();
             let type_parameters = type_parameter_names
                 .into_iter()
                 .map(|name| TypeParameter {
                     name,
+                    bounds: Vec::new(),
+                    is_const: false,
                     span: Span::dummy(),
                 })
                 .collect();
@@ -1151,6 +2067,7 @@ impl Resolver {
                     signature.execution,
                     crate::runtime::NativeExecutionKind::Async
                 ),
+                is_const: false,
                 span: Span::dummy(),
                 closure_deps: HashSet::new(),
                 is_private: signature.private,
@@ -1161,11 +2078,78 @@ impl Resolver {
                     function,
                     owner,
                     has_receiver: true,
-                    receiver_mutable: false,
+                    receiver_mutable: signature.receiver_mode.is_mutable(),
+                    is_constructor: false,
                     native_method: Some(signature.id),
                 },
             );
         }
+    }
+
+    fn register_trait(&mut self, decl: &TraitDecl) {
+        if decl.name == "Self" {
+            self.push_error(
+                "`Self` is reserved for the implementing type",
+                decl.name_span.clone(),
+            );
+            return;
+        }
+        if self.traits.contains_key(&decl.name) {
+            self.push_error(
+                format!("trait '{}' is already defined", decl.name),
+                decl.name_span.clone(),
+            );
+            return;
+        }
+        let mut names = HashSet::new();
+        for method in &decl.methods {
+            if !naming::is_lower_camel_case(&method.function.name) {
+                self.push_error_hint(
+                    format!(
+                        "method name '{}' must be lowerCamelCase",
+                        method.function.name
+                    ),
+                    Some(naming::lower_camel_case_hint(&method.function.name)),
+                    method.function.name_span.clone(),
+                );
+            }
+            for param in &method.function.params {
+                if !naming::is_lower_camel_case(&param.name) {
+                    self.push_error_hint(
+                        format!("param '{}' must be lowerCamelCase", param.name),
+                        Some(naming::lower_camel_case_hint(&param.name)),
+                        param.span.clone(),
+                    );
+                }
+            }
+            if !names.insert(method.function.name.as_str()) {
+                self.push_error(
+                    format!(
+                        "trait '{}' repeats method '{}'",
+                        decl.name, method.function.name
+                    ),
+                    method.function.name_span.clone(),
+                );
+            }
+            if !method.function.type_parameters.is_empty() {
+                self.push_error(
+                    "generic trait methods require checked bounds and are not supported yet",
+                    method.function.name_span.clone(),
+                );
+            }
+            if method
+                .function
+                .params
+                .iter()
+                .any(|parameter| parameter.default.is_some())
+            {
+                self.push_error(
+                    "default trait method parameters are not supported yet",
+                    method.function.name_span.clone(),
+                );
+            }
+        }
+        self.traits.insert(decl.name.clone(), decl.clone());
     }
 
     fn register_impl(&mut self, decl: &ImplDecl) {
@@ -1174,22 +2158,119 @@ impl Resolver {
             return;
         };
         let path = vec![owner.clone()];
-        let Some(section) = self.sections.get(&path) else {
+        let Some(_) = self.structs.get(&path) else {
             self.push_error(
                 format!("impl target '{owner}' must be a struct"),
                 decl.span.clone(),
             );
             return;
         };
-        if !section.canonical {
-            self.push_error(
-                format!("impl target '{owner}' must be a struct"),
-                decl.span.clone(),
-            );
-            return;
+        if let Some(trait_name) = &decl.trait_name {
+            let Some(requirement) = self.traits.get(trait_name).cloned() else {
+                self.push_error(
+                    format!("trait '{trait_name}' is not declared or imported"),
+                    decl.span.clone(),
+                );
+                return;
+            };
+            let trait_identity = trait_identity(&requirement);
+            if !self.trait_impls.insert((trait_identity, owner.clone())) {
+                self.push_error(
+                    format!("trait '{trait_name}' is already implemented for '{owner}'"),
+                    decl.span.clone(),
+                );
+                return;
+            }
+            if decl.origin.is_none()
+                && requirement.origin_package
+                && self.foreign_structs.contains(&owner)
+            {
+                self.push_error(format!("orphan impl: ownership of imported trait '{trait_name}' and imported type '{owner}' cannot be proven in this source"), decl.span.clone());
+                return;
+            }
+            for required in &requirement.methods {
+                let expected = &required.function;
+                let Some(actual) = decl
+                    .methods
+                    .iter()
+                    .find(|method| method.function.name == expected.name)
+                else {
+                    self.push_error(
+                        format!(
+                            "impl {trait_name} for {owner} is missing method '{}'",
+                            expected.name
+                        ),
+                        decl.span.clone(),
+                    );
+                    continue;
+                };
+                let found = &actual.function;
+                let expected_types_match =
+                    expected
+                        .params
+                        .iter()
+                        .zip(&found.params)
+                        .all(|(required, supplied)| {
+                            required.name == supplied.name
+                                && Self::trait_type_matches(
+                                    &required.ty,
+                                    &supplied.ty,
+                                    &decl.target,
+                                )
+                                && required.default.is_some() == supplied.default.is_some()
+                        });
+                if expected.params.len() != found.params.len()
+                    || !expected_types_match
+                    || !Self::trait_type_matches(&expected.ret, &found.ret, &decl.target)
+                    || expected.is_async != found.is_async
+                    || required.receiver.as_ref().map(|receiver| receiver.mutable)
+                        != actual.receiver.as_ref().map(|receiver| receiver.mutable)
+                    || found.is_private
+                {
+                    self.push_error(
+                        format!(
+                            "method '{}' does not match trait '{trait_name}' signature",
+                            expected.name
+                        ),
+                        found.name_span.clone(),
+                    );
+                }
+            }
+            for extra in &decl.methods {
+                if !requirement
+                    .methods
+                    .iter()
+                    .any(|method| method.function.name == extra.function.name)
+                {
+                    self.push_error(
+                        format!(
+                            "method '{}' is not declared by trait '{trait_name}'",
+                            extra.function.name
+                        ),
+                        extra.function.name_span.clone(),
+                    );
+                }
+            }
         }
         for method in &decl.methods {
             let name = method.function.name.clone();
+            let is_constructor = method
+                .function
+                .attributes
+                .iter()
+                .any(|attribute| attribute.name == "constructor");
+            if is_constructor
+                && self
+                    .methods
+                    .get(&owner)
+                    .is_some_and(|methods| methods.values().any(|entry| entry.is_constructor))
+            {
+                self.push_error(
+                    format!("struct '{owner}' has more than one #[constructor] method"),
+                    method.function.name_span.clone(),
+                );
+                continue;
+            }
             if self
                 .methods
                 .get(&owner)
@@ -1202,14 +2283,20 @@ impl Resolver {
                 });
                 continue;
             }
+            let mut function = self.build_function_entry(&method.function);
+            for (_, ty) in &mut function.params {
+                *ty = crate::typechecker::replace_trait_self(ty, &decl.target);
+            }
+            function.ret = crate::typechecker::replace_trait_self(&function.ret, &decl.target);
             let entry = MethodEntry {
-                function: self.build_function_entry(&method.function),
+                function,
                 owner: owner.clone(),
                 has_receiver: method.receiver.is_some(),
                 receiver_mutable: method
                     .receiver
                     .as_ref()
                     .is_some_and(|receiver| receiver.mutable),
+                is_constructor,
                 native_method: None,
             };
             self.methods
@@ -1227,7 +2314,7 @@ impl Resolver {
             );
             return;
         }
-        if !naming::is_pascal_case(&decl.name) {
+        if !naming::is_pascal_case(decl.name.rsplit("::").next().unwrap_or(&decl.name)) {
             self.push_error_hint(
                 format!(
                     "task name '{}' must be PascalCase (start with an uppercase letter, no underscores)",
@@ -1247,6 +2334,18 @@ impl Resolver {
             decl.name.clone(),
             TaskEntry {
                 params,
+                default_params: decl
+                    .params
+                    .iter()
+                    .filter(|param| param.default.is_some() || param.variadic)
+                    .map(|param| param.name.clone())
+                    .collect(),
+                variadic_params: decl
+                    .params
+                    .iter()
+                    .filter(|param| param.variadic)
+                    .map(|param| param.name.clone())
+                    .collect(),
                 depends_on,
                 span: decl.span.clone(),
                 name_span: decl.name_span.clone(),
@@ -1259,8 +2358,9 @@ impl Resolver {
         // TypeSelective imports are already spliced away by
         // loader::expand_imports before resolve ever runs — only a plain
         // aliased import reaches this function.
-        let ImportKind::Aliased(alias) = &decl.kind else {
-            return;
+        let alias = match &decl.kind {
+            ImportKind::Aliased(alias) | ImportKind::Bare(alias) => alias,
+            _ => return,
         };
 
         let namespace = alias.clone().unwrap_or_else(|| {
@@ -1272,13 +2372,13 @@ impl Resolver {
                 .to_string()
         });
 
-        if !naming::is_camel_case(&namespace) {
+        if !naming::is_value_name(&namespace) {
             self.push_error_hint(
                 format!(
-                    "import alias '{}' must be camelCase (start with a lowercase letter, no underscores)",
+                    "import alias '{}' must start with a lowercase letter (snake_case or camelCase)",
                     namespace
                 ),
-                Some(naming::camel_case_hint(&namespace)),
+                Some(naming::value_name_hint(&namespace)),
                 decl.span.clone(),
             );
         }
@@ -1296,8 +2396,146 @@ impl Resolver {
             ImportEntry {
                 path: decl.path.clone(),
                 span: decl.span.clone(),
+                global_types: HashMap::new(),
             },
         );
+    }
+
+    fn warn_const_name(&self, name: &str, span: &Span) {
+        let Some(warning) = naming::NamingWarning::for_const(name, span) else {
+            return;
+        };
+        let mut warnings = self.warnings.borrow_mut();
+        if !warnings.iter().any(|existing| {
+            existing.span.file == warning.span.file
+                && existing.span.start == warning.span.start
+                && existing.message == warning.message
+        }) {
+            warnings.push(warning);
+        }
+    }
+
+    fn inference_symbols(&self, program: &Program) -> SymbolTable {
+        SymbolTable {
+            globals: self.globals.clone(),
+            structs: self.structs.clone(),
+            imports: self.imports.clone(),
+            functions: self.functions.clone(),
+            overloads: self.overloads.clone(),
+            overload_selections: Default::default(),
+            imported_functions: self.imported_functions.clone(),
+            methods: self.methods.clone(),
+            imported_method_targets: HashMap::new(),
+            traits: self.traits.clone(),
+            trait_impls: self.trait_impls.clone(),
+            types: self.types.clone(),
+            enums: self.enums.clone(),
+            function_groups: self.function_groups.clone(),
+            tasks: self.tasks.clone(),
+            hosts: self.hosts.signatures(),
+            natives: scoped_native_signatures(program, &self.natives),
+            top_level_await: false,
+            constants: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn infer_global_types(&mut self, program: &Program) {
+        let declarations: HashMap<_, _> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TopLevelItem::Var(decl) if decl.ty.is_none() => Some((decl.name.clone(), decl)),
+                _ => None,
+            })
+            .collect();
+        if declarations.is_empty() || !self.errors.is_empty() {
+            return;
+        }
+
+        let mut symbols = self.inference_symbols(program);
+        // Runtime initialization must ignore closure bodies: they run later.
+        // Type inference must still know the types of globals captured by a
+        // closure whose return type is inferred from its body.
+        let mut graph = crate::evaluator::Evaluator::dependency_graph(program, &symbols);
+        for (name, decl) in &declarations {
+            if let Some(value) = &decl.value {
+                let mut type_deps = HashSet::new();
+                self.collect_closure_deps_expr(value, &HashSet::new(), &mut type_deps);
+                graph
+                    .entry(DeclId::Global(name.clone()))
+                    .or_default()
+                    .extend(type_deps);
+            }
+        }
+        let mut pending: HashSet<String> = declarations.keys().cloned().collect();
+        let mut failed = HashSet::new();
+        while !pending.is_empty() {
+            let mut ready: Vec<_> = pending
+                .iter()
+                .filter(|name| {
+                    graph
+                        .get(&DeclId::Global((*name).clone()))
+                        .is_none_or(|deps| {
+                            deps.iter().all(|dep| match dep {
+                                DeclId::Global(name) => !pending.contains(name),
+                                DeclId::Struct(_) => true,
+                            })
+                        })
+                })
+                .cloned()
+                .collect();
+            ready.sort();
+            if ready.is_empty() {
+                let mut names: Vec<_> = pending.into_iter().collect();
+                names.sort();
+                let span = declarations[&names[0]].span.clone();
+                self.push_error(
+                    format!("cyclic inferred variable types: {}", names.join(", ")),
+                    span,
+                );
+                return;
+            }
+            for name in ready {
+                pending.remove(&name);
+                let decl = declarations[&name];
+                let Some(value) = &decl.value else {
+                    self.push_error(
+                        format!("cannot infer type of variable '{name}' without an initializer"),
+                        decl.span.clone(),
+                    );
+                    failed.insert(name);
+                    continue;
+                };
+                let failed_dependency =
+                    graph
+                        .get(&DeclId::Global(name.clone()))
+                        .is_some_and(|deps| {
+                            deps.iter().any(|dep| {
+                        matches!(dep, DeclId::Global(dependency) if failed.contains(dependency))
+                    })
+                        });
+                let inferred = (!failed_dependency)
+                    .then(|| crate::typechecker::TypeChecker::infer_expression(value, &symbols))
+                    .flatten()
+                    .filter(|ty| !matches!(ty, SparType::Void | SparType::InlineRecord));
+                let Some(ty) = inferred else {
+                    self.push_error_hint(
+                        format!("cannot infer type of variable '{name}'"),
+                        Some("add an explicit type annotation".into()),
+                        decl.span.clone(),
+                    );
+                    failed.insert(name);
+                    continue;
+                };
+                if let Some(GlobalEntry::Var { ty: target, .. }) = self.globals.get_mut(&name) {
+                    *target = ty.clone();
+                }
+                if let Some(GlobalEntry::Var { ty: target, .. }) = symbols.globals.get_mut(&name) {
+                    *target = ty;
+                }
+            }
+        }
     }
 
     fn register_var(&mut self, decl: &VarDecl) {
@@ -1311,24 +2549,21 @@ impl Resolver {
             );
             return;
         }
-        if !naming::is_camel_case(&decl.name) {
+        if decl.is_const {
+            self.warn_const_name(&decl.name, &decl.span);
+        } else if !naming::is_lower_camel_case(&decl.name) {
             self.push_error_hint(
-                format!(
-                    "variable '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                    decl.name
-                ),
-                Some(naming::camel_case_hint(&decl.name)),
+                format!("variable '{}' must be lowerCamelCase", decl.name),
+                Some(naming::lower_camel_case_hint(&decl.name)),
                 decl.span.clone(),
             );
         }
         self.globals.insert(
             decl.name.clone(),
             GlobalEntry::Var {
-                ty: decl.ty.clone(),
-                optional: decl.optional,
+                ty: decl.ty.clone().unwrap_or(SparType::Any),
                 exported: decl.exported,
                 mutable: decl.mutable,
-                emit: decl.is_emit(),
                 span: decl.span.clone(),
             },
         );
@@ -1348,42 +2583,46 @@ impl Resolver {
         self.globals.insert(
             decl.name.clone(),
             GlobalEntry::Dynamic {
-                optional: decl.optional,
                 span: decl.span.clone(),
             },
         );
     }
 
-    fn register_section(&mut self, decl: &SectionDecl) {
-        if decl.path.first().is_some_and(|s| s == "global") {
+    fn register_struct(&mut self, decl: &StructDecl) {
+        if decl.name == "Self" {
             self.push_error(
-                "`global` is a reserved namespace and cannot be used as a section name",
+                "`Self` is reserved for the implementing type",
+                decl.span.clone(),
+            );
+            return;
+        }
+        if decl.origin_package {
+            self.foreign_structs.insert(decl.name.clone());
+        }
+        self.register_type(&decl.type_decl());
+        if decl.name == "global" {
+            self.push_error(
+                "`global` is a reserved namespace and cannot be used as a struct name",
                 decl.span.clone(),
             );
             return;
         }
 
-        // Naming: section names must be PascalCase
-        if let Some(name) = decl.path.first() {
-            if !naming::is_pascal_case(name) {
-                self.push_error_hint(
-                    format!(
-                        "section name '{}' must be PascalCase (start with an uppercase letter, no underscores)",
-                        name
-                    ),
-                    Some(naming::pascal_case_hint(name)),
-                    decl.span.clone(),
-                );
-                // Do NOT return — continue registering the section so other errors can be found
-            }
+        if !naming::is_pascal_case(&decl.name) {
+            self.push_error_hint(
+                format!(
+                    "struct name '{}' must be PascalCase (start with an uppercase letter, no underscores)",
+                    decl.name
+                ),
+                Some(naming::pascal_case_hint(&decl.name)),
+                decl.span.clone(),
+            );
         }
 
-        if self.sections.contains_key(&decl.path) {
+        let path = vec![decl.name.clone()];
+        if self.structs.contains_key(&path) {
             self.push_error(
-                format!(
-                    "duplicate section `[{}]` — each section path must be unique",
-                    decl.path.join(".")
-                ),
+                format!("duplicate struct `{}`", decl.name),
                 decl.span.clone(),
             );
             return;
@@ -1391,164 +2630,43 @@ impl Resolver {
 
         let mut fields = HashMap::new();
         for item in &decl.items {
-            if let SectionItem::Field(f) = item {
-                if fields.contains_key(&f.name) {
+            if let ObjectItem::Field(field) = item {
+                if fields.contains_key(&field.name) {
                     self.push_error(
-                        format!(
-                            "duplicate field `{}` in section `[{}]`",
-                            f.name,
-                            decl.path.join(".")
-                        ),
-                        f.span.clone(),
+                        format!("duplicate field `{}` in struct `{}`", field.name, decl.name),
+                        field.span.clone(),
                     );
-                } else {
-                    if !naming::is_camel_case(&f.name) {
-                        self.push_error_hint(
-                            format!(
-                                "field '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                                f.name
-                            ),
-                            Some(naming::camel_case_hint(&f.name)),
-                            f.span.clone(),
-                        );
-                    }
-                    fields.insert(
-                        f.name.clone(),
-                        FieldEntry {
-                            ty: f.ty.clone(),
-                            optional: f.optional,
-                            span: f.span.clone(),
-                        },
+                    continue;
+                }
+                if !naming::is_value_name(&field.name) {
+                    self.push_error_hint(
+                        format!(
+                            "field '{}' must start with a lowercase letter (snake_case or camelCase)",
+                            field.name
+                        ),
+                        Some(naming::value_name_hint(&field.name)),
+                        field.span.clone(),
                     );
                 }
+                fields.insert(
+                    field.name.clone(),
+                    FieldEntry {
+                        ty: field.ty.clone(),
+                        is_private: field.is_private,
+                        span: field.span.clone(),
+                    },
+                );
             }
         }
 
-        self.sections.insert(
-            decl.path.clone(),
-            SectionEntry {
+        self.structs.insert(
+            path,
+            StructEntry {
                 fields,
-                canonical: decl.canonical,
-                type_binding: decl.type_binding.as_ref().map(|b| b.ty.clone()),
+                type_binding: decl.type_binding.as_ref().map(|binding| binding.ty.clone()),
                 exported: decl.exported,
                 private: decl.private,
-                emit: decl.is_emit(),
                 span: decl.span.clone(),
-            },
-        );
-
-        // Register nested section-type fields recursively. A field is a
-        // nested section if its value is FieldValue::Nested, regardless
-        // of whether its type is explicit (Some(Section)) or inferred
-        // (None, from a `-> TypeName` binding).
-        for item in &decl.items {
-            if let SectionItem::Field(f) = item {
-                if let Some(FieldValue::Nested(sub_fields)) = &f.value {
-                    let nested_path =
-                        [decl.path.as_slice(), std::slice::from_ref(&f.name)].concat();
-                    self.register_nested_section(nested_path, sub_fields);
-                }
-            }
-        }
-    }
-
-    fn register_nested_section(&mut self, path: Vec<String>, items: &[SectionItem]) {
-        if self.sections.contains_key(&path) {
-            return; // already registered (e.g. via a second spread of the same path)
-        }
-        let mut field_map = HashMap::new();
-        for item in items {
-            // A spread contributes fields only known at eval time — can't
-            // statically know their names, so nothing to register here.
-            let SectionItem::Field(field) = item else {
-                continue;
-            };
-
-            if matches!(field.value, Some(FieldValue::Nested(_))) {
-                if field_map.contains_key(&field.name) {
-                    self.push_error(
-                        format!(
-                            "duplicate field `{}` in section `[{}]`",
-                            field.name,
-                            path.join(".")
-                        ),
-                        field.span.clone(),
-                    );
-                } else {
-                    // Recurse for deeper nesting
-                    if let Some(FieldValue::Nested(sub)) = &field.value {
-                        let nested_path =
-                            [path.as_slice(), std::slice::from_ref(&field.name)].concat();
-                        self.register_nested_section(nested_path, sub);
-                    }
-                    if !naming::is_camel_case(&field.name) {
-                        self.push_error_hint(
-                            format!(
-                                "field '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                                field.name
-                            ),
-                            Some(naming::camel_case_hint(&field.name)),
-                            field.span.clone(),
-                        );
-                    }
-                    field_map.insert(
-                        field.name.clone(),
-                        FieldEntry {
-                            ty: field.ty.clone(),
-                            optional: field.optional,
-                            span: field.span.clone(),
-                        },
-                    );
-                }
-            } else {
-                if field_map.contains_key(&field.name) {
-                    self.push_error(
-                        format!(
-                            "duplicate field `{}` in section `[{}]`",
-                            field.name,
-                            path.join(".")
-                        ),
-                        field.span.clone(),
-                    );
-                } else {
-                    if !naming::is_camel_case(&field.name) {
-                        self.push_error_hint(
-                            format!(
-                                "field '{}' must be camelCase (start with a lowercase letter, no underscores)",
-                                field.name
-                            ),
-                            Some(naming::camel_case_hint(&field.name)),
-                            field.span.clone(),
-                        );
-                    }
-                    field_map.insert(
-                        field.name.clone(),
-                        FieldEntry {
-                            ty: field.ty.clone(),
-                            optional: field.optional,
-                            span: field.span.clone(),
-                        },
-                    );
-                }
-            }
-        }
-        let span = items
-            .first()
-            .map(|it| match it {
-                SectionItem::Field(f) => f.span.clone(),
-                SectionItem::Spread(s) => s.span.clone(),
-            })
-            .unwrap_or_else(Span::dummy);
-        self.sections.insert(
-            path.clone(),
-            SectionEntry {
-                fields: field_map,
-                canonical: false,
-                type_binding: None, // a nested section can't declare its own `-> Type` binding
-                exported: false,
-                private: false, // nested sections inherit parent privacy at emit time only
-                emit: false,
-                span,
             },
         );
     }
@@ -1564,7 +2682,9 @@ impl Resolver {
             match item {
                 TopLevelItem::Import(_) => {}
                 TopLevelItem::Var(decl) => {
-                    self.check_named_type_exists(&decl.ty, &decl.span);
+                    if let Some(ty) = &decl.ty {
+                        self.check_named_type_exists(ty, &decl.span);
+                    }
                     if let Some(val) = &decl.value {
                         self.resolve_expr(val);
                     }
@@ -1574,8 +2694,9 @@ impl Resolver {
                         self.resolve_expr(val);
                     }
                 }
-                TopLevelItem::Section(decl) => self.resolve_section(decl),
-                TopLevelItem::Impl(decl) => {
+                TopLevelItem::Struct(decl) => self.resolve_struct(decl),
+                TopLevelItem::Trait(decl) => {
+                    self.current_trait_signature = true;
                     for method in &decl.methods {
                         for parameter in &method.function.params {
                             self.resolve_type_reference(
@@ -1590,6 +2711,25 @@ impl Resolver {
                             &method.function.ret_span,
                         );
                     }
+                    self.current_trait_signature = false;
+                }
+                TopLevelItem::Impl(decl) => {
+                    let previous_impl_type = self.current_impl_type.replace(decl.target.clone());
+                    for method in &decl.methods {
+                        for parameter in &method.function.params {
+                            self.resolve_type_reference(
+                                &parameter.ty,
+                                &method.function.type_parameters,
+                                &parameter.span,
+                            );
+                        }
+                        self.resolve_type_reference(
+                            &method.function.ret,
+                            &method.function.type_parameters,
+                            &method.function.ret_span,
+                        );
+                    }
+                    self.current_impl_type = previous_impl_type;
                 }
                 TopLevelItem::Function(f) => {
                     for p in &f.params {
@@ -1597,9 +2737,25 @@ impl Resolver {
                     }
                     self.resolve_type_reference(&f.ret, &f.type_parameters, &f.ret_span);
                 } // function BODIES still handled in resolve_function_bodies
-                TopLevelItem::SchemaSection(_) => {}
+                TopLevelItem::Schema(_) => {}
                 TopLevelItem::Type(decl) => self.resolve_type(decl),
-                TopLevelItem::Enum(_) => {} // nothing to resolve — no field expressions, registration already validated it
+                TopLevelItem::Enum(decl) => {
+                    for variant in &decl.variants {
+                        let mut seen = HashSet::new();
+                        for (field, ty) in &variant.fields {
+                            if !seen.insert(field.as_str()) {
+                                self.push_error(
+                                    format!(
+                                        "variant '{}::{}' declares field '{field}' twice",
+                                        decl.name, variant.name
+                                    ),
+                                    decl.name_span.clone(),
+                                );
+                            }
+                            self.resolve_type_reference(ty, &[], &decl.name_span);
+                        }
+                    }
+                }
                 TopLevelItem::FunctionGroup(g) => {
                     for f in &g.functions {
                         for p in &f.params {
@@ -1629,7 +2785,17 @@ impl Resolver {
             match item {
                 TopLevelItem::Function(f) => {
                     let deps = self.resolve_one_function_body(f);
-                    if let Some(entry) = self.functions.get_mut(&f.name) {
+                    if let Some(entry) = self
+                        .functions
+                        .get_mut(&f.name)
+                        .filter(|entry| entry.span == f.name_span)
+                    {
+                        entry.closure_deps = deps;
+                    } else if let Some(entry) =
+                        self.overloads.get_mut(&f.name).and_then(|entries| {
+                            entries.iter_mut().find(|entry| entry.span == f.name_span)
+                        })
+                    {
                         entry.closure_deps = deps;
                     }
                 }
@@ -1640,6 +2806,15 @@ impl Resolver {
                             .function_groups
                             .get_mut(&g.name)
                             .and_then(|ge| ge.functions.get_mut(&f.name))
+                            .filter(|entry| entry.span == f.name_span)
+                        {
+                            entry.closure_deps = deps;
+                        } else if let Some(entry) = self
+                            .overloads
+                            .get_mut(&format!("{}::{}", g.name, f.name))
+                            .and_then(|entries| {
+                                entries.iter_mut().find(|entry| entry.span == f.name_span)
+                            })
                         {
                             entry.closure_deps = deps;
                         }
@@ -1651,6 +2826,8 @@ impl Resolver {
                     };
                     for method in &decl.methods {
                         let previous_impl = self.current_impl.replace(owner.clone());
+                        let previous_impl_type =
+                            self.current_impl_type.replace(decl.target.clone());
                         let mut mutable = HashSet::new();
                         if method
                             .receiver
@@ -1662,6 +2839,7 @@ impl Resolver {
                         let deps =
                             self.resolve_one_function_body_with_mutable(&method.function, mutable);
                         self.current_impl = previous_impl;
+                        self.current_impl_type = previous_impl_type;
                         if let Some(entry) = self
                             .methods
                             .get_mut(&owner)
@@ -1697,10 +2875,14 @@ impl Resolver {
         let param_names: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         let mut local_names = param_names.clone();
 
+        let mut earlier_params = HashSet::new();
         for param in &f.params {
             if let Some(default) = &param.default {
-                self.resolve_expr(default);
+                if let Err(error) = self.resolve_expr_with_locals(default, &earlier_params) {
+                    self.errors.push(error);
+                }
             }
+            earlier_params.insert(param.name.clone());
         }
 
         self.resolve_func_stmts(&f.body.stmts, &mut local_names, &mut mutable_names, 0, true);
@@ -1748,7 +2930,7 @@ impl Resolver {
                 FuncStmt::Return(_, _) | FuncStmt::Break(_) | FuncStmt::Continue(_) => {
                     terminated = true;
                 }
-                FuncStmt::LocalVar(_) => {}
+                FuncStmt::LocalVar(_) | FuncStmt::TupleBinding { .. } => {}
                 FuncStmt::Expression(_, _) => {}
                 FuncStmt::Assignment { .. } | FuncStmt::FieldAssignment { .. } => {}
                 FuncStmt::If(if_stmt) => {
@@ -1765,6 +2947,13 @@ impl Resolver {
                     self.check_unreachable(&body);
                     // A for-loop never sets terminated — iterable may be empty.
                 }
+                FuncStmt::While(statement) => {
+                    let body = statement.body.clone();
+                    self.check_unreachable(&body);
+                    if statement.condition.is_none() && !contains_own_break(&body) {
+                        terminated = true;
+                    }
+                }
                 FuncStmt::Try(statement) => {
                     self.check_unreachable(&statement.body);
                     self.check_unreachable(&statement.handler);
@@ -1780,14 +2969,14 @@ impl Resolver {
 
     /// Resolves a task's expressions. Metadata fields (`description`,
     /// `default`, `quiet`, `cwd`, `env` values) may only reference ordinary
-    /// global/section names — they're pre-evaluated by `task_lowering`
+    /// global/struct names — they're pre-evaluated by `task_lowering`
     /// before any task runs, so a task parameter (whose value isn't known
     /// until the CLI binds it) can't appear there. Only the `run` block's
     /// `${...}` interpolations may reference task parameters, via the same
     /// locals-aware resolution function bodies use.
     fn resolve_task(&mut self, decl: &TaskDecl) {
         for dep in &decl.depends_on {
-            if !self.tasks.contains_key(&dep.name) {
+            let Some(target) = self.tasks.get(&dep.name).cloned() else {
                 let candidates: Vec<String> = self.tasks.keys().cloned().collect();
                 let hint = suggest(&dep.name, candidates.iter().map(|s| s.as_str()));
                 self.push_error_hint(
@@ -1798,6 +2987,44 @@ impl Resolver {
                     hint,
                     dep.span.clone(),
                 );
+                continue;
+            };
+            let mut seen = HashSet::new();
+            for arg in &dep.args {
+                if !seen.insert(arg.param_name.as_str())
+                    && !target.variadic_params.contains(&arg.param_name)
+                {
+                    self.push_error(
+                        format!(
+                            "task '{}' dependency '{}' repeats argument '{}'",
+                            decl.name, dep.name, arg.param_name
+                        ),
+                        arg.param_name_span.clone(),
+                    );
+                } else if !target
+                    .params
+                    .iter()
+                    .any(|(name, _)| *name == arg.param_name)
+                {
+                    self.push_error(
+                        format!(
+                            "task '{}' has no parameter named '{}'",
+                            dep.name, arg.param_name
+                        ),
+                        arg.param_name_span.clone(),
+                    );
+                }
+            }
+            for (name, _) in &target.params {
+                if !seen.contains(name.as_str()) && !target.default_params.contains(name) {
+                    self.push_error(
+                        format!(
+                            "task '{}' dependency '{}' is missing required argument '{}'",
+                            decl.name, dep.name, name
+                        ),
+                        dep.span.clone(),
+                    );
+                }
             }
         }
 
@@ -1858,50 +3085,64 @@ impl Resolver {
         }
     }
 
-    fn resolve_section(&mut self, decl: &SectionDecl) {
-        let prev_section = self.current_section.replace(decl.path.clone());
+    fn resolve_struct(&mut self, decl: &StructDecl) {
+        self.validate_type_parameters(&decl.type_parameters);
+        let prev_struct = self.current_struct.take();
         if let Some(binding) = &decl.type_binding {
             self.resolve_type_reference(&binding.ty, &[], &binding.span);
         }
         for item in &decl.items {
             match item {
-                SectionItem::Field(f) => {
+                ObjectItem::MapEntry { key, value, .. } => {
+                    self.resolve_expr(key);
+                    self.resolve_expr(value);
+                }
+                ObjectItem::Field(f) => {
                     if let Some(ty) = &f.ty {
-                        self.check_named_type_exists(ty, &f.span);
+                        self.resolve_type_reference(ty, &decl.type_parameters, &f.span);
                     }
                     match &f.value {
                         Some(FieldValue::Expr(val)) => self.resolve_expr(val),
-                        Some(FieldValue::Nested(sub_items)) => {
+                        Some(FieldValue::Object(sub_items)) => {
                             self.resolve_nested_fields(sub_items);
                         }
                         None => {}
                     }
                 }
-                SectionItem::Spread(s) => self.resolve_spread(s),
+                ObjectItem::Spread(s) => self.resolve_spread(s),
             }
         }
-        self.current_section = prev_section;
+        self.current_struct = prev_struct;
     }
 
-    fn resolve_nested_fields(&mut self, items: &[SectionItem]) {
+    fn resolve_nested_fields(&mut self, items: &[ObjectItem]) {
         for item in items {
             match item {
-                SectionItem::Field(field) => {
+                ObjectItem::MapEntry { key, value, .. } => {
+                    self.resolve_expr(key);
+                    self.resolve_expr(value);
+                }
+                ObjectItem::Field(field) => {
                     if let Some(ty) = &field.ty {
                         self.check_named_type_exists(ty, &field.span);
                     }
                     match &field.value {
                         Some(FieldValue::Expr(val)) => self.resolve_expr(val),
-                        Some(FieldValue::Nested(sub)) => self.resolve_nested_fields(sub),
+                        Some(FieldValue::Object(sub)) => self.resolve_nested_fields(sub),
                         None => {}
                     }
                 }
-                SectionItem::Spread(s) => self.resolve_spread(s),
+                ObjectItem::Spread(s) => self.resolve_spread(s),
             }
         }
     }
 
     fn resolve_type(&mut self, decl: &TypeDecl) {
+        if let Some(alias) = &decl.alias {
+            self.validate_type_parameters(&decl.type_parameters);
+            self.resolve_type_reference(alias, &decl.type_parameters, &decl.span);
+            return;
+        }
         self.validate_type_parameters(&decl.type_parameters);
         self.resolve_type_fields(&decl.fields, &decl.type_parameters);
     }
@@ -1930,7 +3171,9 @@ impl Resolver {
                     parameters,
                     &field.span,
                 ),
-                TypeFieldShape::Section(nested) => self.resolve_type_fields(nested, parameters),
+                TypeFieldShape::InlineRecord(nested) => {
+                    self.resolve_type_fields(nested, parameters)
+                }
             }
             if let Some(default) = &field.default {
                 self.resolve_expr(default);
@@ -1941,7 +3184,14 @@ impl Resolver {
     fn validate_type_parameters(&mut self, parameters: &[TypeParameter]) {
         let mut seen = HashSet::new();
         for parameter in parameters {
-            if !naming::is_pascal_case(&parameter.name) {
+            if parameter.name == "Self" {
+                self.push_error(
+                    "`Self` is reserved for the implementing type",
+                    parameter.span.clone(),
+                );
+                continue;
+            }
+            if !parameter.is_const && !naming::is_pascal_case(&parameter.name) {
                 self.push_error_hint(
                     format!("type parameter '{}' must be PascalCase", parameter.name),
                     Some(naming::pascal_case_hint(&parameter.name)),
@@ -1954,19 +3204,48 @@ impl Resolver {
                     parameter.span.clone(),
                 );
             }
+            let mut bounds = HashSet::new();
+            for bound in &parameter.bounds {
+                if !bounds.insert(bound.as_str()) {
+                    self.push_error(
+                        format!("duplicate trait bound '{bound}'"),
+                        parameter.span.clone(),
+                    );
+                } else if !self.traits.contains_key(bound) {
+                    self.push_error(
+                        format!("trait bound '{bound}' is not declared or imported"),
+                        parameter.span.clone(),
+                    );
+                }
+            }
         }
     }
 
     fn resolve_type_reference(&mut self, ty: &SparType, parameters: &[TypeParameter], span: &Span) {
         match ty {
+            SparType::UInt | SparType::Fixed(_) => {}
             SparType::TypeParameter(name) => {
-                if !parameters.iter().any(|parameter| parameter.name == *name) {
+                if !parameters.iter().any(|parameter| parameter.name == *name)
+                    && !self
+                        .current_type_parameters
+                        .iter()
+                        .any(|parameter| parameter.name == *name)
+                {
                     self.push_error(format!("unknown type parameter '{name}'"), span.clone());
                 }
             }
             SparType::Named(name) => {
-                if matches!(name.as_str(), "Map" | "Lookup" | "Result")
-                    && !self.types.contains_key(name)
+                if name == "Self" {
+                    if self.current_trait_signature || self.current_impl_type.is_some() {
+                        return;
+                    }
+                    self.push_error("`Self` is only available in a trait or impl", span.clone());
+                    return;
+                }
+                if matches!(
+                    name.as_str(),
+                    "Map" | "Lookup" | "Result" | "ShellResult" | "MapEntry"
+                ) && !self.types.contains_key(name)
                 {
                     self.push_error(
                         format!("type '{name}' expects 2 type arguments"),
@@ -1995,13 +3274,9 @@ impl Resolver {
                             span.clone(),
                         );
                     }
-                } else if matches!(name.as_str(), "Record" | "Schema") {
+                } else if matches!(name.as_str(), "Record" | "Schema" | "Args") {
                     // Built-in structured runtime types.
-                } else if self
-                    .sections
-                    .get(&vec![name.clone()])
-                    .is_some_and(|section| section.canonical)
-                {
+                } else if self.structs.contains_key(&vec![name.clone()]) {
                     // Canonical structs are nominal runtime types as well as values.
                 } else if !self.enums.contains_key(name) {
                     let candidates: Vec<String> = self
@@ -2009,9 +3284,9 @@ impl Resolver {
                         .keys()
                         .chain(self.enums.keys())
                         .chain(
-                            self.sections
+                            self.structs
                                 .iter()
-                                .filter(|(path, section)| section.canonical && path.len() == 1)
+                                .filter(|(path, _struct)| path.len() == 1)
                                 .map(|(path, _)| &path[0]),
                         )
                         .cloned()
@@ -2025,7 +3300,22 @@ impl Resolver {
                 }
             }
             SparType::Applied { name, arguments } => {
-                if matches!(name.as_str(), "Map" | "Lookup" | "Result") {
+                if name == "Map"
+                    && arguments
+                        .first()
+                        .is_some_and(|key| !self.supports_map_key_type(key, parameters))
+                {
+                    let key = &arguments[0];
+                    self.push_error_hint(
+                        format!("map key type `{}` has no established stable equality and hash contract", crate::typechecker::display_type(key)),
+                        Some("use `string`, `int`, `bool`, `float`, or an enum whose payload fields have stable equality; struct keys need checked Eq and Hash implementations".into()),
+                        span.clone(),
+                    );
+                }
+                if matches!(
+                    name.as_str(),
+                    "Map" | "Lookup" | "Result" | "ShellResult" | "MapEntry"
+                ) {
                     if arguments.len() != 2 {
                         self.push_error(
                             format!(
@@ -2048,7 +3338,7 @@ impl Resolver {
                             span.clone(),
                         );
                     }
-                } else if let Some(entry) = self.types.get(name) {
+                } else if let Some(entry) = self.types.get(name).cloned() {
                     let expected = entry.type_parameters.len();
                     if expected != arguments.len() {
                         self.push_error(
@@ -2059,6 +3349,55 @@ impl Resolver {
                             ),
                             span.clone(),
                         );
+                    }
+                    let declared_parameters = entry.type_parameters.clone();
+                    for (declared, argument) in declared_parameters.iter().zip(arguments) {
+                        if declared.is_const != matches!(argument, SparType::ConstLength(_)) {
+                            self.push_error(
+                                format!(
+                                    "parameter '{}' expects {}",
+                                    declared.name,
+                                    if declared.is_const {
+                                        "a compile-time integer"
+                                    } else {
+                                        "a type"
+                                    }
+                                ),
+                                span.clone(),
+                            );
+                            continue;
+                        }
+                        for bound in &declared.bounds {
+                            let satisfies = match argument {
+                                SparType::TypeParameter(name) => {
+                                    parameters.iter().any(|parameter| {
+                                        parameter.name == *name && parameter.bounds.contains(bound)
+                                    })
+                                }
+                                SparType::Named(owner) | SparType::Applied { name: owner, .. } => {
+                                    self.traits.get(bound).is_some_and(|declaration| {
+                                        self.trait_impls
+                                            .contains(&(trait_identity(declaration), owner.clone()))
+                                    })
+                                }
+                                _ => {
+                                    self.traits.get(bound).is_some_and(|declaration| {
+                                        trait_identity(declaration).starts_with("builtin::")
+                                    }) && core_primitive_trait(argument, bound)
+                                }
+                            };
+                            if !satisfies {
+                                self.push_error(
+                                    format!(
+                                        "type '{}' does not implement trait '{}' required by '{}'",
+                                        crate::typechecker::display_type(argument),
+                                        bound,
+                                        declared.name
+                                    ),
+                                    span.clone(),
+                                );
+                            }
+                        }
                     }
                 } else if self.enums.contains_key(name) {
                     self.push_error(
@@ -2076,20 +3415,54 @@ impl Resolver {
                 }
             }
             SparType::List(inner) => self.resolve_type_reference(inner, parameters, span),
+            SparType::FixedList { element, length } => {
+                self.resolve_type_reference(element, parameters, span);
+                if let FixedListLength::Parameter(name) = length.as_ref() {
+                    if !parameters
+                        .iter()
+                        .chain(&self.current_type_parameters)
+                        .any(|parameter| parameter.is_const && parameter.name == *name)
+                    {
+                        self.push_error(format!("unknown const parameter '{name}'"), span.clone());
+                    }
+                }
+            }
+            SparType::ConstLength(length) => {
+                if let FixedListLength::Parameter(name) = length.as_ref() {
+                    if !parameters
+                        .iter()
+                        .chain(&self.current_type_parameters)
+                        .any(|parameter| parameter.is_const && parameter.name == *name)
+                    {
+                        self.push_error(format!("unknown const parameter '{name}'"), span.clone());
+                    }
+                }
+            }
+            SparType::Union(members) => {
+                for member in members {
+                    self.resolve_type_reference(member, parameters, span);
+                }
+            }
+            SparType::Tuple(items) => {
+                for item in items {
+                    self.resolve_type_reference(item, parameters, span);
+                }
+            }
             SparType::Function {
                 params,
                 return_type,
             } => {
                 for param in params {
-                    self.resolve_type_reference(param, parameters, span);
+                    self.resolve_type_reference(&param.ty, parameters, span);
                 }
                 self.resolve_type_reference(return_type, parameters, span);
             }
-            SparType::Str
+            SparType::Any
+            | SparType::Str
             | SparType::Int
             | SparType::Float
             | SparType::Bool
-            | SparType::Section
+            | SparType::InlineRecord
             | SparType::Void
             | SparType::Shell
             | SparType::Error => {}
@@ -2107,28 +3480,38 @@ impl Resolver {
     fn resolve_struct_constructor_args(
         &mut self,
         name: &str,
-        type_arguments: &[SparType],
+        _type_arguments: &[SparType],
         args: &[CallArg],
-        span: &Span,
+        _span: &Span,
     ) -> bool {
         let path = vec![name.to_string()];
-        let Some(section) = self.sections.get(&path).cloned() else {
+        let Some(struct_entry) = self.structs.get(&path).cloned() else {
             return false;
         };
-        if !section.canonical {
-            return false;
-        }
-        if !type_arguments.is_empty() {
-            self.push_error(
-                format!("struct constructor '{name}' does not accept call-site type arguments"),
-                span.clone(),
-            );
-        }
+        let constructor_parameters = self
+            .methods
+            .get(name)
+            .and_then(|methods| methods.values().find(|method| method.is_constructor))
+            .map(|method| {
+                method
+                    .function
+                    .params
+                    .iter()
+                    .skip(1)
+                    .map(|(name, _)| name.clone())
+                    .collect::<HashSet<_>>()
+            });
         let mut seen = HashSet::new();
         for arg in args {
-            if !section.fields.contains_key(&arg.param_name) {
+            if !constructor_parameters.as_ref().map_or_else(
+                || struct_entry.fields.contains_key(&arg.param_name),
+                |parameters| parameters.contains(&arg.param_name),
+            ) {
                 self.push_error(
-                    format!("struct '{name}' has no field '{}'", arg.param_name),
+                    format!(
+                        "struct '{name}' has no constructor parameter '{}'",
+                        arg.param_name
+                    ),
                     arg.param_name_span.clone(),
                 );
             } else if !seen.insert(arg.param_name.clone()) {
@@ -2145,32 +3528,39 @@ impl Resolver {
     fn resolve_struct_constructor_args_with_locals(
         &self,
         name: &str,
-        type_arguments: &[SparType],
+        _type_arguments: &[SparType],
         args: &[CallArg],
-        span: &Span,
+        _span: &Span,
         locals: &HashSet<String>,
     ) -> Result<bool, SparError> {
         let path = vec![name.to_string()];
-        let Some(section) = self.sections.get(&path) else {
+        let Some(struct_entry) = self.structs.get(&path) else {
             return Ok(false);
         };
-        if !section.canonical {
-            return Ok(false);
-        }
-        if !type_arguments.is_empty() {
-            return Err(SparError::ResolveError {
-                message: format!(
-                    "struct constructor '{name}' does not accept call-site type arguments"
-                ),
-                hint: None,
-                span: span.clone(),
+        let constructor_parameters = self
+            .methods
+            .get(name)
+            .and_then(|methods| methods.values().find(|method| method.is_constructor))
+            .map(|method| {
+                method
+                    .function
+                    .params
+                    .iter()
+                    .skip(1)
+                    .map(|(name, _)| name.clone())
+                    .collect::<HashSet<_>>()
             });
-        }
         let mut seen = HashSet::new();
         for arg in args {
-            if !section.fields.contains_key(&arg.param_name) {
+            if !constructor_parameters.as_ref().map_or_else(
+                || struct_entry.fields.contains_key(&arg.param_name),
+                |parameters| parameters.contains(&arg.param_name),
+            ) {
                 return Err(SparError::ResolveError {
-                    message: format!("struct '{name}' has no field '{}'", arg.param_name),
+                    message: format!(
+                        "struct '{name}' has no constructor parameter '{}'",
+                        arg.param_name
+                    ),
                     hint: None,
                     span: arg.param_name_span.clone(),
                 });
@@ -2187,8 +3577,113 @@ impl Resolver {
         Ok(true)
     }
 
+    /// True for `Enum::Variant` where the variant declares fields (a constructor call).
+    fn symbols_enum_constructor(&self, name: &str) -> bool {
+        name.split_once("::").is_some_and(|(enum_name, variant)| {
+            self.enums
+                .get(enum_name)
+                .is_some_and(|entry| entry.variant_fields.contains_key(variant))
+        })
+    }
+
+    /// Validates a match pattern and returns the locals it binds.
+    fn validate_pattern(&self, pattern: &Pattern) -> Result<HashSet<String>, SparError> {
+        let mut bound = HashSet::new();
+        let Pattern::Variant {
+            enum_name,
+            variant,
+            bindings,
+            span,
+        } = pattern
+        else {
+            match pattern {
+                Pattern::OptionSome { binding, .. }
+                | Pattern::ResultOk { binding, .. }
+                | Pattern::ResultErr { binding, .. }
+                | Pattern::Type { binding, .. } => {
+                    if let Some(binding) = binding {
+                        bound.insert(binding.clone());
+                    }
+                }
+                Pattern::Struct { bindings, .. } => {
+                    bound.extend(bindings.iter().map(|binding| binding.local.clone()));
+                }
+                _ => {}
+            }
+            return Ok(bound);
+        };
+        let error = |message: String, hint: Option<String>, span: &Span| SparError::ResolveError {
+            message,
+            hint,
+            span: span.clone(),
+        };
+        let Some(entry) = self.enums.get(enum_name.as_str()) else {
+            return Err(error(format!("`{enum_name}` is not an enum"), None, span));
+        };
+        if !entry.variants.iter().any(|candidate| candidate == variant) {
+            let hint = suggest(variant, entry.variants.iter().map(|s| s.as_str()));
+            return Err(error(
+                format!("`{variant}` is not a variant of enum `{enum_name}`"),
+                hint,
+                span,
+            ));
+        }
+        let fields = entry
+            .variant_fields
+            .get(variant)
+            .cloned()
+            .unwrap_or_default();
+        for binding in bindings {
+            if !fields.iter().any(|(name, _)| name == &binding.field) {
+                let hint = suggest(&binding.field, fields.iter().map(|(name, _)| name.as_str()));
+                return Err(error(
+                    format!(
+                        "variant `{enum_name}::{variant}` has no field `{}`",
+                        binding.field
+                    ),
+                    hint,
+                    &binding.span,
+                ));
+            }
+            bound.insert(binding.local.clone());
+        }
+        Ok(bound)
+    }
+
     fn resolve_expr(&mut self, expr: &Expr) {
         match expr {
+            Expr::Scope {
+                statements, tail, ..
+            } => {
+                if let Err(error) = self.resolve_scope_with_locals(
+                    statements,
+                    tail.as_deref(),
+                    &HashSet::new(),
+                    self.active_loop_depth.get(),
+                ) {
+                    self.errors.push(error);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.resolve_expr(scrutinee);
+                for arm in arms {
+                    match self.validate_pattern(&arm.pattern) {
+                        Ok(bound) => {
+                            if let Some(guard) = &arm.guard {
+                                if let Err(error) = self.resolve_expr_with_locals(guard, &bound) {
+                                    self.errors.push(error);
+                                }
+                            }
+                            if let Err(error) = self.resolve_expr_with_locals(&arm.body, &bound) {
+                                self.errors.push(error);
+                            }
+                        }
+                        Err(error) => self.errors.push(error),
+                    }
+                }
+            }
             Expr::Object(items, _) => self.resolve_nested_fields(items),
             Expr::Literal(_) => {}
             Expr::NamespaceRef(nr) => self.resolve_namespace_ref(nr),
@@ -2207,6 +3702,11 @@ impl Resolver {
                 self.resolve_expr(input);
                 match self.pipe_stage_with_input(input, stage) {
                     Some(injected) => self.resolve_expr(&injected),
+                    None if matches!(stage.as_ref(), Expr::NamespaceRef(reference)
+                            if matches!(reference.segments.as_slice(), [group, function]
+                                if self.function_groups.get(group)
+                                    .is_some_and(|entry| entry.functions.contains_key(function)))) =>
+                        {}
                     None => self.resolve_expr(stage),
                 }
             }
@@ -2217,6 +3717,13 @@ impl Resolver {
                 span,
             } => {
                 for param in params {
+                    if !naming::is_lower_camel_case(&param.name) {
+                        self.push_error_hint(
+                            format!("param '{}' must be lowerCamelCase", param.name),
+                            Some(naming::lower_camel_case_hint(&param.name)),
+                            param.span.clone(),
+                        );
+                    }
                     if let Some(ty) = &param.ty {
                         self.check_named_type_exists(ty, &param.span);
                     }
@@ -2256,12 +3763,14 @@ impl Resolver {
                     }
                 }
             }
-            Expr::List(items, _) => {
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.resolve_expr(item);
                 }
             }
-            Expr::Grouped(inner, _) => self.resolve_expr(inner),
+            Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+                self.resolve_expr(inner)
+            }
             Expr::Call {
                 name,
                 name_span,
@@ -2269,6 +3778,36 @@ impl Resolver {
                 args,
                 ..
             } => {
+                if name == "Self" || name.starts_with("Self::") {
+                    let Some(target) = &self.current_impl_type else {
+                        self.push_error(
+                            "`Self` is only available in a trait or impl",
+                            name_span.clone(),
+                        );
+                        return;
+                    };
+                    let owner = self
+                        .impl_target_name(target)
+                        .expect("registered impl target");
+                    let mut bound = expr.clone();
+                    if let Expr::Call {
+                        name,
+                        type_arguments,
+                        ..
+                    } = &mut bound
+                    {
+                        *name = name
+                            .strip_prefix("Self::")
+                            .map_or_else(|| owner.clone(), |method| format!("{owner}::{method}"));
+                        if name == &owner && type_arguments.is_empty() {
+                            if let SparType::Applied { arguments, .. } = target {
+                                *type_arguments = arguments.clone();
+                            }
+                        }
+                    }
+                    self.resolve_expr(&bound);
+                    return;
+                }
                 if name == "panic" {
                     if !type_arguments.is_empty() {
                         self.push_error("panic does not accept type arguments", name_span.clone());
@@ -2284,9 +3823,44 @@ impl Resolver {
                     }
                     return;
                 }
-                if !name.contains("::")
-                    && self.resolve_struct_constructor_args(name, type_arguments, args, name_span)
-                {
+                if self.symbols_enum_constructor(name) {
+                    for argument in args {
+                        self.resolve_expr(&argument.value);
+                    }
+                    return;
+                }
+                if matches!(
+                    self.globals.get(name),
+                    Some(GlobalEntry::Var {
+                        ty: SparType::Function { .. },
+                        ..
+                    })
+                ) {
+                    if !type_arguments.is_empty() {
+                        self.push_error(
+                            "function-valued global does not accept explicit type arguments",
+                            name_span.clone(),
+                        );
+                    }
+                    for argument in args {
+                        self.resolve_expr(&argument.value);
+                    }
+                    return;
+                }
+                if self.resolve_struct_constructor_args(name, type_arguments, args, name_span) {
+                    return;
+                }
+                if self.overloads.contains_key(name) {
+                    for argument in type_arguments {
+                        if let Err(error) =
+                            self.validate_explicit_type_argument(argument, name_span)
+                        {
+                            self.errors.push(error);
+                        }
+                    }
+                    for arg in args {
+                        self.resolve_expr(&arg.value);
+                    }
                     return;
                 }
                 if let Err(error) =
@@ -2327,7 +3901,16 @@ impl Resolver {
                     2 => {
                         let ns = segments[0];
                         let fn_name = segments[1];
-                        if let Some(group) = self.function_groups.get(ns) {
+                        if self
+                            .methods
+                            .get(ns)
+                            .and_then(|methods| methods.get(fn_name))
+                            .is_some_and(|method| !method.has_receiver)
+                        {
+                            for arg in args {
+                                self.resolve_expr(&arg.value);
+                            }
+                        } else if let Some(group) = self.function_groups.get(ns) {
                             if !group.functions.contains_key(fn_name) {
                                 self.push_error(
                                     format!(
@@ -2437,6 +4020,15 @@ impl Resolver {
             }
             Expr::Unary { operand, .. } => self.resolve_expr(operand),
             Expr::Await { value, .. } => self.resolve_expr(value),
+            Expr::Cast {
+                value,
+                target,
+                span,
+                ..
+            } => {
+                self.resolve_expr(value);
+                self.resolve_type_reference(target, &[], span);
+            }
             Expr::Index { source, index, .. } => {
                 self.resolve_expr(source);
                 self.resolve_expr(index);
@@ -2457,29 +4049,131 @@ impl Resolver {
             }
             Expr::Shell(_) | Expr::CommandSubstitution(_) => {}
             Expr::ExecShell(shell) => self.push_error(
-                "'exec shell' cannot appear at module scope — move it inside a function body",
+                "`exec` cannot appear at module scope — move it inside a function body",
                 shell.span.clone(),
             ),
         }
     }
 
-    /// `value |> f(name: arg)` passes `value` as `f`'s first parameter. Returns
+    /// `value | f(name: arg)` passes `value` as `f`'s first parameter. Returns
     /// the stage as an ordinary named call with that argument filled in, so the
     /// usual argument checks see the complete call. `None` when the stage is not
     /// a named call to a function whose signature is known here.
-    fn pipe_stage_with_input(&self, input: &Expr, stage: &Expr) -> Option<Expr> {
-        let Expr::Call {
-            name,
-            name_span,
-            type_arguments,
-            args,
-            span,
-        } = stage
-        else {
-            return None;
+    /// A shell mixed-pipeline stage (`from csv | where(predicate: ...)`
+    /// inside a `shell { ... }` block) gets its first argument filled in
+    /// implicitly by the piped-in bytes at lowering/eval time — see
+    /// runtime.rs's `input_slot` handling of `CompiledShellMixedPipeline`.
+    /// Unlike a plain-expression `x | f(...)`, there's no `input` AST
+    /// node here to splice in (the value comes from the shell pipe at
+    /// runtime), so resolve just exempts that first param from "missing
+    /// argument" validation the same way it already exempts a defaulted
+    /// param, instead of building an injected call like
+    /// `pipe_stage_with_input` does.
+    fn resolve_pipeline_stage(
+        &self,
+        stage: &Expr,
+        locals: &HashSet<String>,
+    ) -> Result<(), SparError> {
+        let (name, args, name_span) = match stage {
+            Expr::Call {
+                name,
+                args,
+                name_span,
+                ..
+            } => (name, args, name_span),
+            Expr::FnCall(fc) => (&fc.name, &fc.args, &fc.span),
+            _ => return self.resolve_expr_with_locals(stage, locals),
         };
         let segments: Vec<&str> = name.split("::").collect();
-        let first_param = match segments.as_slice() {
+        let entry = match segments.as_slice() {
+            [function] => self
+                .functions
+                .get(*function)
+                .or_else(|| self.imported_functions.get(*function)),
+            [group, function] => self
+                .function_groups
+                .get(*group)
+                .and_then(|entry| entry.functions.get(*function))
+                .or_else(|| self.imported_functions.get(name.as_str())),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            // Unlike an ordinary call, don't raise "undefined function"
+            // here — typecheck's pipe_stage_parameter_types already gives
+            // a better message for this exact spot (e.g. suggesting
+            // `use pkg std::data::{ where };" for a std/data
+            // function used unimported), so defer to it. Still resolve
+            // each argument's own value so nested errors aren't missed.
+            for arg in args {
+                self.resolve_expr_with_locals(&arg.value, locals)?;
+            }
+            return Ok(());
+        };
+        // Shell mixed stages retain their first-unsupplied binding rule until
+        // the deferred shell grammar is migrated. Ordinary value pipelines
+        // use the first declared parameter in pipe_stage_with_input.
+        let supplied: HashSet<&str> = args.iter().map(|a| a.param_name.as_str()).collect();
+        let implicit_param = entry
+            .params
+            .iter()
+            .find(|(name, _)| !supplied.contains(name.as_str()))
+            .map(|(name, _)| name.clone());
+        let param_names: HashSet<String> = entry.params.iter().map(|(n, _)| n.clone()).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        for arg in args {
+            if !param_names.contains(&arg.param_name) {
+                return Err(SparError::ResolveError {
+                    message: format!("function '{name}' has no param '{}'", arg.param_name),
+                    hint: None,
+                    span: arg.param_name_span.clone(),
+                });
+            }
+            if !seen.insert(arg.param_name.clone()) {
+                return Err(SparError::ResolveError {
+                    message: format!("duplicate argument '{}'", arg.param_name),
+                    hint: None,
+                    span: arg.param_name_span.clone(),
+                });
+            }
+            self.resolve_expr_with_locals(&arg.value, locals)?;
+        }
+        let missing: Vec<_> = param_names
+            .iter()
+            .filter(|p| {
+                !seen.contains(p.as_str())
+                    && !entry.default_params.contains(p.as_str())
+                    && implicit_param.as_deref() != Some(p.as_str())
+            })
+            .collect();
+        if !missing.is_empty() {
+            return Err(SparError::ResolveError {
+                message: format!("missing arguments for function '{name}': {:?}", missing),
+                hint: None,
+                span: name_span.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn pipe_stage_with_input(&self, input: &Expr, stage: &Expr) -> Option<Expr> {
+        // An ordinary call like `where(...)` parses as `Expr::FnCall`, not
+        // `Expr::Call` (that variant is for calls carrying explicit
+        // `<T>` type arguments, e.g. a generic struct constructor) — this
+        // used to only handle `Expr::Call`, so every `| where(...)`-style
+        // stage silently skipped implicit-argument injection and then
+        // failed resolve with a bogus "missing arguments" error.
+        let (name, args, span) = match stage {
+            Expr::Call {
+                name, args, span, ..
+            } => (name, args, span),
+            Expr::FnCall(fc) => (&fc.name, &fc.args, &fc.span),
+            _ => return None,
+        };
+        let segments: Vec<&str> = name.split("::").collect();
+        // Value pipelines always bind the first declared parameter, even if
+        // an explicit argument also names it; ordinary call checking then
+        // reports that duplicate binding.
+        let implicit_param = match segments.as_slice() {
             [function] => self
                 .functions
                 .get(*function)
@@ -2497,18 +4191,29 @@ impl Resolver {
         .clone();
         let mut injected = Vec::with_capacity(args.len() + 1);
         injected.push(CallArg {
-            param_name: first_param,
+            param_name: implicit_param,
             param_name_span: span.clone(),
             value: input.clone(),
             span: span.clone(),
         });
         injected.extend(args.iter().cloned());
-        Some(Expr::Call {
-            name: name.clone(),
-            name_span: name_span.clone(),
-            type_arguments: type_arguments.clone(),
-            args: injected,
-            span: span.clone(),
+        Some(match stage {
+            Expr::Call {
+                name_span,
+                type_arguments,
+                ..
+            } => Expr::Call {
+                name: name.clone(),
+                name_span: name_span.clone(),
+                type_arguments: type_arguments.clone(),
+                args: injected,
+                span: span.clone(),
+            },
+            _ => Expr::FnCall(FnCall {
+                name: name.clone(),
+                args: injected,
+                span: span.clone(),
+            }),
         })
     }
 
@@ -2521,11 +4226,7 @@ impl Resolver {
         let [name] = reference.segments.as_slice() else {
             return false;
         };
-        !locals.contains(name)
-            && self
-                .sections
-                .get(&vec![name.clone()])
-                .is_some_and(|section| section.canonical)
+        !locals.contains(name) && self.structs.contains_key(&vec![name.clone()])
     }
 
     fn resolve_namespace_ref(&mut self, nr: &NamespaceRef) {
@@ -2642,17 +4343,17 @@ impl Resolver {
 
     /// True if `name` is something that used to be a valid `::` field-
     /// access prefix before this session's dot-notation change — a
-    /// section, `self`, `global`, or a known var — used only to decide
+    /// struct, `self`, `global`, or a known var — used only to decide
     /// whether an unresolvable `::` reference gets the specific migration
     /// hint or the generic "undefined namespace" message.
     fn migration_hint_target(&self, name: &str) -> bool {
         name == "self"
             || name == "global"
-            || self.sections.contains_key(&vec![name.to_string()])
+            || self.structs.contains_key(&vec![name.to_string()])
             || self.globals.contains_key(name)
     }
 
-    fn section_has_field(&self, entry: &SectionEntry, field: &str) -> bool {
+    fn struct_has_field(&self, entry: &StructEntry, field: &str) -> bool {
         if entry.fields.contains_key(field) {
             return true;
         }
@@ -2673,20 +4374,20 @@ impl Resolver {
                 return;
             }
             if nr.segments == ["self"] {
-                let Some(section_path) = self.current_section.clone() else {
+                let Some(struct_path) = self.current_struct.clone() else {
                     self.push_error(
-                        "`self` can only be used inside a section's own field values".to_string(),
+                        "`self` can only be used inside a struct's own field values".to_string(),
                         span.clone(),
                     );
                     return;
                 };
-                if let Some(entry) = self.sections.get(&section_path) {
-                    if !self.section_has_field(entry, field) {
+                if let Some(entry) = self.structs.get(&struct_path) {
+                    if !self.struct_has_field(entry, field) {
                         let hint = suggest(field, entry.fields.keys().map(|s| s.as_str()));
                         self.push_error_hint(
                             format!(
-                                "undefined reference: `{field}` is not a field in section `[{}]`",
-                                section_path.join(".")
+                                "undefined reference: `{field}` is not a field in struct `[{}]`",
+                                struct_path.join(".")
                             ),
                             hint,
                             span.clone(),
@@ -2711,23 +4412,12 @@ impl Resolver {
                 }
                 return;
             }
-            // A bare name naming a top-level section (e.g. `Database.pool`)
-            // is a section-field access — check field existence directly,
+            // A bare name naming a top-level struct (e.g. `Database.pool`)
+            // is a struct-field access — check field existence directly,
             // same as the old `Section::field` 2-segment check did.
             let key = vec![nr.segments.first().cloned().unwrap_or_default()];
-            if nr.segments.len() == 1 && self.sections.contains_key(&key) {
-                let entry = &self.sections[&key];
-                if !self.section_has_field(entry, field) {
-                    let hint = suggest(field, entry.fields.keys().map(|s| s.as_str()));
-                    self.push_error_hint(
-                        format!(
-                            "undefined reference: `{field}` is not a field in section `[{}]`",
-                            nr.segments[0]
-                        ),
-                        hint,
-                        span.clone(),
-                    );
-                }
+            if nr.segments.len() == 1 && self.structs.contains_key(&key) {
+                self.push_error(format!("struct '{}' is a declaration; construct an instance before accessing '{field}'", nr.segments[0]), span.clone());
                 return;
             }
         }
@@ -2749,28 +4439,28 @@ impl Resolver {
                 return Ok(());
             }
             if nr.segments == ["self"] {
-                let section_path = self.current_section.clone().or_else(|| {
+                let struct_path = self.current_struct.clone().or_else(|| {
                     if locals.contains("self") {
                         self.current_impl.as_ref().map(|owner| vec![owner.clone()])
                     } else {
                         None
                     }
                 });
-                let Some(section_path) = section_path else {
+                let Some(struct_path) = struct_path else {
                     return Err(SparError::ResolveError {
-                        message: "`self` can only be used inside a section field value or instance impl method"
+                        message: "`self` can only be used inside a struct field value or instance impl method"
                             .to_string(),
                         hint: None,
                         span: span.clone(),
                     });
                 };
-                if let Some(entry) = self.sections.get(&section_path) {
-                    if !self.section_has_field(entry, field) {
+                if let Some(entry) = self.structs.get(&struct_path) {
+                    if !self.struct_has_field(entry, field) {
                         let hint = suggest(field, entry.fields.keys().map(|s| s.as_str()));
                         return Err(SparError::ResolveError {
                             message: format!(
-                                "undefined reference: `{field}` is not a field in section `[{}]`",
-                                section_path.join(".")
+                                "undefined reference: `{field}` is not a field in struct `[{}]`",
+                                struct_path.join(".")
                             ),
                             hint,
                             span: span.clone(),
@@ -2795,19 +4485,11 @@ impl Resolver {
             }
             if nr.segments.len() == 1 && !locals.contains(&nr.segments[0]) {
                 let key = vec![nr.segments[0].clone()];
-                if let Some(entry) = self.sections.get(&key) {
-                    if !self.section_has_field(entry, field) {
-                        let hint = suggest(field, entry.fields.keys().map(|s| s.as_str()));
-                        return Err(SparError::ResolveError {
-                            message: format!(
-                                "undefined reference: `{field}` is not a field in section `[{}]`",
-                                nr.segments[0]
-                            ),
-                            hint,
-                            span: span.clone(),
-                        });
-                    }
-                    return Ok(());
+                if self.structs.contains_key(&key) {
+                    return Err(SparError::ResolveError {
+                        message: format!("struct '{}' is a declaration; construct an instance before accessing '{field}'", nr.segments[0]),
+                        hint: None, span: span.clone(),
+                    });
                 }
             }
         }
@@ -2824,8 +4506,34 @@ impl Resolver {
         loop_depth: usize,
         allow_exec_shell: bool,
     ) {
+        let previous_loop_depth = self.active_loop_depth.replace(loop_depth);
         for stmt in stmts {
             match stmt {
+                FuncStmt::TupleBinding {
+                    names,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    self.reject_module_exec_shell(value, allow_exec_shell);
+                    if let Some(ty) = ty {
+                        self.check_named_type_exists(ty, span);
+                    }
+                    if let Err(error) = self.resolve_expr_with_locals(value, local_names) {
+                        self.errors.push(error);
+                    }
+                    for (name, name_span) in names {
+                        if !naming::is_lower_camel_case(name) {
+                            self.errors.push(SparError::ResolveError {
+                                message: format!("local variable '{name}' must be lowerCamelCase"),
+                                hint: Some(naming::lower_camel_case_hint(name)),
+                                span: name_span.clone(),
+                            });
+                        }
+                        local_names.insert(name.clone());
+                        mutable_names.remove(name);
+                    }
+                }
                 FuncStmt::LocalVar(lv) => {
                     self.reject_module_exec_shell(&lv.value, allow_exec_shell);
                     if let Some(ty) = &lv.ty {
@@ -2834,10 +4542,12 @@ impl Resolver {
                     if let Err(e) = self.resolve_expr_with_locals(&lv.value, local_names) {
                         self.errors.push(e);
                     }
-                    if !naming::is_camel_case(&lv.name) {
+                    if lv.is_const {
+                        self.warn_const_name(&lv.name, &lv.span);
+                    } else if !naming::is_lower_camel_case(&lv.name) {
                         self.errors.push(SparError::ResolveError {
-                            message: format!("local variable '{}' must be camelCase", lv.name),
-                            hint: Some(naming::camel_case_hint(&lv.name)),
+                            message: format!("local variable '{}' must be lowerCamelCase", lv.name),
+                            hint: Some(naming::lower_camel_case_hint(&lv.name)),
                             span: lv.span.clone(),
                         });
                     }
@@ -2944,18 +4654,6 @@ impl Resolver {
                             self.errors.push(err);
                         }
                     }
-                    ReturnValue::SectionBlock(fields) => {
-                        for rf in fields {
-                            if let Some(ty) = &rf.ty {
-                                self.check_named_type_exists(ty, &rf.span);
-                            }
-                            self.reject_module_exec_shell(&rf.value, allow_exec_shell);
-                            if let Err(err) = self.resolve_expr_with_locals(&rf.value, local_names)
-                            {
-                                self.errors.push(err);
-                            }
-                        }
-                    }
                 },
                 FuncStmt::Break(span) | FuncStmt::Continue(span) if loop_depth == 0 => {
                     let keyword = if matches!(stmt, FuncStmt::Break(_)) {
@@ -2979,18 +4677,54 @@ impl Resolver {
                     let mut loop_scope = local_names.clone();
                     let mut loop_mutable = mutable_names.clone();
                     match &statement.binding {
-                        ForBinding::Value { name, .. } => {
+                        ForBinding::Value { name, span } => {
+                            if !naming::is_lower_camel_case(name) {
+                                self.push_error_hint(
+                                    format!("local variable '{name}' must be lowerCamelCase"),
+                                    Some(naming::lower_camel_case_hint(name)),
+                                    span.clone(),
+                                );
+                            }
                             loop_scope.insert(name.clone());
                         }
                         ForBinding::Indexed {
                             index_name,
+                            index_span,
                             value_name,
-                            ..
+                            value_span,
                         } => {
+                            for (name, span) in [(index_name, index_span), (value_name, value_span)]
+                            {
+                                if !naming::is_lower_camel_case(name) {
+                                    self.push_error_hint(
+                                        format!("local variable '{name}' must be lowerCamelCase"),
+                                        Some(naming::lower_camel_case_hint(name)),
+                                        span.clone(),
+                                    );
+                                }
+                            }
                             loop_scope.insert(index_name.clone());
                             loop_scope.insert(value_name.clone());
                         }
                     }
+                    let body = statement.body.clone();
+                    self.resolve_func_stmts(
+                        &body,
+                        &mut loop_scope,
+                        &mut loop_mutable,
+                        loop_depth + 1,
+                        allow_exec_shell,
+                    );
+                }
+                FuncStmt::While(statement) => {
+                    if let Some(condition) = &statement.condition {
+                        self.reject_module_exec_shell(condition, allow_exec_shell);
+                        if let Err(e) = self.resolve_expr_with_locals(condition, local_names) {
+                            self.errors.push(e);
+                        }
+                    }
+                    let mut loop_scope = local_names.clone();
+                    let mut loop_mutable = mutable_names.clone();
                     let body = statement.body.clone();
                     self.resolve_func_stmts(
                         &body,
@@ -3013,6 +4747,13 @@ impl Resolver {
                     let mut catch_scope = local_names.clone();
                     let mut catch_mutable = mutable_names.clone();
                     if let Some(name) = &statement.catch_name {
+                        if !naming::is_lower_camel_case(name) {
+                            self.push_error_hint(
+                                format!("local variable '{name}' must be lowerCamelCase"),
+                                Some(naming::lower_camel_case_hint(name)),
+                                statement.catch_span.clone(),
+                            );
+                        }
                         catch_scope.insert(name.clone());
                     }
                     self.resolve_func_stmts(
@@ -3055,6 +4796,7 @@ impl Resolver {
                 }
             }
         }
+        self.active_loop_depth.set(previous_loop_depth);
     }
 
     fn resolve_closure_stmts_with_locals(
@@ -3065,8 +4807,33 @@ impl Resolver {
         let mut locals = outer.clone();
         for stmt in stmts {
             match stmt {
+                FuncStmt::TupleBinding { names, value, .. } => {
+                    self.resolve_expr_with_locals(value, &locals)?;
+                    for (name, span) in names {
+                        if !naming::is_lower_camel_case(name) {
+                            return Err(SparError::ResolveError {
+                                message: format!("local variable '{name}' must be lowerCamelCase"),
+                                hint: Some(naming::lower_camel_case_hint(name)),
+                                span: span.clone(),
+                            });
+                        }
+                        locals.insert(name.clone());
+                    }
+                }
                 FuncStmt::LocalVar(local) => {
                     self.resolve_expr_with_locals(&local.value, &locals)?;
+                    if local.is_const {
+                        self.warn_const_name(&local.name, &local.span);
+                    } else if !naming::is_lower_camel_case(&local.name) {
+                        return Err(SparError::ResolveError {
+                            message: format!(
+                                "local variable '{}' must be lowerCamelCase",
+                                local.name
+                            ),
+                            hint: Some(naming::lower_camel_case_hint(&local.name)),
+                            span: local.span.clone(),
+                        });
+                    }
                     locals.insert(local.name.clone());
                 }
                 FuncStmt::Assignment { value, .. }
@@ -3076,11 +4843,6 @@ impl Resolver {
                 }
                 FuncStmt::Return(ReturnValue::Expr(value), _) => {
                     self.resolve_expr_with_locals(value, &locals)?;
-                }
-                FuncStmt::Return(ReturnValue::SectionBlock(fields), _) => {
-                    for field in fields {
-                        self.resolve_expr_with_locals(&field.value, &locals)?;
-                    }
                 }
                 FuncStmt::Return(ReturnValue::Void, _)
                 | FuncStmt::Break(_)
@@ -3094,24 +4856,59 @@ impl Resolver {
                     self.resolve_expr_with_locals(&statement.iterable, &locals)?;
                     let mut loop_locals = locals.clone();
                     match &statement.binding {
-                        ForBinding::Value { name, .. } => {
+                        ForBinding::Value { name, span } => {
+                            if !naming::is_lower_camel_case(name) {
+                                return Err(SparError::ResolveError {
+                                    message: format!(
+                                        "local variable '{name}' must be lowerCamelCase"
+                                    ),
+                                    hint: Some(naming::lower_camel_case_hint(name)),
+                                    span: span.clone(),
+                                });
+                            }
                             loop_locals.insert(name.clone());
                         }
                         ForBinding::Indexed {
                             index_name,
+                            index_span,
                             value_name,
-                            ..
+                            value_span,
                         } => {
+                            for (name, span) in [(index_name, index_span), (value_name, value_span)]
+                            {
+                                if !naming::is_lower_camel_case(name) {
+                                    return Err(SparError::ResolveError {
+                                        message: format!(
+                                            "local variable '{name}' must be lowerCamelCase"
+                                        ),
+                                        hint: Some(naming::lower_camel_case_hint(name)),
+                                        span: span.clone(),
+                                    });
+                                }
+                            }
                             loop_locals.insert(index_name.clone());
                             loop_locals.insert(value_name.clone());
                         }
                     }
                     self.resolve_closure_stmts_with_locals(&statement.body, &loop_locals)?;
                 }
+                FuncStmt::While(statement) => {
+                    if let Some(condition) = &statement.condition {
+                        self.resolve_expr_with_locals(condition, &locals)?;
+                    }
+                    self.resolve_closure_stmts_with_locals(&statement.body, &locals)?;
+                }
                 FuncStmt::Try(statement) => {
                     self.resolve_closure_stmts_with_locals(&statement.body, &locals)?;
                     let mut catch_locals = locals.clone();
                     if let Some(name) = &statement.catch_name {
+                        if !naming::is_lower_camel_case(name) {
+                            return Err(SparError::ResolveError {
+                                message: format!("local variable '{name}' must be lowerCamelCase"),
+                                hint: Some(naming::lower_camel_case_hint(name)),
+                                span: statement.catch_span.clone(),
+                            });
+                        }
                         catch_locals.insert(name.clone());
                     }
                     self.resolve_closure_stmts_with_locals(&statement.handler, &catch_locals)?;
@@ -3129,31 +4926,196 @@ impl Resolver {
     /// itself, not the (non-locals-aware, `&mut self`) `resolve_spread`.
     fn resolve_nested_fields_with_locals(
         &self,
-        items: &[SectionItem],
+        items: &[ObjectItem],
         locals: &HashSet<String>,
     ) -> Result<(), SparError> {
         for item in items {
             match item {
-                SectionItem::Field(f) => match &f.value {
+                ObjectItem::MapEntry { key, value, .. } => {
+                    self.resolve_expr_with_locals(key, locals)?;
+                    self.resolve_expr_with_locals(value, locals)?;
+                }
+                ObjectItem::Field(f) => match &f.value {
                     Some(FieldValue::Expr(e)) => self.resolve_expr_with_locals(e, locals)?,
-                    Some(FieldValue::Nested(sub)) => {
+                    Some(FieldValue::Object(sub)) => {
                         self.resolve_nested_fields_with_locals(sub, locals)?
                     }
                     None => {}
                 },
-                SectionItem::Spread(sp) => self.resolve_expr_with_locals(&sp.expr, locals)?,
+                ObjectItem::Spread(sp) => self.resolve_expr_with_locals(&sp.expr, locals)?,
             }
         }
         Ok(())
     }
 
     /// Validate an expression inside a function body, allowing locals to shadow globals.
+    fn resolve_scope_with_locals(
+        &self,
+        statements: &[Statement],
+        tail: Option<&Expr>,
+        outer: &HashSet<String>,
+        loop_depth: usize,
+    ) -> Result<(), SparError> {
+        let previous = self.active_loop_depth.replace(loop_depth);
+        let _guard = LoopDepthGuard {
+            depth: &self.active_loop_depth,
+            previous,
+        };
+        let mut locals = outer.clone();
+        for statement in statements {
+            match statement {
+                Statement::LocalVar(local) => {
+                    self.resolve_expr_with_locals(&local.value, &locals)?;
+                    if local.is_const {
+                        self.warn_const_name(&local.name, &local.span);
+                    } else if !naming::is_lower_camel_case(&local.name) {
+                        return Err(SparError::ResolveError {
+                            message: format!(
+                                "local variable '{}' must be lowerCamelCase",
+                                local.name
+                            ),
+                            hint: Some(naming::lower_camel_case_hint(&local.name)),
+                            span: local.span.clone(),
+                        });
+                    }
+                    locals.insert(local.name.clone());
+                }
+                Statement::TupleBinding { names, value, .. } => {
+                    self.resolve_expr_with_locals(value, &locals)?;
+                    for (name, span) in names {
+                        if !naming::is_lower_camel_case(name) {
+                            return Err(SparError::ResolveError {
+                                message: format!("local variable '{name}' must be lowerCamelCase"),
+                                hint: Some(naming::lower_camel_case_hint(name)),
+                                span: span.clone(),
+                            });
+                        }
+                    }
+                    locals.extend(names.iter().map(|(name, _)| name.clone()));
+                }
+                Statement::Assignment { value, .. }
+                | Statement::FieldAssignment { value, .. }
+                | Statement::Expression(value, _)
+                | Statement::Return(ReturnValue::Expr(value), _) => {
+                    self.resolve_expr_with_locals(value, &locals)?;
+                }
+                Statement::If(branch) => {
+                    self.resolve_expr_with_locals(&branch.condition, &locals)?;
+                    self.resolve_scope_with_locals(&branch.then_stmts, None, &locals, loop_depth)?;
+                    self.resolve_scope_with_locals(&branch.else_stmts, None, &locals, loop_depth)?;
+                }
+                Statement::For(looped) => {
+                    self.resolve_expr_with_locals(&looped.iterable, &locals)?;
+                    let mut inner = locals.clone();
+                    match &looped.binding {
+                        ForBinding::Value { name, span } => {
+                            if !naming::is_lower_camel_case(name) {
+                                return Err(SparError::ResolveError {
+                                    message: format!(
+                                        "local variable '{name}' must be lowerCamelCase"
+                                    ),
+                                    hint: Some(naming::lower_camel_case_hint(name)),
+                                    span: span.clone(),
+                                });
+                            }
+                            inner.insert(name.clone());
+                        }
+                        ForBinding::Indexed {
+                            index_name,
+                            index_span,
+                            value_name,
+                            value_span,
+                        } => {
+                            for (name, span) in [(index_name, index_span), (value_name, value_span)]
+                            {
+                                if !naming::is_lower_camel_case(name) {
+                                    return Err(SparError::ResolveError {
+                                        message: format!(
+                                            "local variable '{name}' must be lowerCamelCase"
+                                        ),
+                                        hint: Some(naming::lower_camel_case_hint(name)),
+                                        span: span.clone(),
+                                    });
+                                }
+                            }
+                            inner.insert(index_name.clone());
+                            inner.insert(value_name.clone());
+                        }
+                    }
+                    self.resolve_scope_with_locals(&looped.body, None, &inner, loop_depth + 1)?;
+                }
+                Statement::While(looped) => {
+                    if let Some(condition) = &looped.condition {
+                        self.resolve_expr_with_locals(condition, &locals)?;
+                    }
+                    self.resolve_scope_with_locals(&looped.body, None, &locals, loop_depth + 1)?;
+                }
+                Statement::Try(attempt) => {
+                    self.resolve_scope_with_locals(&attempt.body, None, &locals, loop_depth)?;
+                    let mut inner = locals.clone();
+                    if let Some(name) = &attempt.catch_name {
+                        if !naming::is_lower_camel_case(name) {
+                            return Err(SparError::ResolveError {
+                                message: format!("local variable '{name}' must be lowerCamelCase"),
+                                hint: Some(naming::lower_camel_case_hint(name)),
+                                span: attempt.catch_span.clone(),
+                            });
+                        }
+                        inner.insert(name.clone());
+                    }
+                    self.resolve_scope_with_locals(&attempt.handler, None, &inner, loop_depth)?;
+                }
+                Statement::Break(span) | Statement::Continue(span) if loop_depth == 0 => {
+                    let keyword = if matches!(statement, Statement::Break(_)) {
+                        "break"
+                    } else {
+                        "continue"
+                    };
+                    return Err(SparError::ResolveError {
+                        message: format!("'{keyword}' is only valid inside a loop"),
+                        hint: None,
+                        span: span.clone(),
+                    });
+                }
+                Statement::Break(_)
+                | Statement::Continue(_)
+                | Statement::Return(ReturnValue::Void, _) => {}
+            }
+        }
+        if let Some(tail) = tail {
+            self.resolve_expr_with_locals(tail, &locals)?;
+        }
+        Ok(())
+    }
+
     fn resolve_expr_with_locals(
         &self,
         expr: &Expr,
         locals: &HashSet<String>,
     ) -> Result<(), SparError> {
         match expr {
+            Expr::Scope {
+                statements, tail, ..
+            } => self.resolve_scope_with_locals(
+                statements,
+                tail.as_deref(),
+                locals,
+                self.active_loop_depth.get(),
+            ),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.resolve_expr_with_locals(scrutinee, locals)?;
+                for arm in arms {
+                    let mut inner = locals.clone();
+                    inner.extend(self.validate_pattern(&arm.pattern)?);
+                    if let Some(guard) = &arm.guard {
+                        self.resolve_expr_with_locals(guard, &inner)?;
+                    }
+                    self.resolve_expr_with_locals(&arm.body, &inner)?;
+                }
+                Ok(())
+            }
             Expr::Object(items, _) => self.resolve_nested_fields_with_locals(items, locals),
             Expr::Literal(_) => Ok(()),
             Expr::String(s) => {
@@ -3181,12 +5143,26 @@ impl Resolver {
                 self.resolve_expr_with_locals(input, locals)?;
                 match self.pipe_stage_with_input(input, stage) {
                     Some(injected) => self.resolve_expr_with_locals(&injected, locals),
+                    None if matches!(stage.as_ref(), Expr::NamespaceRef(reference)
+                            if matches!(reference.segments.as_slice(), [group, function]
+                                if self.function_groups.get(group)
+                                    .is_some_and(|entry| entry.functions.contains_key(function)))) =>
+                    {
+                        Ok(())
+                    }
                     None => self.resolve_expr_with_locals(stage, locals),
                 }
             }
             Expr::Closure { params, body, .. } => {
                 let mut closure_locals = locals.clone();
                 for param in params {
+                    if !naming::is_lower_camel_case(&param.name) {
+                        return Err(SparError::ResolveError {
+                            message: format!("param '{}' must be lowerCamelCase", param.name),
+                            hint: Some(naming::lower_camel_case_hint(&param.name)),
+                            span: param.span.clone(),
+                        });
+                    }
                     closure_locals.insert(param.name.clone());
                 }
                 match body {
@@ -3194,6 +5170,9 @@ impl Resolver {
                         self.resolve_expr_with_locals(value, &closure_locals)
                     }
                     ClosureBody::Block(body) => {
+                        let mut own: HashSet<String> =
+                            params.iter().map(|param| param.name.clone()).collect();
+                        reject_captured_assignments(&body.stmts, &mut own, locals)?;
                         self.resolve_closure_stmts_with_locals(&body.stmts, &closure_locals)
                     }
                 }
@@ -3208,20 +5187,67 @@ impl Resolver {
                 self.resolve_expr_with_locals(&b.lhs, locals)?;
                 self.resolve_expr_with_locals(&b.rhs, locals)
             }
-            Expr::List(items, _) => {
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.resolve_expr_with_locals(item, locals)?;
                 }
                 Ok(())
             }
-            Expr::Grouped(inner, _) => self.resolve_expr_with_locals(inner, locals),
+            Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+                self.resolve_expr_with_locals(inner, locals)
+            }
             Expr::Call {
                 name,
                 name_span,
                 type_arguments,
                 args,
-                ..
+                span,
             } => {
+                if name == "Self" || name.starts_with("Self::") {
+                    let Some(target) = &self.current_impl_type else {
+                        return Err(SparError::ResolveError {
+                            message: "`Self` is only available in a trait or impl".into(),
+                            hint: None,
+                            span: name_span.clone(),
+                        });
+                    };
+                    let owner = self
+                        .impl_target_name(target)
+                        .expect("registered impl target");
+                    let mut bound = expr.clone();
+                    if let Expr::Call {
+                        name,
+                        type_arguments,
+                        ..
+                    } = &mut bound
+                    {
+                        *name = name
+                            .strip_prefix("Self::")
+                            .map_or_else(|| owner.clone(), |method| format!("{owner}::{method}"));
+                        if name == &owner && type_arguments.is_empty() {
+                            if let SparType::Applied { arguments, .. } = target {
+                                *type_arguments = arguments.clone();
+                            }
+                        }
+                    }
+                    return self.resolve_expr_with_locals(&bound, locals);
+                }
+                // A dot call on an imported namespace is lowered to a qualified
+                // call by the parser. Reject a same-named local instead of
+                // silently calling the import.
+                if span.start < name_span.start {
+                    if let Some((namespace, _)) = name.split_once("::") {
+                        if locals.contains(namespace) {
+                            return Err(SparError::ResolveError {
+                                message: format!(
+                                    "local variable '{namespace}' shadows an imported module"
+                                ),
+                                hint: Some("rename the local variable or the import alias".into()),
+                                span: name_span.clone(),
+                            });
+                        }
+                    }
+                }
                 if name == "panic" {
                     if !type_arguments.is_empty() {
                         return Err(SparError::ResolveError {
@@ -3239,6 +5265,47 @@ impl Resolver {
                     }
                     return self.resolve_expr_with_locals(&args[0].value, locals);
                 }
+                if self.symbols_enum_constructor(name) {
+                    for arg in args {
+                        self.resolve_expr_with_locals(&arg.value, locals)?;
+                    }
+                    return Ok(());
+                }
+                if locals.contains(name) {
+                    if !type_arguments.is_empty() {
+                        return Err(SparError::ResolveError {
+                            message: "local callable does not accept explicit type arguments"
+                                .into(),
+                            hint: None,
+                            span: name_span.clone(),
+                        });
+                    }
+                    for arg in args {
+                        self.resolve_expr_with_locals(&arg.value, locals)?;
+                    }
+                    return Ok(());
+                }
+                if matches!(
+                    self.globals.get(name),
+                    Some(GlobalEntry::Var {
+                        ty: SparType::Function { .. },
+                        ..
+                    })
+                ) {
+                    if !type_arguments.is_empty() {
+                        return Err(SparError::ResolveError {
+                            message:
+                                "function-valued global does not accept explicit type arguments"
+                                    .into(),
+                            hint: None,
+                            span: name_span.clone(),
+                        });
+                    }
+                    for arg in args {
+                        self.resolve_expr_with_locals(&arg.value, locals)?;
+                    }
+                    return Ok(());
+                }
                 if !name.contains("::")
                     && self.resolve_struct_constructor_args_with_locals(
                         name,
@@ -3248,6 +5315,15 @@ impl Resolver {
                         locals,
                     )?
                 {
+                    return Ok(());
+                }
+                if self.overloads.contains_key(name) {
+                    for argument in type_arguments {
+                        self.validate_explicit_type_argument(argument, name_span)?;
+                    }
+                    for arg in args {
+                        self.resolve_expr_with_locals(&arg.value, locals)?;
+                    }
                     return Ok(());
                 }
                 self.resolve_call_type_arguments(name, type_arguments, name_span)?;
@@ -3284,6 +5360,64 @@ impl Resolver {
                     2 => {
                         let ns = segments[0];
                         let fn_name = segments[1];
+                        if let Some(declaration) = self.traits.get(ns) {
+                            let Some(method) = declaration
+                                .methods
+                                .iter()
+                                .find(|candidate| candidate.function.name == fn_name)
+                            else {
+                                return Err(SparError::ResolveError {
+                                    message: format!("trait '{ns}' has no method '{fn_name}'"),
+                                    hint: None,
+                                    span: name_span.clone(),
+                                });
+                            };
+                            if method.receiver.is_none() {
+                                return Err(SparError::ResolveError { message: format!("trait-qualified static call '{name}' needs a concrete type; use `Type::{fn_name}()`"), hint: None, span: name_span.clone() });
+                            }
+                            for arg in args {
+                                self.resolve_expr_with_locals(&arg.value, locals)?;
+                            }
+                            return Ok(());
+                        }
+                        if let Some(parameter) = self
+                            .current_type_parameters
+                            .iter()
+                            .find(|parameter| parameter.name == ns)
+                        {
+                            let matches: Vec<_> = parameter
+                                .bounds
+                                .iter()
+                                .filter_map(|bound| {
+                                    self.traits.get(bound).and_then(|declaration| {
+                                        declaration.methods.iter().find(|candidate| {
+                                            candidate.function.name == fn_name
+                                                && candidate.receiver.is_none()
+                                        })
+                                    })
+                                })
+                                .collect();
+                            if matches.len() > 1 {
+                                return Err(SparError::ResolveError { message: format!("static method '{fn_name}' is ambiguous for type parameter '{ns}'"), hint: None, span: name_span.clone() });
+                            }
+                            if !matches.is_empty() {
+                                for arg in args {
+                                    self.resolve_expr_with_locals(&arg.value, locals)?;
+                                }
+                                return Ok(());
+                            }
+                        }
+                        if self
+                            .methods
+                            .get(ns)
+                            .and_then(|methods| methods.get(fn_name))
+                            .is_some_and(|method| !method.has_receiver)
+                        {
+                            for arg in args {
+                                self.resolve_expr_with_locals(&arg.value, locals)?;
+                            }
+                            return Ok(());
+                        }
                         if let Some(group) = self.function_groups.get(ns) {
                             if !group.functions.contains_key(fn_name) {
                                 return Err(SparError::ResolveError {
@@ -3456,6 +5590,10 @@ impl Resolver {
             }
             Expr::Unary { operand, .. } => self.resolve_expr_with_locals(operand, locals),
             Expr::Await { value, .. } => self.resolve_expr_with_locals(value, locals),
+            Expr::Cast { value, .. } => {
+                self.resolve_expr_with_locals(value, locals)?;
+                Ok(())
+            }
             Expr::Index { source, index, .. } => {
                 self.resolve_expr_with_locals(source, locals)?;
                 self.resolve_expr_with_locals(index, locals)
@@ -3510,7 +5648,7 @@ impl Resolver {
                         self.resolve_expr_with_locals(&arg.value, outer_locals)?;
                     }
                     for stage in &pipeline.stages {
-                        self.resolve_expr_with_locals(stage, outer_locals)?;
+                        self.resolve_pipeline_stage(stage, outer_locals)?;
                     }
                 }
             }
@@ -3565,6 +5703,13 @@ impl Resolver {
     ) -> Result<(), SparError> {
         for statement in statements {
             match statement {
+                Statement::TupleBinding { names, value, .. } => {
+                    self.resolve_expr_with_locals(value, visible)?;
+                    for (name, _) in names {
+                        visible.insert(name.clone());
+                        shell_locals.insert(name.clone());
+                    }
+                }
                 Statement::LocalVar(local) => {
                     self.resolve_expr_with_locals(&local.value, visible)?;
                     visible.insert(local.name.clone());
@@ -3638,15 +5783,23 @@ impl Resolver {
                         &mut body_locals,
                     )?;
                 }
+                Statement::While(statement) => {
+                    if let Some(condition) = &statement.condition {
+                        self.resolve_expr_with_locals(condition, visible)?;
+                    }
+                    let mut body_visible = visible.clone();
+                    let mut body_locals = shell_locals.clone();
+                    self.resolve_shell_statements(
+                        &statement.body,
+                        captured,
+                        &mut body_visible,
+                        &mut body_locals,
+                    )?;
+                }
                 Statement::Return(value, _) => match value {
                     ReturnValue::Void => {}
                     ReturnValue::Expr(expression) => {
                         self.resolve_expr_with_locals(expression, visible)?
-                    }
-                    ReturnValue::SectionBlock(fields) => {
-                        for field in fields {
-                            self.resolve_expr_with_locals(&field.value, visible)?;
-                        }
                     }
                 },
                 Statement::Try(statement) => {
@@ -3787,6 +5940,41 @@ impl Resolver {
         deps: &mut HashSet<DeclId>,
     ) {
         match expr {
+            Expr::Scope {
+                statements, tail, ..
+            } => {
+                self.collect_closure_deps_stmts(statements, local_names, deps);
+                let mut inner = local_names.clone();
+                for statement in statements {
+                    match statement {
+                        Statement::LocalVar(local) => {
+                            inner.insert(local.name.clone());
+                        }
+                        Statement::TupleBinding { names, .. } => {
+                            inner.extend(names.iter().map(|(name, _)| name.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tail) = tail {
+                    self.collect_closure_deps_expr(tail, &inner, deps);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_closure_deps_expr(scrutinee, local_names, deps);
+                for arm in arms {
+                    let mut inner = local_names.clone();
+                    if let Ok(bound) = self.validate_pattern(&arm.pattern) {
+                        inner.extend(bound);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.collect_closure_deps_expr(guard, &inner, deps);
+                    }
+                    self.collect_closure_deps_expr(&arm.body, &inner, deps);
+                }
+            }
             Expr::NamespaceRef(nr) => {
                 match nr.segments.as_slice() {
                     [name] => {
@@ -3794,24 +5982,24 @@ impl Resolver {
                             if self.globals.contains_key(name.as_str()) {
                                 deps.insert(DeclId::Global(name.clone()));
                             }
-                            // Check if name is a top-level section name
+                            // Check if name is a top-level struct name
                             if self
-                                .sections
+                                .structs
                                 .keys()
                                 .any(|k| k.first().map(|s| s.as_str()) == Some(name.as_str()))
                             {
-                                deps.insert(DeclId::Section(name.clone()));
+                                deps.insert(DeclId::Struct(name.clone()));
                             }
                         }
                     }
                     [top, ..] => {
-                        // e.g. Server::host — top-level section name is segments[0]
+                        // e.g. Server::host — top-level struct name is segments[0]
                         if self
-                            .sections
+                            .structs
                             .keys()
                             .any(|k| k.first().map(|s| s.as_str()) == Some(top.as_str()))
                         {
-                            deps.insert(DeclId::Section(top.clone()));
+                            deps.insert(DeclId::Struct(top.clone()));
                         }
                     }
                     [] => {}
@@ -3876,7 +6064,7 @@ impl Resolver {
             Expr::Unary { operand, .. } => {
                 self.collect_closure_deps_expr(operand, local_names, deps);
             }
-            Expr::Await { value, .. } => {
+            Expr::Await { value, .. } | Expr::Cast { value, .. } => {
                 self.collect_closure_deps_expr(value, local_names, deps);
             }
             Expr::Comprehension {
@@ -3890,12 +6078,12 @@ impl Resolver {
                 inner.insert(var_name.clone());
                 self.collect_closure_deps_expr(body, &inner, deps);
             }
-            Expr::List(items, _) => {
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.collect_closure_deps_expr(item, local_names, deps);
                 }
             }
-            Expr::Grouped(inner, _) => {
+            Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
                 self.collect_closure_deps_expr(inner, local_names, deps);
             }
             Expr::FnCall(fc) => {
@@ -3917,12 +6105,16 @@ impl Resolver {
             Expr::Object(items, _) => {
                 for item in items {
                     match item {
-                        SectionItem::Field(f) => {
+                        ObjectItem::MapEntry { key, value, .. } => {
+                            self.collect_closure_deps_expr(key, local_names, deps);
+                            self.collect_closure_deps_expr(value, local_names, deps);
+                        }
+                        ObjectItem::Field(f) => {
                             if let Some(FieldValue::Expr(e)) = &f.value {
                                 self.collect_closure_deps_expr(e, local_names, deps);
                             }
                         }
-                        SectionItem::Spread(sp) => {
+                        ObjectItem::Spread(sp) => {
                             self.collect_closure_deps_expr(&sp.expr, local_names, deps);
                         }
                     }
@@ -3941,7 +6133,7 @@ impl Resolver {
                 return;
             };
             self.push_error(
-                "'exec shell' cannot appear at module scope — move it inside a function body",
+                "`exec` cannot appear at module scope — move it inside a function body",
                 span,
             );
         }
@@ -3956,6 +6148,12 @@ impl Resolver {
         let mut locals = local_names.clone();
         for stmt in stmts {
             match stmt {
+                FuncStmt::TupleBinding { names, value, .. } => {
+                    self.collect_closure_deps_expr(value, &locals, deps);
+                    for (name, _) in names {
+                        locals.insert(name.clone());
+                    }
+                }
                 FuncStmt::LocalVar(lv) => {
                     self.collect_closure_deps_expr(&lv.value, &locals, deps);
                     locals.insert(lv.name.clone());
@@ -3970,11 +6168,6 @@ impl Resolver {
                 FuncStmt::Return(ret_value, _) => match ret_value {
                     ReturnValue::Void => {}
                     ReturnValue::Expr(e) => self.collect_closure_deps_expr(e, &locals, deps),
-                    ReturnValue::SectionBlock(fields) => {
-                        for rf in fields {
-                            self.collect_closure_deps_expr(&rf.value, &locals, deps);
-                        }
-                    }
                 },
                 FuncStmt::For(statement) => {
                     self.collect_closure_deps_expr(&statement.iterable, &locals, deps);
@@ -3999,50 +6192,96 @@ impl Resolver {
                     self.collect_closure_deps_stmts(&if_stmt.then_stmts, &locals, deps);
                     self.collect_closure_deps_stmts(&if_stmt.else_stmts, &locals, deps);
                 }
+                FuncStmt::While(statement) => {
+                    if let Some(condition) = &statement.condition {
+                        self.collect_closure_deps_expr(condition, &locals, deps);
+                    }
+                    self.collect_closure_deps_stmts(&statement.body, &locals, deps);
+                }
                 FuncStmt::Try(_) => {}
             }
         }
     }
 
     fn resolve_spread(&mut self, spread: &SpreadStmt) {
-        match &spread.expr {
-            Expr::NamespaceRef(nr) => match nr.segments.as_slice() {
-                [name] => {
-                    if !self.sections.contains_key(&vec![name.clone()]) {
-                        self.push_error(
-                            format!("undefined spread target: `{name}` is not a declared section"),
-                            spread.span.clone(),
-                        );
+        self.resolve_expr(&spread.expr);
+    }
+}
+
+/// Closures capture the enclosing function's variables by value, when the closure is created.
+/// Assigning to one inside the closure would only change the closure's own copy for that call and
+/// silently vanish, so it is rejected. Module-level `var mut` bindings are shared, not captured.
+fn reject_captured_assignments(
+    stmts: &[FuncStmt],
+    own: &mut HashSet<String>,
+    captured: &HashSet<String>,
+) -> Result<(), SparError> {
+    let reject = |name: &String, span: &Span, field: bool| -> Result<(), SparError> {
+        Err(SparError::ResolveError {
+            message: format!(
+                "cannot assign to '{name}' inside a closure: it is a local of the enclosing function, and closures capture a copy{}",
+                if field { " (assigning to its field changes only that copy)" } else { "" }
+            ),
+            hint: Some(
+                "return the new value from the closure, or keep shared state in a module-level `var mut`".into(),
+            ),
+            span: span.clone(),
+        })
+    };
+    for stmt in stmts {
+        match stmt {
+            FuncStmt::Assignment { name, span, .. }
+                if !own.contains(name) && captured.contains(name) =>
+            {
+                return reject(name, span, false);
+            }
+            FuncStmt::FieldAssignment { base, span, .. }
+                if !own.contains(base) && captured.contains(base) =>
+            {
+                return reject(base, span, true);
+            }
+            FuncStmt::LocalVar(local) => {
+                own.insert(local.name.clone());
+            }
+            FuncStmt::TupleBinding { names, .. } => {
+                own.extend(names.iter().map(|(name, _)| name.clone()));
+            }
+            FuncStmt::If(statement) => {
+                reject_captured_assignments(&statement.then_stmts, &mut own.clone(), captured)?;
+                reject_captured_assignments(&statement.else_stmts, &mut own.clone(), captured)?;
+            }
+            FuncStmt::For(statement) => {
+                let mut inner = own.clone();
+                match &statement.binding {
+                    ForBinding::Value { name, .. } => {
+                        inner.insert(name.clone());
+                    }
+                    ForBinding::Indexed {
+                        index_name,
+                        value_name,
+                        ..
+                    } => {
+                        inner.insert(index_name.clone());
+                        inner.insert(value_name.clone());
                     }
                 }
-                [alias, _] if !self.imports.contains_key(alias.as_str()) => self.push_error(
-                    format!("undefined import namespace `{alias}` in spread"),
-                    spread.span.clone(),
-                ),
-                [_, _] => {}
-                _ => {}
-            },
-            Expr::FieldAccess { base, field, .. } if matches!(base.as_ref(), Expr::NamespaceRef(nr) if nr.segments == ["global"]) => {
-                if !self.sections.contains_key(&vec![field.clone()]) {
-                    self.push_error(
-                        format!("undefined spread target: `{field}` is not a declared section"),
-                        spread.span.clone(),
-                    );
-                }
+                reject_captured_assignments(&statement.body, &mut inner, captured)?;
             }
-            Expr::Call {
-                name, name_span, ..
-            } => {
-                if !self.functions.contains_key(name.as_str()) {
-                    self.push_error(
-                        format!("undefined function `{name}` in spread"),
-                        name_span.clone(),
-                    );
-                }
+            FuncStmt::While(statement) => {
+                reject_captured_assignments(&statement.body, &mut own.clone(), captured)?;
             }
-            _ => self.resolve_expr(&spread.expr),
+            FuncStmt::Try(statement) => {
+                reject_captured_assignments(&statement.body, &mut own.clone(), captured)?;
+                let mut handler = own.clone();
+                if let Some(name) = &statement.catch_name {
+                    handler.insert(name.clone());
+                }
+                reject_captured_assignments(&statement.handler, &mut handler, captured)?;
+            }
+            _ => {}
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4075,8 +6314,8 @@ mod tests {
     #[test]
     fn default_resolver_paths_keep_bundled_std_native_registry() {
         let src = r#"
-            function bridge(message: str) -> void {
-                nativeIo::println(message: message);
+            function bridge(message: string) -> void {
+                nativeIo::println(value: message);
             };
         "#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().expect("lex");
@@ -4105,83 +6344,86 @@ mod tests {
     fn test_clean_program() {
         let src = r#"
             var port: int = 3000;
-            var name: str = "keel";
-            [Server]{ bind: str = "0.0.0.0"; };
+            var name: string = "keel";
+            struct Server { bind: string = "0.0.0.0"; };
         "#;
         let table = resolve_ok(src);
         assert!(table.globals.contains_key("port"));
-        assert!(table.sections.contains_key(&vec!["Server".to_string()]));
+        assert!(table.structs.contains_key(&vec!["Server".to_string()]));
     }
 
     #[test]
     fn test_valid_global_ref() {
         let src = r#"
             var port: int = 3000;
-            var bind: str = "test";
+            var bind: string = "test";
         "#;
         resolve_ok(src);
     }
 
     #[test]
     fn test_undefined_single_segment() {
-        assert!(has_error("var bind: str = port;", "undefined reference"));
-        assert!(has_error("var bind: str = port;", "port"));
+        assert!(has_error("var bind: string = port;", "undefined reference"));
+        assert!(has_error("var bind: string = port;", "port"));
     }
 
     #[test]
     fn test_valid_global_ns_ref() {
         let src = r#"
             var port: int = 3000;
-            var bind: str = global.port;
+            var bind: string = global.port;
         "#;
         resolve_ok(src);
     }
 
     #[test]
     fn test_undefined_global_ns_ref() {
-        assert!(has_error("var bind: str = global.missing;", "missing"));
-        assert!(has_error("var bind: str = global.missing;", "not declared"));
+        assert!(has_error("var bind: string = global.missing;", "missing"));
+        assert!(has_error(
+            "var bind: string = global.missing;",
+            "not declared"
+        ));
     }
 
     #[test]
-    fn test_valid_section_field_ref() {
+    fn test_valid_struct_field_ref() {
         let src = r#"
-            [Database]{ pool: int = 5; };
-            var p: int = Database.pool;
+            struct Database { pool: int = 5; };
+            var p: int = Database().pool;
         "#;
         resolve_ok(src);
     }
 
     #[test]
-    fn test_undefined_section_namespace() {
-        assert!(has_error("var x: str = cache::host;", "cache"));
+    fn test_undefined_struct_namespace() {
+        assert!(has_error("var x: string = cache::host;", "cache"));
         assert!(has_error(
-            "var x: str = cache::host;",
+            "var x: string = cache::host;",
             "undefined namespace"
         ));
     }
 
     #[test]
-    fn test_undefined_field_in_known_section() {
+    fn test_undefined_field_in_known_struct() {
         let src = r#"
-            [Database]{ pool: int = 5; };
+            struct Database { pool: int = 5; };
             var x: int = Database.timeout;
         "#;
         assert!(has_error(src, "timeout"));
-        assert!(has_error(src, "not a field in section"));
+        assert!(has_error(src, "construct an instance"));
     }
 
     #[test]
     fn test_valid_three_segment_ref() {
         let src = r#"
-            [Server]{ port: int = 3000; };
-            var p: int = Server.port;
+            struct Server { port: int = 3000; };
+            var p: int = Server().port;
         "#;
         resolve_ok(src);
     }
 
     #[test]
-    fn test_undefined_section_in_three_segment() {
+    fn test_undefined_struct_in_three_segment() {
         assert!(has_error("var x: int = ghost.port;", "ghost"));
         assert!(has_error("var x: int = ghost.port;", "not declared"));
     }
@@ -4189,18 +6431,18 @@ mod tests {
     #[test]
     fn test_undefined_field_in_three_segment() {
         let src = r#"
-            [Server]{ port: int = 3000; };
-            var x: str = Server.host;
+            struct Server { port: int = 3000; };
+            var x: string = Server.host;
         "#;
         assert!(has_error(src, "host"));
-        assert!(has_error(src, "not a field"));
+        assert!(has_error(src, "construct an instance"));
     }
 
     #[test]
     fn test_import_alias_ref_deferred() {
         let src = r#"
-            import "base.spar" as config;
-            var v: str = config::version;
+            use mod base as config;
+            var v: string = config::version;
         "#;
         resolve_ok(src);
     }
@@ -4208,17 +6450,17 @@ mod tests {
     #[test]
     fn test_import_three_segment_deferred() {
         let src = r#"
-            import "base.spar" as config;
-            var v: str = config::db::pool;
+            use mod base as config;
+            var v: string = config::db::pool;
         "#;
         resolve_ok(src);
     }
 
     #[test]
     fn test_unknown_namespace_error() {
-        assert!(has_error("var x: str = unknown::value;", "unknown"));
+        assert!(has_error("var x: string = unknown::value;", "unknown"));
         assert!(has_error(
-            "var x: str = unknown::value;",
+            "var x: string = unknown::value;",
             "undefined namespace"
         ));
     }
@@ -4226,8 +6468,8 @@ mod tests {
     #[test]
     fn test_local_spread_valid() {
         let src = r#"
-            [Defaults]{ workers: int = 4; };
-            [Server]{ ...Defaults; };
+            struct Defaults { workers: int = 4; };
+            var server: Record = { ...Defaults(); };
         "#;
         resolve_ok(src);
     }
@@ -4235,20 +6477,20 @@ mod tests {
     #[test]
     fn test_local_spread_undefined() {
         assert!(has_error(
-            "[Server]{ ...missing_defaults; };",
-            "missing_defaults"
+            "var server: Record = { ...missingDefaults; };",
+            "missingDefaults"
         ));
         assert!(has_error(
-            "[Server]{ ...missing_defaults; };",
-            "not a declared section"
+            "var server: Record = { ...missingDefaults; };",
+            "not declared"
         ));
     }
 
     #[test]
     fn test_global_spread_valid() {
         let src = r#"
-            [Defaults]{ workers: int = 4; };
-            [Server]{ ...global.Defaults; };
+            struct Defaults { workers: int = 4; };
+            var defaults: Defaults = Defaults(); var server: Record = { ...global.defaults; };
         "#;
         resolve_ok(src);
     }
@@ -4256,8 +6498,8 @@ mod tests {
     #[test]
     fn test_import_alias_spread_deferred() {
         let src = r#"
-            import "base.spar" as config;
-            [Server]{ ...config::defaults; };
+            use mod base as config;
+            var server: Record = { ...config::defaults; };
         "#;
         resolve_ok(src);
     }
@@ -4273,34 +6515,37 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_section() {
+    fn test_duplicate_struct() {
         let src = r#"
-            [Server]{ port: int = 3000; };
-            [Server]{ host: str = "localhost"; };
+            struct Server { port: int = 3000; };
+            struct Server { host: string = "localhost"; };
         "#;
-        assert!(has_error(src, "duplicate section"));
+        assert!(has_error(src, "duplicate struct"));
         assert!(has_error(src, "Server"));
     }
 
     #[test]
     fn test_duplicate_import_namespace() {
         let src = r#"
-            import "a.spar" as config;
-            import "b.spar" as config;
+            use mod a as config;
+            use mod b as config;
         "#;
         assert!(has_error(src, "duplicate import namespace"));
         assert!(has_error(src, "config"));
     }
 
     #[test]
-    fn test_global_reserved_section_name() {
-        assert!(has_error("[global]{ port: int = 3000; };", "global"));
-        assert!(has_error("[global]{ port: int = 3000; };", "reserved"));
+    fn test_global_reserved_struct_name() {
+        assert!(has_error("struct global { port: int = 3000; };", "global"));
+        assert!(has_error(
+            "struct global { port: int = 3000; };",
+            "reserved"
+        ));
     }
 
     #[test]
-    fn test_duplicate_field_in_section() {
-        let src = "[Server]{ port: int = 3000; port: int = 8080; };";
+    fn test_duplicate_field_in_struct() {
+        let src = "struct Server { port: int = 3000; port: int = 8080; };";
         assert!(has_error(src, "duplicate field"));
         assert!(has_error(src, "port"));
     }
@@ -4308,8 +6553,8 @@ mod tests {
     #[test]
     fn test_multiple_errors_collected() {
         let src = r#"
-            var x: str = missing_a;
-            var y: str = missing_b;
+            var x: string = missing_a;
+            var y: string = missing_b;
         "#;
         assert_eq!(resolve_err(src).len(), 2);
     }
@@ -4317,7 +6562,7 @@ mod tests {
     #[test]
     fn test_forward_reference() {
         let src = r#"
-            var bind: str = global.port;
+            var bind: string = global.port;
             var port: int = 3000;
         "#;
         resolve_ok(src);
@@ -4326,36 +6571,36 @@ mod tests {
     #[test]
     fn test_interp_string_valid_ref() {
         let src = r#"
-            var host: str = "localhost";
-            var url: str = "http://${global.host}";
+            var host: string = "localhost";
+            var url: string = "http://${global.host}";
         "#;
         resolve_ok(src);
     }
 
     #[test]
     fn test_interp_string_invalid_ref() {
-        let src = r#"var url: str = "http://${global::missing}";"#;
+        let src = r#"var url: string = "http://${global::missing}";"#;
         assert!(has_error(src, "missing"));
     }
 
     #[test]
     fn test_symbol_table_import_entry() {
-        let src = r#"import "config/base.spar" as cfg;"#;
+        let src = r#"use mod config::base as cfg;"#;
         let table = resolve_ok(src);
         assert!(table.imports.contains_key("cfg"));
-        assert_eq!(table.imports["cfg"].path, "config/base.spar");
+        assert_eq!(table.imports["cfg"].path, "config/base");
     }
 
     #[test]
     fn test_import_stem_namespace() {
-        let src = r#"import "base.spar";"#;
+        let src = r#"use mod base;"#;
         let table = resolve_ok(src);
         assert!(table.imports.contains_key("base"));
     }
 
     #[test]
-    fn section_lowercase_start_is_naming_error() {
-        let src = "[metaData]{ port: int = 8080; };";
+    fn struct_lowercase_start_is_naming_error() {
+        let src = "struct metaData { port: int = 8080; };";
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let errs = Resolver::new().resolve(&program, &[]).unwrap_err();
@@ -4369,37 +6614,45 @@ mod tests {
 
     #[test]
     fn variable_uppercase_start_is_naming_error() {
-        let src = r#"var BaseUrl: str = "x";"#;
+        let src = r#"var BaseUrl: string = "x";"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let errs = Resolver::new().resolve(&program, &[]).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| matches!(e, SparError::ResolveError { message, .. }
-                    if message.contains("camelCase")
+                    if message.contains("lowerCamelCase")
                 )),
-            "expected camelCase error for 'BaseUrl', got: {:?}",
+            "expected lowerCamelCase error for 'BaseUrl', got: {:?}",
             errs
         );
     }
 
     #[test]
-    fn snake_case_field_is_naming_error() {
-        let src = "[Server]{ pool_size: int = 5; };";
+    fn snake_case_field_and_camel_case_variable_are_accepted() {
+        let src = "struct Server { pool_size: int = 5; };\nvar baseUrl: string = \"x\";";
+        let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
+        let program = crate::parser::Parser::new(tokens).parse().unwrap();
+        assert!(Resolver::new().resolve(&program, &[]).is_ok());
+    }
+
+    #[test]
+    fn uppercase_field_hint_is_snake_case() {
+        let src = "struct Server { PoolSize: int = 5; };";
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let errs = Resolver::new().resolve(&program, &[]).unwrap_err();
         assert!(
-            errs.iter().any(|e| matches!(e, SparError::ResolveError { message, hint, .. }
-                if message.contains("camelCase") && hint.as_deref() == Some("rename to 'poolSize'")
-            )),
-            "expected camelCase error with hint 'poolSize', got: {:?}", errs
+            errs.iter()
+                .any(|e| matches!(e, SparError::ResolveError { hint, .. }
+            if hint.as_deref() == Some("rename to 'pool_size'"))),
+            "{errs:?}"
         );
     }
 
     #[test]
-    fn valid_pascal_section_name_passes() {
-        let src = "[Server]{ port: int = 8080; };";
+    fn valid_pascal_struct_name_passes() {
+        let src = "struct Server { port: int = 8080; };";
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let result = Resolver::new().resolve(&program, &[]);
@@ -4421,7 +6674,7 @@ mod tests {
 
     #[test]
     fn valid_camel_variable_passes() {
-        let src = r#"var baseUrl: str = "x";"#;
+        let src = r#"var baseUrl: string = "x";"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let result = Resolver::new().resolve(&program, &[]);
@@ -4442,26 +6695,26 @@ mod tests {
     }
 
     #[test]
-    fn nested_section_appears_in_symbol_table() {
-        let src = r#"[Outer]{ inner: section = { key: str = "v"; }; };"#;
+    fn dynamic_record_field_does_not_register_nested_struct() {
+        let src = r#"struct Outer { inner: Record = { key: "v"; }; };"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let symbols = Resolver::new().resolve(&program, &[]).unwrap();
         assert!(
-            symbols
-                .sections
+            !symbols
+                .structs
                 .contains_key(&vec!["Outer".to_string(), "inner".to_string()]),
-            "nested section must be registered in symbol table"
+            "dynamic Record fields must not create hidden nested struct symbols"
         );
     }
 
     #[test]
-    fn private_section_resolves_and_is_referenceable() {
+    fn private_struct_resolves_and_is_referenceable() {
         use crate::typechecker::TypeChecker;
         use crate::{Lexer, Parser};
         let src = r#"
-private [Defaults]{ timeout: int = 30; };
-[Server]{ timeout: int = Defaults.timeout; };
+private struct Defaults { timeout: int = 30; };
+struct Server { timeout: int = Defaults().timeout; };
 "#;
         let tokens = Lexer::new(src).tokenize().unwrap();
         let program = Parser::new(tokens).parse().unwrap();
@@ -4469,11 +6722,11 @@ private [Defaults]{ timeout: int = 30; };
         assert!(TypeChecker::check(&program, &symbols).is_ok());
         let path = vec!["Defaults".to_string()];
         assert!(
-            symbols.sections.contains_key(&path),
+            symbols.structs.contains_key(&path),
             "Defaults must be in symbol table"
         );
         assert!(
-            symbols.sections[&path].private,
+            symbols.structs[&path].private,
             "Defaults must be marked private"
         );
     }
@@ -4485,11 +6738,11 @@ private [Defaults]{ timeout: int = 30; };
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("base.spar"),
-            r#"function main() -> int { return 42; };"#,
+            r#"export function main() -> int { return 42; };"#,
         )
         .unwrap();
 
-        let src = r#"import "base.spar" as base; var port: int = base::main();"#;
+        let src = r#"use mod base as base; var port: int = base::main();"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = crate::loader::ImportLoader::new(dir.path());
@@ -4501,17 +6754,17 @@ private [Defaults]{ timeout: int = 30; };
     }
 
     #[test]
-    fn cross_file_function_call_inside_section_resolves_ok() {
+    fn cross_file_function_call_inside_struct_resolves_ok() {
         use std::fs;
         use tempfile::tempdir;
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("base.spar"),
-            r#"function main() -> int { return 42; };"#,
+            r#"export function main() -> int { return 42; };"#,
         )
         .unwrap();
 
-        let src = r#"import "base.spar" as base; [Server]{ port: int = base::main(); };"#;
+        let src = r#"use mod base as base; struct Server { port: int = base::main(); };"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = crate::loader::ImportLoader::new(dir.path());
@@ -4519,7 +6772,7 @@ private [Defaults]{ timeout: int = 30; };
         let result = Resolver::resolve_with_imports(&program, &imports);
         assert!(
             result.is_ok(),
-            "cross-file function call inside section must resolve ok, got: {:?}",
+            "cross-file function call inside struct must resolve ok, got: {:?}",
             result.unwrap_err()
         );
     }
@@ -4535,7 +6788,7 @@ private [Defaults]{ timeout: int = 30; };
         )
         .unwrap();
 
-        let src = r#"import "base.spar" as base; var x: int = base::secret();"#;
+        let src = r#"use mod base as base; var x: int = base::secret();"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = crate::loader::ImportLoader::new(dir.path());
@@ -4563,11 +6816,11 @@ private [Defaults]{ timeout: int = 30; };
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("db.spar"),
-            r#"export var host: str = "localhost";"#,
+            r#"export var host: string = "localhost";"#,
         )
         .unwrap();
 
-        let src = r#"import "db.spar" as db; var endpoint: str = db::host;"#;
+        let src = r#"use mod db as db; var endpoint: string = db::host;"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = crate::loader::ImportLoader::new(dir.path());
@@ -4583,11 +6836,11 @@ private [Defaults]{ timeout: int = 30; };
         // db.keel exports 'host' but NOT 'port'
         fs::write(
             dir.path().join("db.spar"),
-            r#"export var host: str = "localhost";"#,
+            r#"export var host: string = "localhost";"#,
         )
         .unwrap();
 
-        let src = r#"import "db.spar" as db; var x: str = db::port;"#;
+        let src = r#"use mod db as db; var x: string = db::port;"#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
         let mut loader = crate::loader::ImportLoader::new(dir.path());
@@ -4611,14 +6864,14 @@ private [Defaults]{ timeout: int = 30; };
     #[test]
     fn resolve_single_file_still_defers_import_refs() {
         // Normal resolve() must still defer (no error) for import alias refs
-        let src = r#"import "base.spar" as config; var v: str = config::version;"#;
+        let src = r#"use mod base as config; var v: string = config::version;"#;
         resolve_ok(src); // existing helper that calls Resolver::resolve
     }
 
     #[test]
     fn function_with_cascading_early_returns_is_exhaustive() {
         let src = r#"
-function classify(score: int) -> str {
+function classify(score: int) -> string {
     if score >= 90 { return "A"; }
     if score >= 80 { return "B"; }
     return "C";
@@ -4630,7 +6883,7 @@ function classify(score: int) -> str {
     #[test]
     fn function_missing_fallback_return_is_not_exhaustive() {
         let src = r#"
-function classify(score: int) -> str {
+function classify(score: int) -> string {
     if score >= 90 { return "A"; }
     if score >= 80 { return "B"; }
 };
@@ -4660,11 +6913,11 @@ function pick(debug: bool) -> int {
     #[test]
     fn nonterminal_branch_local_does_not_escape() {
         let src = r#"
-function f(useDefault: bool) -> str {
+function f(useDefault: bool) -> string {
     if useDefault {
         return "default-value";
     } else {
-        var computed: str = "computed-value";
+        var computed: string = "computed-value";
     }
     return computed;
 };
@@ -4747,9 +7000,9 @@ function f(a: bool, b: bool) -> int {
     fn closure_deps_do_not_include_local_shadow() {
         // var appName shadows a global; return appName should NOT add appName to closure_deps
         let src = r#"
-            var appName: str = "global";
-            function f(x: str) -> str {
-                var appName: str = "local";
+            var appName: string = "global";
+            function f(x: string) -> string {
+                var appName: string = "local";
                 return appName;
             };
         "#;

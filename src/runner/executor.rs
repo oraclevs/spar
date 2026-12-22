@@ -175,15 +175,29 @@ fn execute_with_io(
                     let path = file.into_temp_path();
                     let child =
                         super::shell::script_command(&path, &script).map_err(|message| {
-                            RunnerError::InvalidShebang {
-                                task: bound_task.task.name.clone(),
-                                message,
+                            #[cfg(any(unix, windows))]
+                            {
+                                RunnerError::InvalidShebang {
+                                    task: bound_task.task.name.clone(),
+                                    message,
+                                }
+                            }
+                            #[cfg(not(any(unix, windows)))]
+                            {
+                                RunnerError::CommandExecution {
+                                    task: bound_task.task.name.clone(),
+                                    command: script.clone(),
+                                    message,
+                                }
                             }
                         })?;
                     script_file = Some(path);
                     child
                 }
             };
+            if bound_task.task.no_env {
+                child.env_clear();
+            }
             super::environment::apply(&mut child, &bound_task.task.environment);
             if let Some(cwd) = &bound_task.task.cwd {
                 child.current_dir(if cwd.is_relative() {
@@ -236,6 +250,7 @@ mod tests {
             tasks: vec![BoundTask {
                 task: Task {
                     name: "Build".to_owned(),
+                    origin: None,
                     source_line: None,
                     description: None,
                     default: false,
@@ -246,6 +261,7 @@ mod tests {
                     dependencies: Vec::new(),
                     parameters: Vec::new(),
                     environment: BTreeMap::new(),
+                    no_env: false,
                     cwd: None,
                     commands: vec![TaskCommand::Bash(CommandTemplate {
                         parts: vec![TemplatePart::Literal(command)],

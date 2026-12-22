@@ -104,7 +104,7 @@ fn altered_snapshot_fails_sha256_integrity_check() {
 #[test]
 fn lockfile_write_atomically_and_read_round_trips() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("spar.package.lock.spar");
+    let path = dir.path().join("SparLock.spar");
     let lockfile = lockfile_in_order(&["http", "colors"]);
     lockfile.write_atomically(&path).unwrap();
     assert_eq!(Lockfile::read(&path).unwrap(), lockfile);

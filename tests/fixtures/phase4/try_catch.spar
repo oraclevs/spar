@@ -1,9 +1,10 @@
-function main() -> int {
+fn main() -> int {
     try {
         var broken: int = 1 / 0;
+        if broken == 0 { return 0; }
     } catch err {
-        var message: str = err.message;
-        if err.kind == "runtime" {
+        var message: string = err.message;
+        if err.kind == "runtime" && message.length() > 0 {
             return 7;
         }
         return 1;

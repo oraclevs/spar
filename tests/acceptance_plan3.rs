@@ -1,5 +1,5 @@
 //! Acceptance sweep for roadmap Tasks 14-18: structured codecs, the mixed
-//! `|` / `|>` pipeline, laziness against infinite producers, and status/stderr
+//! unified `|` pipeline, laziness against infinite producers, and status/stderr
 //! handling. Programs return `shell` and the harness captures stdout/stderr.
 
 use std::sync::mpsc;
@@ -14,12 +14,20 @@ struct Run {
     status: i32,
 }
 
+fn pipeline_engine() -> Engine {
+    // Shared DATA imports all transforms for independent pipeline cases.
+    Engine::new(CompileOptions {
+        lint_enabled: false,
+        ..CompileOptions::default()
+    })
+}
+
 fn run_shell(source: &str) -> Run {
     let source = source.to_string();
     let (sender, receiver) = mpsc::channel();
     // A hang here means an infinite producer was not cancelled.
     std::thread::spawn(move || {
-        let engine = Engine::new(CompileOptions::default());
+        let engine = pipeline_engine();
         let program = engine
             .compile_source(&source)
             .unwrap_or_else(|errors| panic!("should compile: {errors:?}\n{source}"));
@@ -44,14 +52,14 @@ fn run_shell(source: &str) -> Run {
 }
 
 fn compile_error(source: &str) -> String {
-    match Engine::new(CompileOptions::default()).compile_source(source) {
+    match pipeline_engine().compile_source(source) {
         Ok(_) => panic!("expected a compile error for:\n{source}"),
         Err(errors) => format!("{errors:?}"),
     }
 }
 
 const DATA: &str =
-    r#"import pkg { where, select, take, map, collectTable, sortBy, count } from "std/data";"#;
+    r#"use pkg std::data::{ where, select, take, map, collectTable, sortBy, count };"#;
 
 // ── the canonical example from the design ───────────────────────────────────
 
@@ -59,16 +67,16 @@ const DATA: &str =
 fn canonical_docker_style_pipeline_filters_projects_and_reserializes() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 printf '%s\n' \
                     '{{"Names":"web","Image":"nginx","Status":"Up","State":"running"}}' \
                     '{{"Names":"db","Image":"pg","Status":"Exited","State":"exited"}}' \
                     '{{"Names":"cache","Image":"redis","Status":"Up","State":"running"}}'
                     | from jsonl
-                    |> where(fn(container) => container.State == "running")
-                    |> select(["Names", "Image", "Status"])
-                    |> to jsonl
+                    | where(predicate: |value: Record| value.State == "running")
+                    | select(fields: ["Names", "Image", "Status"])
+                    | to jsonl
                     | cat;
             }};
         }};
@@ -89,12 +97,12 @@ fn structured_output_can_be_redirected_to_a_file() {
     let path = directory.path().join("out.jsonl");
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 printf '%s\n' '{{"n":1}}' '{{"n":2}}' '{{"n":3}}'
                     | from jsonl
-                    |> take(2)
-                    |> to jsonl
+                    | take(count: 2)
+                    | to jsonl
                     | cat > "{}";
             }};
         }};
@@ -114,12 +122,12 @@ fn structured_output_can_be_redirected_to_a_file() {
 fn lines_codec_maps_text_lines() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 printf 'a\nb\nc\n'
                     | from lines
-                    |> map(fn(line: str) -> str => line + "!")
-                    |> to lines
+                    | map(transform: |value: string| value + "!")
+                    | to lines
                     | cat;
             }};
         }};
@@ -138,12 +146,12 @@ fn csv_and_tsv_decode_to_records_and_encode_back() {
     ] {
         let run = run_shell(&format!(
             r#"{DATA}
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     printf '{input}'
                         | from {format}
-                        |> take(2)
-                        |> to {format}
+                        | take(count: 2)
+                        | to {format}
                         | cat;
                 }};
             }};
@@ -175,11 +183,11 @@ fn json_yaml_toml_documents_decode_and_encode() {
     ] {
         let run = run_shell(&format!(
             r#"{DATA}
-            function main() -> shell {{
-                return shell {{
+            function main() -> __shell {{
+                return __shell {{
                     printf '{document}'
                         | from {format}
-                        |> to {format}
+                        | to {format}
                         | cat;
                 }};
             }};
@@ -195,11 +203,11 @@ fn json_yaml_toml_documents_decode_and_encode() {
 fn malformed_input_reports_an_error_instead_of_silently_dropping_rows() {
     let source = format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 printf '%s\n' '{{"ok":1}}' 'this is not json'
                     | from jsonl
-                    |> to jsonl
+                    | to jsonl
                     | cat;
             }};
         }};
@@ -207,7 +215,7 @@ fn malformed_input_reports_an_error_instead_of_silently_dropping_rows() {
     );
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let engine = Engine::new(CompileOptions::default());
+        let engine = pipeline_engine();
         let program = engine.compile_source(&source).unwrap();
         let mut context = RuntimeContext::for_base_dir(program.base_dir());
         context.set_stdout(RuntimeOutput::Buffer(Arc::new(Mutex::new(Vec::new()))));
@@ -228,9 +236,9 @@ fn malformed_input_reports_an_error_instead_of_silently_dropping_rows() {
 fn take_stops_an_infinite_producer() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                yes | from lines |> take(3) |> to lines | cat;
+        function main() -> __shell {{
+            return __shell {{
+                yes | from lines | take(count: 3) | to lines | cat;
             }};
         }};
         "#
@@ -243,9 +251,9 @@ fn take_stops_an_infinite_producer() {
 fn a_downstream_that_stops_early_does_not_hang_the_producer() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                yes | from lines |> to lines | head -n 2;
+        function main() -> __shell {{
+            return __shell {{
+                yes | from lines | to lines | head -n 2;
             }};
         }};
         "#
@@ -257,13 +265,13 @@ fn a_downstream_that_stops_early_does_not_hang_the_producer() {
 fn transforms_are_lazy_so_map_over_infinite_input_is_fine_with_take() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 yes abc
                     | from lines
-                    |> map(fn(line: str) -> str => line + line)
-                    |> take(2)
-                    |> to lines
+                    | map(transform: |value: string| value + value)
+                    | take(count: 2)
+                    | to lines
                     | cat;
             }};
         }};
@@ -278,11 +286,11 @@ fn transforms_are_lazy_so_map_over_infinite_input_is_fine_with_take() {
 fn upstream_stderr_stays_on_stderr() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 sh -c 'printf "diagnostic\n" >&2; printf "%s\n" "{{\"a\":1}}"'
                     | from jsonl
-                    |> to jsonl
+                    | to jsonl
                     | cat;
             }};
         }};
@@ -297,11 +305,11 @@ fn upstream_stderr_stays_on_stderr() {
 fn a_failing_upstream_command_fails_the_pipeline() {
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 sh -c 'printf "%s\n" "{{\"a\":1}}"; exit 3'
                     | from jsonl
-                    |> to jsonl
+                    | to jsonl
                     | cat;
             }};
         }};
@@ -323,8 +331,8 @@ fn plain_unix_pipes_stay_byte_pipes() {
     let path = directory.path().join("sorted.txt");
     let run = run_shell(&format!(
         r#"
-        function main() -> shell {{
-            return shell {{
+        function main() -> __shell {{
+            return __shell {{
                 printf 'b\na\nc\n' | sort | head -n 2 > "{}";
             }};
         }};
@@ -339,9 +347,9 @@ fn plain_unix_pipes_stay_byte_pipes() {
 fn structured_stage_directly_after_bytes_without_from_is_rejected() {
     let message = compile_error(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                printf 'x' |> take(1) | cat;
+        function main() -> __shell {{
+            return __shell {{
+                printf 'x' |> take(count: 1) | cat;
             }};
         }};
         "#
@@ -353,9 +361,9 @@ fn structured_stage_directly_after_bytes_without_from_is_rejected() {
 fn structured_values_are_not_implicitly_serialized_into_unix_commands() {
     let message = compile_error(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                printf '%s\n' '{{"a":1}}' | from jsonl |> take(1) | cat;
+        function main() -> __shell {{
+            return __shell {{
+                printf '%s\n' '{{"a":1}}' | from jsonl | take(count: 1) | cat;
             }};
         }};
         "#
@@ -373,7 +381,7 @@ fn run_reports_exit_code_stdout_and_success() {
     let outcome = Engine::default()
         .execute_source(
             r#"
-            import pkg { run } from "std/process";
+            use pkg std::process::{ run };
             function main() -> int {
                 var ok: ProcessResult = run(program: "sh", args: ["-c", "printf hi"]);
                 var bad: ProcessResult = run(program: "sh", args: ["-c", "printf oops >&2; exit 3"]);
@@ -407,9 +415,9 @@ fn to_can_redirect_straight_to_a_file_for_every_format() {
         let path = directory.path().join(format!("out.{format}"));
         let run = run_shell(&format!(
             r#"{DATA}
-            function main() -> shell {{
-                return shell {{
-                    printf '{input}' | from {format} |> to {format} > "{}";
+            function main() -> __shell {{
+                return __shell {{
+                    printf '{input}' | from {format} | to {format} > "{}";
                 }};
             }};
             "#,
@@ -428,9 +436,9 @@ fn to_append_redirect_adds_to_an_existing_file() {
     std::fs::write(&path, "{\"first\":true}\n").unwrap();
     let run = run_shell(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                printf '%s\n' '{{"second":true}}' | from jsonl |> to jsonl >> "{}";
+        function main() -> __shell {{
+            return __shell {{
+                printf '%s\n' '{{"second":true}}' | from jsonl | to jsonl >> "{}";
             }};
         }};
         "#,
@@ -447,9 +455,9 @@ fn to_append_redirect_adds_to_an_existing_file() {
 fn to_cannot_both_redirect_and_pipe() {
     let message = compile_error(&format!(
         r#"{DATA}
-        function main() -> shell {{
-            return shell {{
-                printf 'a\n' | from lines |> to lines > "out.txt" | cat;
+        function main() -> __shell {{
+            return __shell {{
+                printf 'a\n' | from lines | to lines > "out.txt" | cat;
             }};
         }};
         "#
@@ -467,16 +475,16 @@ fn exec_shell_interpolates_arguments_and_redirect_targets() {
         .execute_source(&format!(
             r#"
             function main() -> int {{
-                var dir: str = "{base}";
-                var name: str = "made";
-                var word: str = "interpolated";
-                exec shell {{ echo "value ${{word}}" > "${{dir}}/${{name}}.txt"; }};
-                exec shell {{ echo again >> ${{dir}}/${{name}}.txt; }};
+                var dir: string = "{base}";
+                var name: string = "made";
+                var word: string = "interpolated";
+                exec __shell {{ echo "value ${{word}}" > "${{dir}}/${{name}}.txt"; }};
+                exec __shell {{ echo again >> ${{dir}}/${{name}}.txt; }};
                 return 0;
             }};
             "#
         ))
-        .expect("exec shell should run");
+        .expect("exec __shell should run");
     assert_eq!(outcome.exit_status, 0);
     assert_eq!(
         std::fs::read_to_string(directory.path().join("made.txt")).unwrap(),

@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::Path;
 
 use crate::ast::SparType;
 use crate::runtime::{NativeFunction, NativeRegistry, Value};
@@ -10,6 +11,33 @@ pub(crate) fn register(registry: &mut NativeRegistry) {
     register_read_write(registry);
     register_queries(registry);
     register_mutations(registry);
+}
+
+fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            from,
+            rustix::fs::CWD,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(Into::into)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // A hard link reserves the target atomically. Other platforms cannot move
+        // directories with this guarantee through std::fs, so reject them.
+        if !from.symlink_metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "non-clobber directory move is unavailable on this platform",
+            ));
+        }
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
 }
 
 fn register_read_write(registry: &mut NativeRegistry) {
@@ -252,14 +280,44 @@ fn register_mutations(registry: &mut NativeRegistry) {
             |context, args| {
                 let from = context.resolve_path(string_arg(args, 0, "from")?);
                 let to = context.resolve_path(string_arg(args, 1, "to")?);
-                fs::rename(&from, &to).map(|_| Value::Void).map_err(|e| {
-                    error(format!(
-                        "cannot move '{}' to '{}': {e}",
-                        from.display(),
-                        to.display()
-                    ))
-                })
+                move_noreplace(&from, &to)
+                    .map(|_| Value::Void)
+                    .map_err(|e| {
+                        error(format!(
+                            "cannot move '{}' to '{}': {e}",
+                            from.display(),
+                            to.display()
+                        ))
+                    })
             },
         ))
         .expect("nativeFs::move registration must be unique");
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::move_noreplace;
+
+    #[test]
+    fn move_preserves_existing_target_and_source_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, "source").unwrap();
+        std::fs::write(&to, "target").unwrap();
+        assert!(move_noreplace(&from, &to).is_err());
+        assert_eq!(std::fs::read_to_string(&from).unwrap(), "source");
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "target");
+    }
+
+    #[test]
+    fn move_to_vacant_path_removes_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, "source").unwrap();
+        move_noreplace(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "source");
+    }
 }

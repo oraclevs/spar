@@ -26,6 +26,11 @@ pub(super) fn script_command(path: &Path, script: &str) -> Result<Command, Strin
     Ok(command)
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(super) fn script_command(_path: &Path, _script: &str) -> Result<Command, String> {
+    Err("script task execution requires Unix or Windows".into())
+}
+
 #[cfg(any(windows, test))]
 fn parse_shebang(script: &str) -> Result<Vec<String>, String> {
     let line = script

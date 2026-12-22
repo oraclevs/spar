@@ -6,6 +6,8 @@ use super::Value;
 pub enum SchemaType {
     Void,
     Int,
+    UInt,
+    Fixed(crate::numeric::FixedKind),
     Float,
     Bool,
     Str,
@@ -28,9 +30,11 @@ impl SchemaType {
         match self {
             Self::Void => "void".into(),
             Self::Int => "int".into(),
+            Self::UInt => "u64".into(),
+            Self::Fixed(kind) => kind.name().into(),
             Self::Float => "float".into(),
             Self::Bool => "bool".into(),
-            Self::Str => "str".into(),
+            Self::Str => "string".into(),
             Self::Bytes => "Bytes".into(),
             Self::List(inner) => format!("List<{}>", inner.display_name()),
             Self::Record => "Record".into(),
@@ -62,7 +66,7 @@ pub struct Schema {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaInferenceError {
     pub row_index: usize,
-    pub actual_type: &'static str,
+    pub actual_type: String,
 }
 
 impl std::fmt::Display for SchemaInferenceError {
@@ -93,16 +97,36 @@ impl Schema {
 
         let mut fields: BTreeMap<String, Accumulator> = BTreeMap::new();
         for (row_index, row) in rows.iter().enumerate() {
-            let Value::Object(values) = row else {
-                return Err(SchemaInferenceError {
-                    row_index,
-                    actual_type: row.type_name(),
-                });
+            let (values, private_fields) = match row {
+                Value::Object(values) => (values, None),
+                Value::Nominal(nominal) if nominal.initializing => {
+                    return Err(SchemaInferenceError {
+                        row_index,
+                        actual_type: "partially initialized struct".into(),
+                    });
+                }
+                Value::Nominal(nominal)
+                    if matches!(nominal.kind, crate::evaluator::NominalKind::Struct) =>
+                {
+                    let Value::Object(values) = &nominal.value else {
+                        unreachable!("struct nominal value must contain fields")
+                    };
+                    (values, Some(&nominal.private_fields))
+                }
+                _ => {
+                    return Err(SchemaInferenceError {
+                        row_index,
+                        actual_type: row.type_name().to_string(),
+                    })
+                }
             };
             for (name, value) in values {
+                if private_fields.is_some_and(|private| private.contains(&name.to_string())) {
+                    continue;
+                }
                 let observed = schema_type_of(value);
                 fields
-                    .entry(name.clone())
+                    .entry(name.to_string())
                     .and_modify(|field| {
                         field.seen += 1;
                         field.ty = merge_types(&field.ty, &observed);
@@ -135,10 +159,13 @@ pub fn schema_type_of(value: &Value) -> SchemaType {
     match value {
         Value::Void => SchemaType::Void,
         Value::Int(_) => SchemaType::Int,
+        Value::UInt(_) => SchemaType::UInt,
+        Value::Fixed(value) => SchemaType::Fixed(value.kind()),
         Value::Float(_) => SchemaType::Float,
         Value::Bool(_) => SchemaType::Bool,
         Value::String(_) => SchemaType::Str,
         Value::Bytes(_) => SchemaType::Bytes,
+        Value::Args(_) => SchemaType::Dynamic,
         Value::List(values) => {
             let mut iter = values.iter();
             let Some(first) = iter.next() else {
@@ -151,11 +178,15 @@ pub fn schema_type_of(value: &Value) -> SchemaType {
             SchemaType::List(Box::new(item_ty))
         }
         Value::Object(_) => SchemaType::Record,
+        Value::Nominal(nominal) => match nominal.kind {
+            crate::evaluator::NominalKind::Struct => SchemaType::Record,
+            crate::evaluator::NominalKind::Enum(_) => SchemaType::Dynamic,
+        },
         Value::Map(_) => SchemaType::Map,
         Value::Option(_) | Value::Result(_) => SchemaType::Dynamic,
         Value::Table(_) => SchemaType::Table,
         Value::Schema(_) => SchemaType::Schema,
-        Value::Error { .. } => SchemaType::Error,
+        Value::Error(_) => SchemaType::Error,
         Value::Shell(_) | Value::MixedShell(_) | Value::ShellProgram(_) => SchemaType::Shell,
         Value::Promise(_) => SchemaType::Promise,
         Value::Resource(_) => SchemaType::Resource,
@@ -177,20 +208,21 @@ fn merge_types(left: &SchemaType, right: &SchemaType) -> SchemaType {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::value::Shared;
 
     use super::*;
 
     #[test]
     fn heterogeneous_records_infer_optional_fields_in_deterministic_order() {
         let rows = vec![
-            Value::Object(indexmap::IndexMap::from([
+            Value::Object(Shared::from(indexmap::IndexMap::from([
                 ("name".into(), Value::String("Obi".into())),
                 ("age".into(), Value::Int(24)),
-            ])),
-            Value::Object(indexmap::IndexMap::from([
+            ]))),
+            Value::Object(Shared::from(indexmap::IndexMap::from([
                 ("name".into(), Value::String("Ada".into())),
                 ("active".into(), Value::Bool(true)),
-            ])),
+            ]))),
         ];
 
         let schema = Schema::infer_records(&rows).unwrap();
@@ -217,13 +249,37 @@ mod tests {
     }
 
     #[test]
+    fn nominal_schema_omits_private_fields() {
+        let row = Value::Nominal(Shared::from(crate::runtime::value::NominalValue {
+            identity: crate::evaluator::NominalId {
+                module: "account.spar".into(),
+                name: "Account".into(),
+            },
+            kind: crate::evaluator::NominalKind::Struct,
+            type_arguments: Vec::new(),
+            private_fields: vec!["balance".into()],
+            private_owner_file: 1,
+            initializing: false,
+            value: Value::Object(Shared::from(indexmap::IndexMap::from([
+                ("balance".into(), Value::Int(719)),
+                ("owner".into(), Value::String("A".into())),
+            ]))),
+        }));
+        let schema = Schema::infer_records(&[row]).unwrap();
+        assert_eq!(schema.columns().collect::<Vec<_>>(), vec!["owner"]);
+    }
+
+    #[test]
     fn conflicting_field_types_become_dynamic() {
         let rows = vec![
-            Value::Object(indexmap::IndexMap::from([("value".into(), Value::Int(1))])),
-            Value::Object(indexmap::IndexMap::from([(
+            Value::Object(Shared::from(indexmap::IndexMap::from([(
+                "value".into(),
+                Value::Int(1),
+            )]))),
+            Value::Object(Shared::from(indexmap::IndexMap::from([(
                 "value".into(),
                 Value::String("one".into()),
-            )])),
+            )]))),
         ];
         let schema = Schema::infer_records(&rows).unwrap();
         assert_eq!(schema.fields[0].ty, SchemaType::Dynamic);

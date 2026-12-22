@@ -1,4 +1,4 @@
-use spar::runner::TemplatePart;
+use spar::runner::{BoundValue, TaskDependency, TaskInvocation, TemplatePart};
 use spar::{CompileOptions, Compiler};
 use std::fs;
 use tempfile::tempdir;
@@ -12,6 +12,578 @@ fn errors_contain(compilation: &spar::Compilation, needle: &str) -> bool {
         .errors
         .iter()
         .any(|e| format!("{e}").contains(needle) || format!("{e:?}").contains(needle))
+}
+
+#[test]
+fn parameterized_dependency_binds_before_running_its_parent() {
+    let compilation = compile(
+        r#"
+        task Default(name: string = "dev") { run { echo 'Am First'; }; };
+        task StartUp {
+            dependsOn: [Default(name: "prod")];
+            run { echo 'i have started'; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let tasks = compilation.tasks.unwrap();
+    let plan = tasks
+        .plan(&TaskInvocation {
+            task: "StartUp".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].task.name, "Default");
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("name"),
+        Some(&BoundValue::Scalar("prod".into()))
+    );
+    assert_eq!(plan.tasks[1].task.name, "StartUp");
+}
+
+#[test]
+fn dependency_graph_deduplicates_normalized_arguments() {
+    let compilation = compile(
+        r#"
+        task Build(target: string = "dev") { run { echo ${target}; }; };
+        task Root {
+            dependsOn: [Build, Build(target: "dev"), Build(target: "prod")];
+            run { echo root; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("dev".into()))
+    );
+    assert_eq!(
+        plan.tasks[1].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("prod".into()))
+    );
+    assert_eq!(plan.tasks[2].task.name, "Root");
+}
+
+#[test]
+fn dependency_binding_preserves_optional_variadic_parameters() {
+    let compilation = compile(
+        r#"
+        task Build(*tags: string) { run { echo build; }; };
+        task Root {
+            dependsOn: [Build, Build(tags: "a", tags: "b")];
+            run { echo root; };
+        };
+        "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("tags"),
+        Some(&BoundValue::Variadic(vec![]))
+    );
+    assert_eq!(
+        plan.tasks[1].parameter_values.get("tags"),
+        Some(&BoundValue::Variadic(vec!["a".into(), "b".into()]))
+    );
+}
+
+#[test]
+fn task_dependency_arguments_are_checked_without_execution() {
+    let base = "task Build(target: string) { run { echo ${target}; }; }; task Root { dependsOn: [%DEP%]; run { echo root; }; };";
+    for (dependency, expected) in [
+        ("Build", "missing required argument"),
+        ("Build(wrong: \"dev\")", "no parameter named"),
+        (
+            "Build(target: \"dev\", target: \"prod\")",
+            "repeats argument",
+        ),
+        ("Build(target: 4)", "must be a string"),
+        (
+            "Build(target: env(name: \"HOME\"))",
+            "side-effect-free literals",
+        ),
+        (
+            r#"Build(target: "${env(name: "HOME")}")"#,
+            "side-effect-free literals",
+        ),
+    ] {
+        let compilation = compile(&base.replace("%DEP%", dependency));
+        assert!(
+            errors_contain(&compilation, expected),
+            "{dependency}: {:?}",
+            compilation.errors
+        );
+    }
+}
+
+#[test]
+fn parameterized_dependency_cycle_reports_bound_path() {
+    let compilation = compile(
+        "task Loop(name: string = \"dev\") { dependsOn: [Loop(name: \"dev\")]; run { echo loop; }; };",
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Loop".into(),
+            arguments: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("task dependency cycle"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("name"), "{error}");
+}
+
+#[test]
+fn pure_task_parameter_expression_is_bound_during_planning() {
+    let compilation = compile(
+        r#"
+        task Build(target: string) { run { echo ${target}; }; };
+        task Root(target: string) {
+            dependsOn: [Build(target: target)];
+            run { echo root; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec!["prod".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("prod".into()))
+    );
+}
+
+#[test]
+fn exported_task_can_be_imported_as_a_dependency() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        r#"
+        export task Build(target: string = "dev") { run bash { echo ${target}; }; };
+    "#,
+    )
+    .unwrap();
+    let source = r#"
+        use mod tasks::Build;
+        task Root { dependsOn: [Build(target:"prod")]; run bash { echo root; }; };
+    "#;
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.task.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Build", "Root"]
+    );
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("prod".into()))
+    );
+}
+
+#[test]
+fn imported_task_pulls_its_private_dependency_without_exposing_it() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        r#"
+        task Prepare { private: true; run bash { echo prepare; }; };
+        export task Build { dependsOn: [Prepare]; run bash { echo build; }; };
+    "#,
+    )
+    .unwrap();
+    let source =
+        "use mod tasks::Build; task Root { dependsOn: [Build]; run bash { echo root; }; };";
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .as_ref()
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert!(plan.tasks[0].task.name.starts_with("SparModule"));
+    assert!(plan.tasks[0].task.private);
+}
+
+#[test]
+fn namespace_task_dependency_preserves_module_qualification() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        "export task Build(target: string) { run bash { echo ${target}; }; };",
+    )
+    .unwrap();
+    let source = "use mod tasks as jobs; task Root { dependsOn: [jobs::Build(target:\"prod\")]; run bash { echo root; }; };";
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks[0].task.name, "jobs::Build");
+}
+
+#[test]
+fn two_aliases_of_one_task_share_a_graph_node() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        "export task Build { run bash { echo build; }; };",
+    )
+    .unwrap();
+    let source = "use mod tasks::{Build as First}; use mod tasks::{Build as Second}; task Root { dependsOn: [First, Second]; run bash { echo root; }; };";
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+}
+
+#[test]
+fn imported_task_resolves_its_own_namespace_dependency() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("helper.spar"),
+        "export task Prepare { run bash { echo prepare; }; };",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("tasks.spar"),
+        "use mod helper as jobs; export task Build { dependsOn: [jobs::Prepare]; run bash { echo build; }; };",
+    ).unwrap();
+    let source =
+        "use mod tasks::Build; task Root { dependsOn: [Build]; run bash { echo root; }; };";
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![],
+        })
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 3);
+    assert!(plan.tasks[0].task.name.contains("Prepare"));
+}
+
+#[test]
+fn non_exported_task_is_not_importable() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        "task Hidden { run bash { echo hidden; }; };",
+    )
+    .unwrap();
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile("use mod tasks::Hidden;");
+    assert!(
+        errors_contain(&compilation, "not exported"),
+        "{:#?}",
+        compilation.errors
+    );
+}
+
+#[test]
+fn hidden_imported_default_does_not_replace_entry_default() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("tasks.spar"),
+        "export task Build { default: true; run bash { echo build; }; };",
+    )
+    .unwrap();
+    let source = "use mod tasks as jobs; task Root { default: true; dependsOn: [jobs::Build]; run bash { echo root; }; };";
+    let compilation = spar::Compiler::new(spar::CompileOptions {
+        base_dir: root.path().to_path_buf(),
+        ..spar::CompileOptions::default()
+    })
+    .compile(source);
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let tasks = compilation.tasks.unwrap();
+    assert_eq!(tasks.default_task().unwrap().name, "Root");
+}
+
+#[test]
+fn parameter_recursion_expansion_hits_planning_budget() {
+    let compilation = compile(
+        r#"
+        task Loop(n: int = 0) {
+            dependsOn: [Loop(n: n + 1)];
+            run { echo loop; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Loop".into(),
+            arguments: vec![],
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds 512 nodes"), "{error}");
+}
+
+#[test]
+fn planning_integer_addition_reports_overflow() {
+    let compilation = compile(
+        r#"
+        task Build(n: int) { run { echo build; }; };
+        task Root(n: int) {
+            dependsOn: [Build(n: n + 1)];
+            run { echo root; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let error = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec![i64::MAX.to_string()],
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("integer addition overflow"),
+        "{error}"
+    );
+}
+
+#[test]
+fn planning_integer_arithmetic_binds_checked_values() {
+    for (expression, expected) in [
+        ("n - 3", "9"),
+        ("n * 3", "36"),
+        ("n / 3", "4"),
+        ("n % 5", "2"),
+        ("-(n - 15)", "3"),
+    ] {
+        let source = format!("task Build(n: int) {{ run {{ echo build; }}; }}; task Root(n: int) {{ dependsOn: [Build(n: {expression})]; run {{ echo root; }}; }};");
+        let compilation = compile(&source);
+        assert!(
+            compilation.errors.is_empty(),
+            "{expression}: {:?}",
+            compilation.errors
+        );
+        let plan = compilation
+            .tasks
+            .unwrap()
+            .plan(&TaskInvocation {
+                task: "Root".into(),
+                arguments: vec!["12".into()],
+            })
+            .unwrap();
+        assert_eq!(
+            plan.tasks[0].parameter_values.get("n"),
+            Some(&BoundValue::Scalar(expected.into())),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn planning_string_concatenation_and_boolean_logic_are_pure() {
+    let compilation = compile(
+        r#"
+        task Build(target: string, enabled: bool) { run bash { echo build; }; };
+        task Root(prefix: string, enabled: bool) {
+            dependsOn: [Build(target: prefix + "-prod", enabled: !enabled || false)];
+            run bash { echo root; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec!["web".into(), "true".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("web-prod".into()))
+    );
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("enabled"),
+        Some(&BoundValue::Scalar("false".into()))
+    );
+}
+
+#[test]
+fn planning_float_arithmetic_and_scalar_comparisons_are_pure() {
+    let compilation = compile(
+        r#"
+        task Build(half: float, selected: bool) { run bash { echo build; }; };
+        task Root(n: int, amount: float) {
+            dependsOn: [Build(half: amount / 2.0, selected: n + 1 > 4 && amount < 10.0)];
+            run bash { echo root; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec!["4".into(), "7.5".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("half"),
+        Some(&BoundValue::Scalar("3.75".into()))
+    );
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("selected"),
+        Some(&BoundValue::Scalar("true".into()))
+    );
+}
+
+#[test]
+fn planning_interpolated_string_uses_only_bound_parameters() {
+    let compilation = compile(
+        r#"
+        task Build(target: string) { run bash { echo build; }; };
+        task Root(prefix: string, number: int) {
+            dependsOn: [Build(target: "${prefix}-${number + 1}")];
+            run bash { echo root; };
+        };
+    "#,
+    );
+    assert!(compilation.errors.is_empty(), "{:#?}", compilation.errors);
+    let plan = compilation
+        .tasks
+        .unwrap()
+        .plan(&TaskInvocation {
+            task: "Root".into(),
+            arguments: vec!["web".into(), "2".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        plan.tasks[0].parameter_values.get("target"),
+        Some(&BoundValue::Scalar("web-3".into()))
+    );
+}
+
+#[test]
+fn planning_integer_arithmetic_rejects_invalid_results() {
+    for (expression, argument, expected) in [
+        ("n - 1", i64::MIN.to_string(), "integer arithmetic overflow"),
+        ("n * 2", i64::MAX.to_string(), "integer arithmetic overflow"),
+        ("n / 0", "12".into(), "integer division by zero"),
+        ("n % 0", "12".into(), "integer division by zero"),
+        ("-n", i64::MIN.to_string(), "integer arithmetic overflow"),
+    ] {
+        let source = format!("task Build(n: int) {{ run {{ echo build; }}; }}; task Root(n: int) {{ dependsOn: [Build(n: {expression})]; run {{ echo root; }}; }};");
+        let compilation = compile(&source);
+        assert!(
+            compilation.errors.is_empty(),
+            "{expression}: {:?}",
+            compilation.errors
+        );
+        let error = compilation
+            .tasks
+            .unwrap()
+            .plan(&TaskInvocation {
+                task: "Root".into(),
+                arguments: vec![argument],
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{expression}: {error}"
+        );
+    }
+}
+
+#[test]
+fn parameterized_dependency_formatting_is_idempotent() {
+    let source = "export task Build(target:string=\"dev\"){run{echo dev;};}; task Root{dependsOn:[Build(target:\"prod\")];run{echo root;};};";
+    let formatted = spar::formatter::format_source(source).unwrap();
+    assert!(formatted.contains("export task Build"), "{formatted}");
+    assert!(formatted.contains("Build(target: \"prod\")"), "{formatted}");
+    assert_eq!(
+        spar::formatter::format_source(&formatted).unwrap(),
+        formatted
+    );
 }
 
 #[test]
@@ -91,14 +663,14 @@ task Build {
 #[test]
 fn non_scalar_parameter_produces_a_diagnostic() {
     let src = r#"
-task Build(names: [str]) {
+task Build(names: [string]) {
     run { echo build; };
 };
 "#;
     let compilation = compile(src);
     assert!(!compilation.errors.is_empty());
     assert!(
-        errors_contain(&compilation, "scalar") || errors_contain(&compilation, "str"),
+        errors_contain(&compilation, "scalar") || errors_contain(&compilation, "string"),
         "{:?}",
         compilation.errors
     );
@@ -123,9 +695,9 @@ task Build {
 #[test]
 fn parameter_combined_with_other_values_in_one_interpolation_is_deferred_to_run_time() {
     let src = r#"
-export var suffix: str = "prod";
+export var suffix: string = "prod";
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     run bash { ./deploy.sh ${environment + suffix}; };
 };
 "#;
@@ -155,7 +727,7 @@ task Deploy(environment: str) {
 #[test]
 fn function_call_taking_a_task_parameter_is_deferred_to_run_time() {
     let src = r#"
-function fetchContainerName(forProd: bool) -> str {
+function fetchContainerName(forProd: bool) -> string {
     if forProd { return "prod-db"; } else { return "dev-db"; }
 };
 
@@ -189,7 +761,7 @@ fn spar_value_and_task_argument_both_reach_the_command_template() {
     let src = r#"
 export var port: int = 8080;
 
-task Deploy(environment: str) {
+task Deploy(environment: string) {
     default: true;
 
     run bash {
@@ -277,7 +849,13 @@ task Build {
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
     let build = tasks.get("build").unwrap();
-    assert_eq!(build.dependencies, vec!["Prepare".to_string()]);
+    assert_eq!(
+        build.dependencies,
+        vec![TaskDependency {
+            task: "Prepare".into(),
+            arguments: vec![]
+        }]
+    );
     assert_eq!(build.cwd.as_deref().unwrap().to_str().unwrap(), "./web");
     assert_eq!(build.environment.get("RUST_LOG").unwrap(), "debug");
 }
@@ -294,7 +872,7 @@ fn bare_load_env_loads_dotenv_from_the_base_directory() {
         base_dir: directory.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("@LoadEnv\ntask Build { run { echo build; }; };");
+    .compile("#![LoadEnv]\ntask Build { run { echo build; }; };");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
@@ -321,7 +899,7 @@ fn load_env_custom_path_is_resolved_from_the_base_directory() {
         base_dir: directory.path().to_path_buf(),
         ..CompileOptions::default()
     })
-    .compile("@LoadEnv(\".env.production\")\ntask Build { run { echo build; }; };");
+    .compile("#![LoadEnv(path:\".env.production\")]\ntask Build { run { echo build; }; };");
 
     assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
     let tasks = compilation.tasks.expect("task set must be lowered");
@@ -348,7 +926,7 @@ fn program_with_no_tasks_lowers_to_no_task_set() {
 fn lowers_v2_metadata_defaults_and_shebang_commands() {
     let compilation = compile(
         r#"
-task Deploy(environment: str = "staging", *extra: str) {
+task Deploy(environment: string = "staging", *extra: string) {
     private: true;
     group: "release";
     confirm: "Really deploy?";
@@ -449,4 +1027,104 @@ task T {{
         "{:?}",
         compilation.errors
     );
+}
+
+#[test]
+fn injected_task_function_runs_the_native_run_block_live_with_bound_params() {
+    use spar::runner::{BoundValue, ScalarKind};
+    use spar::{CompiledProgram, Engine};
+    use std::collections::BTreeMap;
+
+    let temp = tempdir().unwrap();
+    let out = temp.path().join("out.txt");
+    let src = format!(
+        r#"
+        task Greet(name: string) {{
+            run {{
+                echo "${{name}}" > "{}";
+            }};
+        }};
+        "#,
+        out.display()
+    );
+    let mut compilation = compile(&src);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let program = compilation.program.take().expect("compiled program");
+    let symbols = compilation.symbols.clone().expect("symbols");
+    let imports = compilation.imports.clone();
+
+    let mut program_for_compiled = program.clone();
+    spar::task_lowering::inject_task_functions(&mut program_for_compiled);
+
+    let compiled_input = spar::Compilation {
+        program: Some(program_for_compiled),
+        symbols: Some(symbols),
+        imports,
+        result: None,
+        tasks: None,
+        task_exprs: Vec::new(),
+        native_task_names: Vec::new(),
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        lints: Vec::new(),
+    };
+    let compiled = std::sync::Arc::new(
+        CompiledProgram::from_compilation(compiled_input, CompileOptions::default())
+            .expect("injected task function should lower"),
+    );
+    let function = compiled
+        .task_entry("Greet")
+        .expect("Greet's native run block should have a compiled entry");
+
+    let context = spar::RuntimeContext::for_base_dir(compiled.base_dir());
+    let outcome = Engine::default()
+        .call_function_with_context(
+            &compiled,
+            function,
+            vec![spar::Value::String("world".into())],
+            context,
+        )
+        .expect("Greet should execute");
+    assert_eq!(outcome.exit_status, 0);
+    assert_eq!(std::fs::read_to_string(out).unwrap().trim(), "world");
+
+    // Silence unused-import warnings for BoundValue/ScalarKind/BTreeMap —
+    // removed once a later task's tests exercise them in this file.
+    let _ = (
+        BoundValue::Scalar(String::new()),
+        ScalarKind::Str,
+        BTreeMap::<String, String>::new(),
+    );
+}
+
+#[test]
+fn native_run_blocks_get_their_own_id_table_separate_from_bash_template_exprs() {
+    use spar::runner::TaskCommand;
+
+    let src = r#"
+    task Native {
+        run {
+            echo hi;
+        };
+    };
+    task Templated(env: string) {
+        run bash {
+            deploy ${env + env};
+        };
+    };
+    "#;
+    let compilation = compile(src);
+    assert!(compilation.errors.is_empty(), "{:?}", compilation.errors);
+    let tasks = compilation.tasks.as_ref().expect("tasks");
+
+    let native_task = tasks.get("Native").unwrap();
+    let TaskCommand::Native(native_command) = &native_task.commands[0] else {
+        panic!("expected a native command");
+    };
+    assert_eq!(compilation.native_task_names[native_command.id], "Native");
+
+    // The bash template's non-bare-param expression (`${1 + 1}`) still
+    // goes through task_exprs, untouched by this change — and its id
+    // space no longer shares a counter with native_task_names.
+    assert!(!compilation.task_exprs.is_empty());
 }

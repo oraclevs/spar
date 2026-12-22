@@ -10,6 +10,15 @@ pub struct CommentTrivia {
     pub start: usize,
 }
 
+fn is_shell_result_function_header(tokens: &[SpannedToken]) -> bool {
+    let Some(arrow) = tokens.iter().rposition(|token| token.token == Token::Arrow) else {
+        return false;
+    };
+    let tail = &tokens[arrow + 1..];
+    matches!(tail.first().map(|token| &token.token), Some(Token::Ident(name)) if name == "ShellResult")
+        && matches!(tail.last().map(|token| &token.token), Some(Token::Gt))
+}
+
 pub struct Lexer<'a> {
     source: &'a str,
     bytes: &'a [u8],
@@ -43,13 +52,16 @@ pub struct Lexer<'a> {
 /// syntactic terminator is reached.
 #[allow(dead_code)] // kept for callers that only need the normalized text
 fn normalize_shell_body(body: &str) -> String {
-    normalize_shell_body_tracked(body).0
+    normalize_shell_body_tracked(body, false).0
 }
 
 /// Like `normalize_shell_body`, also returning the byte ranges of the
-/// `command ` prefixes it inserted (needed to map a lex error in the
+/// `~ ` prefixes it inserted (needed to map a lex error in the
 /// normalized text back onto the original when no tokens exist to show them).
-fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
+fn normalize_shell_body_tracked(
+    body: &str,
+    optional_semicolons: bool,
+) -> (String, Vec<(usize, usize)>) {
     let mut inserted: Vec<(usize, usize)> = Vec::new();
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum PendingKind {
@@ -72,17 +84,34 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
     // the finished command.
     let mut pending_comment = String::new();
 
-    for raw_line in body.split_inclusive('\n') {
+    let all_lines: Vec<&str> = body.split_inclusive('\n').collect();
+    // Indent of the first line of the statement or command in progress.
+    let mut pending_first_indent = 0_usize;
+
+    for (line_index, raw_line) in all_lines.iter().copied().enumerate() {
         let (line, had_newline) = raw_line
             .strip_suffix('\n')
             .map_or((raw_line, false), |line| (line, true));
         let trimmed = line.trim_start();
+        // With optional semicolons, a line also ends its statement when the
+        // next code line is not indented deeper than the statement's first line.
+        let next_is_continuation = |first_indent: usize| {
+            next_code_line_indent(&all_lines[line_index + 1..])
+                .is_some_and(|indent| indent > first_indent)
+        };
 
         match pending_kind {
             Some(PendingKind::SparStatement) => {
                 pending.push_str(line);
                 if had_newline {
                     pending.push('\n');
+                }
+                if optional_semicolons
+                    && !spar_statement_complete(&pending)
+                    && spar_statement_ends_at_line_end(&pending)
+                    && !next_is_continuation(pending_first_indent)
+                {
+                    insert_statement_terminator(&mut pending);
                 }
                 if spar_statement_complete(&pending) {
                     output.push_str(&pending);
@@ -105,9 +134,15 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
             }
             Some(PendingKind::NativeCommand) => {
                 let (code, comment) = split_trailing_line_comment(line);
+                let explicit_continuation = trailing_unquoted_backslash(code.trim()).is_some();
                 append_native_command_line(&mut pending, code);
                 hold_comment(&mut pending_comment, comment);
-                if native_command_complete(&pending) {
+                if native_command_complete(&pending)
+                    || (optional_semicolons
+                        && !explicit_continuation
+                        && native_command_ends_at_line_end(&pending)
+                        && !next_is_continuation(pending_first_indent))
+                {
                     output.push_str(&pending_indent);
                     let base = output.len();
                     output.push_str(&prefix_native_command_segments(
@@ -155,10 +190,19 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
             continue;
         }
 
+        pending_first_indent = line.len() - trimmed.len();
+
         if is_spar_shell_statement_start(trimmed) {
             pending.push_str(line);
             if had_newline {
                 pending.push('\n');
+            }
+            if optional_semicolons
+                && !spar_statement_complete(&pending)
+                && spar_statement_ends_at_line_end(&pending)
+                && !next_is_continuation(pending_first_indent)
+            {
+                insert_statement_terminator(&mut pending);
             }
             if spar_statement_complete(&pending) {
                 output.push_str(&pending);
@@ -172,9 +216,15 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
         let indent_len = line.len() - trimmed.len();
         pending_indent.push_str(&line[..indent_len]);
         let (code, comment) = split_trailing_line_comment(trimmed);
+        let explicit_continuation = trailing_unquoted_backslash(code.trim()).is_some();
         append_native_command_line(&mut pending, code);
         hold_comment(&mut pending_comment, comment);
-        if native_command_complete(&pending) {
+        if native_command_complete(&pending)
+            || (optional_semicolons
+                && !explicit_continuation
+                && native_command_ends_at_line_end(&pending)
+                && !next_is_continuation(pending_first_indent))
+        {
             output.push_str(&pending_indent);
             let base = output.len();
             output.push_str(&prefix_native_command_segments(
@@ -199,8 +249,10 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
         match pending_kind {
             Some(PendingKind::NativeCommand) => {
                 output.push_str(&pending_indent);
-                inserted.push((output.len(), output.len() + "command ".len()));
-                output.push_str("command ");
+                if !is_marker_segment(pending.trim()) {
+                    inserted.push((output.len(), output.len() + "~ ".len()));
+                    output.push_str("~ ");
+                }
                 output.push_str(pending.trim());
                 output.push_str(&pending_comment);
             }
@@ -213,7 +265,7 @@ fn normalize_shell_body_tracked(body: &str) -> (String, Vec<(usize, usize)>) {
 
 /// Maps byte offsets in a normalized shell body back to the original body.
 ///
-/// Normalization only ever inserts text (`command ` prefixes, `;`/`&`
+/// Normalization only ever inserts text (`~ ` prefixes, `;`/`&`
 /// terminators), re-flows whitespace, and drops explicit `\` line
 /// continuations; every other non-whitespace character survives in order.
 /// That lets the two texts be aligned on their non-whitespace characters.
@@ -356,6 +408,12 @@ fn trailing_unquoted_backslash(text: &str) -> Option<&str> {
         .then(|| &trimmed[..trimmed.len() - 1])
 }
 
+fn is_marker_segment(segment: &str) -> bool {
+    segment
+        .strip_prefix('~')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 fn prefix_native_command_segments(
     line: &str,
     base: usize,
@@ -403,8 +461,10 @@ fn prefix_native_command_segments(
         if ch == ';' {
             let segment = line[start..index].trim();
             if !segment.is_empty() {
-                inserted.push((base + output.len(), base + output.len() + "command ".len()));
-                output.push_str("command ");
+                if !is_marker_segment(segment) {
+                    inserted.push((base + output.len(), base + output.len() + "~ ".len()));
+                    output.push_str("~ ");
+                }
                 output.push_str(segment);
                 output.push(';');
             }
@@ -422,8 +482,10 @@ fn prefix_native_command_segments(
         {
             let segment = line[start..index].trim();
             if !segment.is_empty() {
-                inserted.push((base + output.len(), base + output.len() + "command ".len()));
-                output.push_str("command ");
+                if !is_marker_segment(segment) {
+                    inserted.push((base + output.len(), base + output.len() + "~ ".len()));
+                    output.push_str("~ ");
+                }
                 output.push_str(segment);
                 output.push_str(" &;");
             }
@@ -432,14 +494,100 @@ fn prefix_native_command_segments(
     }
     let tail = line[start..].trim();
     if !tail.is_empty() {
-        inserted.push((base + output.len(), base + output.len() + "command ".len()));
-        output.push_str("command ");
+        if !is_marker_segment(tail) {
+            inserted.push((base + output.len(), base + output.len() + "~ ".len()));
+            output.push_str("~ ");
+        }
         output.push_str(tail);
         if !tail.ends_with(';') {
             output.push(';');
         }
     }
     output
+}
+
+/// Indent width of the first line that holds code (not blank, not a comment).
+fn next_code_line_indent(lines: &[&str]) -> Option<usize> {
+    lines.iter().find_map(|line| {
+        let trimmed = line.trim_start();
+        let is_code = !(trimmed.trim_end().is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('#'));
+        is_code.then(|| line.len() - trimmed.len())
+    })
+}
+
+/// True when the text has an unclosed quote, paren, bracket or brace.
+fn has_open_nesting(source: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    let (mut paren, mut bracket, mut brace) = (0_i32, 0_i32, 0_i32);
+    for ch in source.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = if quote == Some(ch) {
+                None
+            } else if quote.is_none() {
+                Some(ch)
+            } else {
+                quote
+            };
+            continue;
+        }
+        if quote.is_some() {
+            continue;
+        }
+        match ch {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            _ => {}
+        }
+    }
+    quote.is_some() || paren > 0 || bracket > 0 || brace > 0
+}
+
+/// A native command whose text so far could end here: nothing is left open
+/// and it does not end in a pipe or `&&`/`||` that wants a right-hand side.
+fn native_command_ends_at_line_end(source: &str) -> bool {
+    let text = source.trim_end();
+    !has_open_nesting(text) && !(text.ends_with('|') || text.ends_with("&&"))
+}
+
+/// Same for a Spar statement line that lacks its `;`.
+fn spar_statement_ends_at_line_end(source: &str) -> bool {
+    let text = strip_line_comments(source);
+    let text = text.trim_end();
+    !text.is_empty()
+        && !has_open_nesting(text)
+        && !text.ends_with(['+', '-', '*', '/', '%', '=', ',', '.', '<', '&', '|', ':'])
+}
+
+/// Adds the missing `;` to the last line of `statement`, before any
+/// trailing `// comment`.
+fn insert_statement_terminator(statement: &mut String) {
+    let had_newline = statement.ends_with('\n');
+    if had_newline {
+        statement.pop();
+    }
+    let line_start = statement.rfind('\n').map_or(0, |at| at + 1);
+    let (code, _) = split_trailing_line_comment(&statement[line_start..]);
+    let at = line_start + code.len();
+    statement.insert(at, ';');
+    if had_newline {
+        statement.push('\n');
+    }
 }
 
 fn native_command_complete(source: &str) -> bool {
@@ -790,13 +938,13 @@ fn last_top_level_semicolon(source: &str) -> Option<usize> {
 }
 
 fn is_spar_control_header(line: &str) -> bool {
-    ["if", "for", "try", "catch", "else"]
+    ["if", "for", "while", "loop", "try", "catch", "else"]
         .iter()
         .any(|keyword| starts_with_keyword(line, keyword))
 }
 
-fn is_spar_shell_statement_start(line: &str) -> bool {
-    const SIMPLE_KEYWORDS: &[&str] = &["var", "return", "break", "continue", "command", "shell"];
+pub(crate) fn is_spar_shell_statement_start(line: &str) -> bool {
+    const SIMPLE_KEYWORDS: &[&str] = &["var", "const", "return", "break", "continue", "__shell"];
     if SIMPLE_KEYWORDS
         .iter()
         .any(|keyword| starts_with_keyword(line, keyword))
@@ -804,11 +952,11 @@ fn is_spar_shell_statement_start(line: &str) -> bool {
         return true;
     }
 
-    // `exec { ... }` / `exec shell { ... }` is Spar; `exec printf ok` is the
+    // `exec { ... }` / `exec __shell { ... }` is Spar; `exec printf ok` is the
     // exec builtin.
     if starts_with_keyword(line, "exec") {
         let rest = line["exec".len()..].trim_start();
-        if rest.starts_with('{') || starts_with_keyword(rest, "shell") {
+        if rest.starts_with('{') || starts_with_keyword(rest, "__shell") {
             return true;
         }
     }
@@ -816,7 +964,7 @@ fn is_spar_shell_statement_start(line: &str) -> bool {
     looks_like_spar_call(line) || looks_like_spar_assignment(line)
 }
 
-fn starts_with_keyword(source: &str, keyword: &str) -> bool {
+pub(crate) fn starts_with_keyword(source: &str, keyword: &str) -> bool {
     source.starts_with(keyword)
         && source[keyword.len()..]
             .chars()
@@ -877,7 +1025,7 @@ fn looks_like_spar_assignment(line: &str) -> bool {
 
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a str) -> Self {
-        let shebang = if source.starts_with("#!") {
+        let shebang = if source.starts_with("#!") && !source.starts_with("#![") {
             let end = source.find('\n').unwrap_or(source.len());
             Some(source[..end].trim_end_matches('\r').to_string())
         } else {
@@ -893,6 +1041,15 @@ impl<'a> Lexer<'a> {
             comments: Vec::new(),
             shebang,
         }
+    }
+
+    /// Tokenizes and stamps every token span with a `source_map` file id.
+    pub fn tokenize_file(self, file: u32) -> Result<Vec<SpannedToken>, SparError> {
+        let mut tokens = self.tokenize()?;
+        for token in &mut tokens {
+            token.span.file = file;
+        }
+        Ok(tokens)
     }
 
     /// A leading `#!...` line, if `source` started with one. Only valid to
@@ -1084,6 +1241,10 @@ impl<'a> Lexer<'a> {
                             self.advance();
                             fragment.push('\n');
                         }
+                        Some(b'r') => {
+                            self.advance();
+                            fragment.push('\r');
+                        }
                         Some(b't') => {
                             self.advance();
                             fragment.push('\t');
@@ -1132,11 +1293,8 @@ impl<'a> Lexer<'a> {
                     self.advance();
                 }
                 Some(b'"') => {
-                    return Err(SparError::LexError {
-                        message: "nested strings inside interpolation are not supported"
-                            .to_string(),
-                        span: Span::new(start, self.pos, line, col),
-                    });
+                    self.advance();
+                    self.lex_string(tokens, start, line, col)?;
                 }
                 Some(b'{') => {
                     self.advance();
@@ -1168,7 +1326,7 @@ impl<'a> Lexer<'a> {
                     self.collect_block_comment(start, line, start, line, col)?;
                 }
                 Some(c) => {
-                    let tok = self.lex_single_token(c, start, line, col)?;
+                    let tok = self.lex_single_token(c, start, line, col, false)?;
                     if let Some(t) = tok {
                         tokens.push(t);
                     }
@@ -1183,6 +1341,7 @@ impl<'a> Lexer<'a> {
         start: usize,
         line: u32,
         col: u32,
+        marker_ok: bool,
     ) -> Result<Option<SpannedToken>, SparError> {
         let tok = match c {
             b'+' => {
@@ -1207,6 +1366,10 @@ impl<'a> Lexer<'a> {
             b'*' => {
                 self.advance();
                 Token::Star
+            }
+            b'%' => {
+                self.advance();
+                Token::Percent
             }
             b'=' => {
                 if self.peek_at(1) == Some(b'=') {
@@ -1342,12 +1505,8 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     Token::OrOr
                 } else {
-                    return Err(SparError::LexError {
-                        message:
-                            "unexpected '|' — use '|>' for structured values or '||' for boolean OR"
-                                .into(),
-                        span: self.span_at(start, line, col),
-                    });
+                    self.advance();
+                    Token::Pipe
                 }
             }
 
@@ -1358,6 +1517,13 @@ impl<'a> Lexer<'a> {
 
             b'0'..=b'9' => self.read_number(start, line, col)?,
 
+            b'#' if self.peek_at(1) == Some(b'!') && self.peek_at(2) == Some(b'[') => {
+                self.advance();
+                self.advance();
+                self.advance();
+                Token::HashBangBracket
+            }
+
             b'#' if self.peek_at(1) == Some(b'[') => {
                 self.advance();
                 self.advance();
@@ -1367,6 +1533,11 @@ impl<'a> Lexer<'a> {
             b'@' => {
                 self.advance();
                 Token::At
+            }
+
+            b'~' if marker_ok && matches!(self.peek_at(1), Some(b' ' | b'\t' | b'\r' | b'\n')) => {
+                self.advance();
+                Token::ShellMarker
             }
 
             _ => {
@@ -1397,40 +1568,169 @@ impl<'a> Lexer<'a> {
 
     fn read_number(&mut self, start: usize, line: u32, col: u32) -> Result<Token, SparError> {
         let num_start = self.pos;
+        let radix = if self.peek() == Some(b'0') {
+            match self.peek_at(1) {
+                Some(b'b' | b'B') => Some(2),
+                Some(b'o' | b'O') => Some(8),
+                Some(b'x' | b'X') => Some(16),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if radix.is_some() {
+            self.advance();
+            self.advance();
+        }
+        let digits_start = self.pos;
+        self.read_number_digits(radix.unwrap_or(10), start, line, col)?;
+        if radix.is_some() && self.pos == digits_start {
+            return Err(SparError::LexError {
+                message: "expected a digit after numeric base prefix".to_string(),
+                span: Span::new(start, self.pos, line, col),
+            });
+        }
+        if radix.is_some()
+            && self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() && c != b'i' && c != b'u')
+        {
+            return Err(SparError::LexError {
+                message: "invalid digit in numeric literal".to_string(),
+                span: Span::new(start, self.pos + 1, line, col),
+            });
+        }
+
+        // check for float: digit '.' digit
+        if radix.is_none()
+            && self.peek() == Some(b'.')
+            && self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+        {
+            self.advance(); // .
+            self.read_number_digits(10, start, line, col)?;
+            let s: String = self.source[num_start..self.pos]
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            let value = s.parse::<f64>().map_err(|_| SparError::LexError {
+                message: "invalid number literal".to_string(),
+                span: Span::new(start, self.pos, line, col),
+            })?;
+            if self.peek() == Some(b'f') {
+                let suffix = self.read_ident();
+                return match suffix.as_str() {
+                    "f32" => Ok(Token::FixedFloatLit(value as f32)),
+                    "f64" => Ok(Token::FloatLit(value)),
+                    _ => Err(SparError::LexError {
+                        message: format!("unsupported numeric suffix `{suffix}`"),
+                        span: Span::new(start, self.pos, line, col),
+                    }),
+                };
+            }
+            Ok(Token::FloatLit(value))
+        } else {
+            if radix.is_none() && self.peek() == Some(b'.') && self.peek_at(1) == Some(b'_') {
+                return Err(SparError::LexError {
+                    message: "numeric separator must be between digits".to_string(),
+                    span: Span::new(start, self.pos + 2, line, col),
+                });
+            }
+            let s: String = self.source[digits_start..self.pos]
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            let parse_u64 = || u64::from_str_radix(&s, radix.unwrap_or(10));
+            if matches!(self.peek(), Some(b'i' | b'u' | b'f')) {
+                let suffix = self.read_ident();
+                return match suffix.as_str() {
+                    "u64" => parse_u64()
+                        .map(Token::UIntLit)
+                        .map_err(|_| SparError::LexError {
+                            message: "integer literal is out of range for u64".to_string(),
+                            span: Span::new(start, self.pos, line, col),
+                        }),
+                    "i64" => match parse_u64() {
+                        Ok(value) if value <= i64::MAX as u64 => Ok(Token::IntLit(value as i64)),
+                        Ok(0x8000_0000_0000_0000) => Ok(Token::I64MinMagnitude),
+                        _ => Err(SparError::LexError {
+                            message: "integer literal is out of range for i64".to_string(),
+                            span: Span::new(start, self.pos, line, col),
+                        }),
+                    },
+                    "f32" if radix.is_none() => s
+                        .parse::<f64>()
+                        .map(|value| Token::FixedFloatLit(value as f32))
+                        .map_err(|_| SparError::LexError {
+                            message: "invalid f32 literal".to_string(),
+                            span: Span::new(start, self.pos, line, col),
+                        }),
+                    "f64" if radix.is_none() => {
+                        s.parse::<f64>()
+                            .map(Token::FloatLit)
+                            .map_err(|_| SparError::LexError {
+                                message: "invalid f64 literal".to_string(),
+                                span: Span::new(start, self.pos, line, col),
+                            })
+                    }
+                    _ => {
+                        let Some(kind) = crate::numeric::FixedKind::from_name(&suffix) else {
+                            return Err(SparError::LexError {
+                                message: format!("unsupported numeric suffix `{suffix}`"),
+                                span: Span::new(start, self.pos, line, col),
+                            });
+                        };
+                        parse_u64()
+                            .ok()
+                            .and_then(|value| i64::try_from(value).ok())
+                            .map(|value| Token::FixedIntLit(kind, value))
+                            .ok_or_else(|| SparError::LexError {
+                                message: format!("integer literal is out of range for {suffix}"),
+                                span: Span::new(start, self.pos, line, col),
+                            })
+                    }
+                };
+            }
+            match parse_u64() {
+                Ok(value) if value <= i64::MAX as u64 => Ok(Token::IntLit(value as i64)),
+                Ok(value) => Ok(Token::UIntLit(value)),
+                Err(_) => Err(SparError::LexError {
+                    message: "integer literal is out of range for u64".to_string(),
+                    span: Span::new(start, self.pos, line, col),
+                }),
+            }
+        }
+    }
+
+    fn read_number_digits(
+        &mut self,
+        radix: u32,
+        start: usize,
+        line: u32,
+        col: u32,
+    ) -> Result<(), SparError> {
+        let mut previous_was_digit = false;
         while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
+            if c.is_ascii_hexdigit() && (c as char).is_digit(radix) {
                 self.advance();
+                previous_was_digit = true;
+            } else if c == b'_' {
+                self.advance();
+                if !previous_was_digit
+                    || !self.peek().is_some_and(|next| {
+                        next.is_ascii_hexdigit() && (next as char).is_digit(radix)
+                    })
+                {
+                    return Err(SparError::LexError {
+                        message: "numeric separator must be between digits".to_string(),
+                        span: Span::new(start, self.pos, line, col),
+                    });
+                }
+                previous_was_digit = false;
             } else {
                 break;
             }
         }
-
-        // check for float: digit '.' digit
-        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
-            self.advance(); // .
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            let s = &self.source[num_start..self.pos];
-            s.parse::<f64>()
-                .map(Token::FloatLit)
-                .map_err(|_| SparError::LexError {
-                    message: "invalid number literal".to_string(),
-                    span: Span::new(start, self.pos, line, col),
-                })
-        } else {
-            let s = &self.source[num_start..self.pos];
-            s.parse::<i64>()
-                .map(Token::IntLit)
-                .map_err(|_| SparError::LexError {
-                    message: "invalid number literal".to_string(),
-                    span: Span::new(start, self.pos, line, col),
-                })
-        }
+        Ok(())
     }
 
     /// Called right after an `Ident("run")` token has been pushed. Scans
@@ -1499,7 +1799,7 @@ impl<'a> Lexer<'a> {
             self.lex_run_body(tokens)
         } else {
             tokens.push(SpannedToken::new(Token::ShellBlockStart, span));
-            self.lex_shell_block(tokens)
+            self.lex_shell_block(tokens, false)
         }
     }
 
@@ -1629,7 +1929,7 @@ impl<'a> Lexer<'a> {
         if foreign_bash {
             self.lex_foreign_bash_block(tokens)
         } else {
-            self.lex_shell_block(tokens)
+            self.lex_shell_block(tokens, false)
         }
     }
 
@@ -1654,7 +1954,7 @@ impl<'a> Lexer<'a> {
             Token::ShellBlockStart,
             Span::new(exec.span.start, self.pos, exec.span.line, exec.span.col),
         ));
-        self.lex_shell_block(tokens)
+        self.lex_shell_block(tokens, false)
     }
 
     fn lex_foreign_bash_block(&mut self, tokens: &mut Vec<SpannedToken>) -> Result<(), SparError> {
@@ -1729,7 +2029,11 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn lex_shell_block(&mut self, tokens: &mut Vec<SpannedToken>) -> Result<(), SparError> {
+    fn lex_shell_block(
+        &mut self,
+        tokens: &mut Vec<SpannedToken>,
+        function_body: bool,
+    ) -> Result<(), SparError> {
         let body_start = self.pos;
         let body_line = self.line;
         let body_col = self.col;
@@ -1769,7 +2073,7 @@ impl<'a> Lexer<'a> {
                         self.advance();
                         let original = &self.source[body_start..body_end];
                         let (normalized, inserted_prefixes) =
-                            normalize_shell_body_tracked(original);
+                            normalize_shell_body_tracked(original, function_body);
                         let (nested, nested_comments) =
                             match Lexer::new(&normalized).tokenize_with_comments() {
                                 Ok(lexed) => lexed,
@@ -1787,18 +2091,19 @@ impl<'a> Lexer<'a> {
                                     ));
                                 }
                             };
-                        // Normalization inserts `command ` prefixes and
+                        // Normalization inserts `~ ` prefixes and
                         // terminators and re-flows whitespace, so nested
                         // spans are relative to text that does not exist in
                         // the file. Map them back onto the original body.
                         let inserted: Vec<(usize, usize)> = nested
                             .iter()
-                            .filter(|token| token.token == Token::KwCommand)
+                            .filter(|token| token.token == Token::ShellMarker)
                             .map(|token| (token.span.start, token.span.end))
                             .collect();
                         let offsets = NormalizedOffsets::new(original, &normalized, &inserted);
                         for mut token in nested.into_iter().filter(|token| {
-                            token.token != Token::Eof && token.token != Token::KwCommand
+                            token.token != Token::Eof
+                                && (function_body || token.token != Token::ShellMarker)
                         }) {
                             let (start, end) =
                                 offsets.original_range(original, token.span.start, token.span.end);
@@ -1824,7 +2129,11 @@ impl<'a> Lexer<'a> {
                             });
                         }
                         tokens.push(SpannedToken::new(
-                            Token::ShellBlockEnd,
+                            if function_body {
+                                Token::RBrace
+                            } else {
+                                Token::ShellBlockEnd
+                            },
                             Span::new(body_end, self.pos, close_line, close_col),
                         ));
                         return Ok(());
@@ -1834,8 +2143,12 @@ impl<'a> Lexer<'a> {
             self.advance_char();
         }
 
+        let message = match quote {
+            Some(byte) => format!("unterminated quote — expected a closing {}", byte as char),
+            None => "unterminated shell block — expected '}' (unbalanced brace)".to_string(),
+        };
         Err(SparError::LexError {
-            message: "unterminated shell block — expected '}' (unbalanced brace)".to_string(),
+            message,
             span: Span::new(body_start, self.pos, body_line, body_col),
         })
     }
@@ -1904,6 +2217,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_command_body(&mut self, tokens: &mut Vec<SpannedToken>) -> Result<(), SparError> {
+        let mut structured_mode = false;
         loop {
             let start = self.pos;
             let line = self.line;
@@ -1938,13 +2252,13 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     if self.peek() == Some(b'>') {
                         self.advance();
-                        tokens.push(SpannedToken::new(
-                            Token::StructuredPipe,
-                            self.span_at(start, line, col),
-                        ));
-                        self.lex_shell_structured_stage(tokens)?;
+                        return Err(SparError::LexError {
+                            message: "`|>` was removed from shell pipelines; use `|`".into(),
+                            span: self.span_at(start, line, col),
+                        });
                     } else if self.peek() == Some(b'|') {
                         self.advance();
+                        structured_mode = false;
                         tokens.push(SpannedToken::new(
                             Token::OrOr,
                             self.span_at(start, line, col),
@@ -1954,7 +2268,20 @@ impl<'a> Lexer<'a> {
                             Token::ShellPipe,
                             self.span_at(start, line, col),
                         ));
-                        self.maybe_lex_shell_decoder_stage(tokens)?;
+                        if structured_mode {
+                            self.lex_shell_structured_stage(tokens)?;
+                            if matches!(tokens.last().map(|token| &token.token),
+                                Some(Token::ShellStructuredStage(raw)) if raw.starts_with("to ") || raw.starts_with("to\t"))
+                            {
+                                structured_mode = false;
+                            }
+                        } else {
+                            self.maybe_lex_shell_decoder_stage(tokens)?;
+                            structured_mode = matches!(
+                                tokens.last().map(|token| &token.token),
+                                Some(Token::ShellDecoderStage(_))
+                            );
+                        }
                     }
                 }
                 Some(byte) if byte.is_ascii_digit() => {
@@ -2014,6 +2341,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     let token = if self.peek() == Some(b'&') {
                         self.advance();
+                        structured_mode = false;
                         Token::AndAnd
                     } else if self.peek() == Some(b'>') {
                         self.advance();
@@ -2025,6 +2353,7 @@ impl<'a> Lexer<'a> {
                         };
                         Token::ShellRedirectBoth { append }
                     } else {
+                        structured_mode = false;
                         Token::ShellBackground
                     };
                     tokens.push(SpannedToken::new(token, self.span_at(start, line, col)));
@@ -2140,7 +2469,8 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// Captures one ordinary Spar expression after a shell-level `|>`.
+    /// Captures one ordinary Spar expression after `| from FORMAT |` or a
+    /// subsequent typed shell stage.
     ///
     /// The outer native-command lexer cannot tokenize a closure/call/list as
     /// shell argv without losing Spar syntax. Instead it preserves the stage
@@ -2162,6 +2492,8 @@ impl<'a> Lexer<'a> {
         let mut paren = 0_u32;
         let mut bracket = 0_u32;
         let mut brace = 0_u32;
+        let starts_with_closure = self.peek() == Some(b'|');
+        let mut closure_pipes = 0_u8;
         // `to FORMAT > file` ends the stage at the redirect, which the shell
         // lexer then reads as an ordinary output redirection.
         let is_encoder_stage = {
@@ -2202,14 +2534,24 @@ impl<'a> Lexer<'a> {
                     b'}' => brace = brace.saturating_sub(1),
                     b';' if paren == 0 && bracket == 0 && brace == 0 => break,
                     b'|' if paren == 0 && bracket == 0 && brace == 0 => {
-                        // `||` is an ordinary Spar boolean operator. Consume
-                        // both bytes here so the second `|` is not mistaken
-                        // for a shell boundary on the next iteration.
-                        if self.peek_at(1) == Some(b'|') {
+                        if starts_with_closure && closure_pipes < 2 {
+                            closure_pipes += 1;
+                            self.advance();
+                            continue;
+                        }
+                        if starts_with_closure && self.peek_at(1) == Some(b'|') {
                             self.advance();
                             self.advance();
                             continue;
                         }
+                        break;
+                    }
+                    b'&' if paren == 0
+                        && bracket == 0
+                        && brace == 0
+                        && self.peek_at(1) == Some(b'&')
+                        && !(starts_with_closure && closure_pipes == 2) =>
+                    {
                         break;
                     }
                     _ => {}
@@ -2222,7 +2564,7 @@ impl<'a> Lexer<'a> {
         let raw = self.source[start..end].trim_end();
         if raw.is_empty() {
             return Err(SparError::LexError {
-                message: "expected a Spar expression after '|>'".into(),
+                message: "expected a Spar stage after '|'".into(),
                 span: Span::new(start, end.max(start + 1), line, col),
             });
         }
@@ -2322,6 +2664,13 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                continue;
+            }
+            // An escaped delimiter belongs to this argv word, including escaped
+            // whitespace and punctuation. Decode the backslash after tokenization.
+            if byte == b'\\' && self.peek_at(1).is_some_and(|next| next != b'\n') {
+                self.advance();
+                self.advance_char();
                 continue;
             }
             // `$(...)` is one shell-word segment even when the native command
@@ -2443,12 +2792,16 @@ impl<'a> Lexer<'a> {
                     self.last_token_line = line;
                 }
                 b'{' => {
+                    let shell_result_body = is_shell_result_function_header(&tokens);
                     self.advance();
                     tokens.push(SpannedToken::new(
                         Token::LBrace,
                         self.span_at(start, line, col),
                     ));
                     self.last_token_line = line;
+                    if shell_result_body {
+                        self.lex_shell_block(&mut tokens, true)?;
+                    }
                 }
                 b'}' => {
                     self.advance();
@@ -2459,14 +2812,20 @@ impl<'a> Lexer<'a> {
                     self.last_token_line = line;
                 }
                 _ => {
-                    if let Some(t) = self.lex_single_token(c, start, line, col)? {
+                    let marker_ok = matches!(
+                        tokens.last().map(|token| &token.token),
+                        None | Some(
+                            Token::Semicolon | Token::LBrace | Token::RBrace | Token::ShellBlockEnd
+                        )
+                    );
+                    if let Some(t) = self.lex_single_token(c, start, line, col, marker_ok)? {
                         self.last_token_line = line;
                         let is_run = matches!(&t.token, Token::Ident(s) if s == "run");
                         let is_shell_return_type =
                             matches!(tokens.last().map(|token| &token.token), Some(Token::Arrow));
                         let is_shell =
                             matches!(&t.token, Token::TypeShell) && !is_shell_return_type;
-                        let is_command = matches!(&t.token, Token::KwCommand);
+                        let is_command = matches!(&t.token, Token::ShellMarker);
                         let is_exec = matches!(&t.token, Token::KwExec);
                         tokens.push(t);
                         if is_run {
@@ -2538,7 +2897,7 @@ impl<'a> Lexer<'a> {
                             append_native_command_line(&mut normalized_body, line);
                         }
                         let normalized_body = normalized_body.trim();
-                        let wrapped = format!("command {normalized_body};");
+                        let wrapped = format!("~ {normalized_body};");
                         let nested =
                             Lexer::new(&wrapped)
                                 .tokenize()
@@ -2556,19 +2915,19 @@ impl<'a> Lexer<'a> {
                                     },
                                     other => other,
                                 })?;
-                        // `wrapped` inserts a `command ` prefix and a `;` terminator and
+                        // `wrapped` inserts a `~ ` prefix and a `;` terminator and
                         // re-flows whitespace, so nested spans do not exist in the file.
                         // Map them back onto the original body like the `shell { }` path.
                         let inserted: Vec<(usize, usize)> = nested
                             .iter()
-                            .filter(|token| token.token == Token::KwCommand)
+                            .filter(|token| token.token == Token::ShellMarker)
                             .map(|token| (token.span.start, token.span.end))
                             .collect();
                         let offsets = NormalizedOffsets::new(original, &wrapped, &inserted);
                         let mut mapped: Vec<SpannedToken> = nested
                             .into_iter()
                             .filter(|token| {
-                                token.token != Token::KwCommand && token.token != Token::Eof
+                                token.token != Token::ShellMarker && token.token != Token::Eof
                             })
                             .map(|mut token| {
                                 let (start, end) = offsets.original_range(
@@ -2627,7 +2986,7 @@ mod tests {
 
     #[test]
     fn command_substitution_words_keep_their_own_spans() {
-        let src = "var d: str = $(ffprobe -v error \"${input}\");\n";
+        let src = "var d: string = $(ffprobe -v error \"${input}\");\n";
         let tokens = Lexer::new(src).tokenize().expect("lex failed");
         let words: Vec<(String, usize, usize)> = tokens
             .iter()
@@ -2636,13 +2995,35 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(words[0], ("ffprobe".to_string(), 15, 22));
-        assert_eq!(words[1], ("-v".to_string(), 23, 25));
-        assert_eq!(words[2], ("error".to_string(), 26, 31));
+        assert_eq!(
+            words[0],
+            (
+                "ffprobe".to_string(),
+                src.find("ffprobe").unwrap(),
+                src.find("ffprobe").unwrap() + 7
+            )
+        );
+        assert_eq!(
+            words[1],
+            (
+                "-v".to_string(),
+                src.find("-v").unwrap(),
+                src.find("-v").unwrap() + 2
+            )
+        );
+        assert_eq!(
+            words[2],
+            (
+                "error".to_string(),
+                src.find("error").unwrap(),
+                src.find("error").unwrap() + 5
+            )
+        );
         // The quoted interpolation word sits after `error` and inside the parens.
         let (_, start, end) = &words[3];
         assert!(
-            *start >= 32 && *end <= 42,
+            *start >= src.find("\"${input}\"").unwrap()
+                && *end <= src.find("\"${input}\"").unwrap() + 10,
             "quoted word span was {start}..{end}"
         );
         // No word may span the whole substitution body any more.
@@ -2690,7 +3071,7 @@ mod tests {
 
     #[test]
     fn test_export_var() {
-        let tokens = lex(r#"export var version: str = "1.0.0";"#);
+        let tokens = lex(r#"export var version: string = "1.0.0";"#);
         assert_eq!(tokens[0], Token::Export);
         assert_eq!(tokens[1], Token::Var);
         assert_eq!(tokens[2], Token::Ident("version".into()));
@@ -2840,7 +3221,7 @@ mod tests {
     #[test]
     fn test_all_keywords() {
         assert_eq!(
-            lex("var export import as dynamic str int float bool true false section"),
+            lex("var export import as dynamic string int float bool true false section"),
             vec![
                 Token::Var,
                 Token::Export,
@@ -2920,7 +3301,7 @@ mod tests {
     #[test]
     fn test_optional_field() {
         assert_eq!(
-            lex("log_level?: str"),
+            lex("log_level?: string"),
             vec![
                 Token::Ident("log_level".into()),
                 Token::Question,
@@ -2984,6 +3365,9 @@ mod tests {
             ("if", Token::KwIf),
             ("else", Token::KwElse),
             ("for", Token::KwFor),
+            ("while", Token::KwWhile),
+            ("const", Token::KwConst),
+            ("loop", Token::KwLoop),
             ("in", Token::KwIn),
             ("break", Token::KwBreak),
             ("continue", Token::KwContinue),
@@ -3171,7 +3555,7 @@ mod tests {
     #[test]
     fn shell_block_tokenizes_bare_words() {
         assert_eq!(
-            lex("shell { echo hello; }"),
+            lex("__shell { echo hello; }"),
             vec![
                 Token::ShellBlockStart,
                 Token::ShellWord("echo".into()),
@@ -3185,14 +3569,14 @@ mod tests {
 
     #[test]
     fn shell_block_keeps_a_quoted_argument_as_one_word() {
-        let tokens = lex(r#"shell { rm "my file.txt"; }"#);
+        let tokens = lex(r#"__shell { rm "my file.txt"; }"#);
         assert_eq!(tokens[2], Token::ShellWord("my file.txt".into()));
     }
 
     #[test]
     fn shell_block_tokenizes_pipeline_and_redirect_operators() {
         assert_eq!(
-            lex("shell { cat input | grep x > out >> log 2> err; }"),
+            lex("__shell { cat input | grep x > out >> log 2> err; }"),
             vec![
                 Token::ShellBlockStart,
                 Token::ShellWord("cat".into()),
@@ -3216,9 +3600,9 @@ mod tests {
     #[test]
     fn shell_background_command_terminates_before_following_spar_statement() {
         let tokens = Lexer::new(
-            r#"shell {
+            r#"__shell {
                 sleep 1 &
-                println(message: "done");
+                println(value: "done");
             }"#,
         )
         .tokenize()
@@ -3234,7 +3618,7 @@ mod tests {
 
     #[test]
     fn shell_background_command_can_be_followed_by_another_native_command() {
-        let tokens = Lexer::new("shell { sleep 1 & echo done; }")
+        let tokens = Lexer::new("__shell { sleep 1 & echo done; }")
             .tokenize()
             .expect("background list separator should lex");
         let words = tokens
@@ -3255,31 +3639,106 @@ mod tests {
     }
 
     #[test]
-    fn command_keyword_stays_soft_in_field_and_call_positions() {
-        assert_eq!(
-            lex("type Tool { command: str; exec: str; shell: str; };")
-                .into_iter()
-                .filter(|token| !matches!(token, Token::Eof))
-                .collect::<Vec<_>>()
-                .iter()
-                .filter(|token| matches!(token, Token::KwCommand))
-                .count(),
-            1
-        );
-
-        let tokens = lex("command(name: \"x\");");
-        assert!(tokens.contains(&Token::KwCommand));
-        assert!(!tokens
-            .iter()
-            .any(|token| matches!(token, Token::ShellWord(_))));
+    fn command_is_an_ordinary_identifier() {
+        let tokens: Vec<Token> = Lexer::new("var command: int = 1;")
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect();
+        assert!(!tokens.contains(&Token::ShellMarker));
+        assert!(tokens.contains(&Token::Ident("command".into())));
     }
 
     #[test]
-    fn command_sugar_uses_the_native_command_tokenizer() {
+    fn tilde_marker_lexes_as_command_start() {
+        let tokens: Vec<Token> =
+            Lexer::new("function f() -> int {\n    ~ echo hi;\n    return 0;\n};")
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+        assert!(tokens.contains(&Token::ShellMarker));
+    }
+
+    #[test]
+    fn tilde_marker_span_is_one_byte() {
+        let tokens = Lexer::new("function f() -> int {\n    ~ echo hi;\n    return 0;\n};")
+            .tokenize()
+            .unwrap();
+        let marker = tokens
+            .iter()
+            .find(|t| t.token == Token::ShellMarker)
+            .unwrap();
+        assert_eq!(marker.span.end - marker.span.start, 1);
+    }
+
+    #[test]
+    fn tilde_marker_only_at_statement_boundaries() {
+        assert!(Lexer::new("a ~ b;").tokenize().is_err());
+        assert!(Lexer::new("var x = ~ echo hi;").tokenize().is_err());
+        for src in [
+            "~ echo hi;",
+            "var a = 1; ~ echo hi;",
+            "function f() -> int { if true { ~ echo yes; }; return 0; };",
+        ] {
+            let tokens = Lexer::new(src).tokenize().unwrap();
+            assert!(
+                tokens.iter().any(|t| t.token == Token::ShellMarker),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_in_comment_user_and_interpolation_is_not_a_marker() {
+        let tokens: Vec<Token> = Lexer::new("function f() -> int {\n    // ~ x\n    return 0;\n};")
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect();
+        assert!(!tokens.contains(&Token::ShellMarker));
+        let tokens: Vec<Token> = Lexer::new(
+            "function f() -> ShellResult<int, string> {\n    ls ~user;\n    return ok(value: 0);\n};",
+        )
+        .tokenize()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.token)
+        .collect();
         assert_eq!(
-            lex(r#"command echo "hello world";"#),
+            tokens.iter().filter(|t| **t == Token::ShellMarker).count(),
+            1
+        );
+        assert!(Lexer::new("var s = \"${ ~ }\";").tokenize().is_err());
+    }
+
+    #[test]
+    fn tilde_in_words_is_not_a_marker() {
+        for src in ["cd ~;", "ls ~/projects;", "echo \"~ x\";"] {
+            let wrapped = format!("function f() -> ShellResult<int, string> {{\n    {src}\n    return ok(value: 0);\n}};");
+            let tokens: Vec<Token> = Lexer::new(&wrapped)
+                .tokenize()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+            assert_eq!(
+                tokens.iter().filter(|t| **t == Token::ShellMarker).count(),
+                1,
+                "{src}: only the inserted ~ prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn marker_uses_the_native_command_tokenizer() {
+        assert_eq!(
+            lex(r#"~ echo "hello world";"#),
             vec![
-                Token::KwCommand,
+                Token::ShellMarker,
                 Token::ShellWord("echo".into()),
                 Token::ShellWord("hello world".into()),
                 Token::Semicolon,
@@ -3290,7 +3749,7 @@ mod tests {
 
     #[test]
     fn shell_return_type_does_not_enter_command_mode() {
-        let tokens = lex("function main() -> shell { return shell {}; };");
+        let tokens = lex("function main() -> __shell { return __shell {}; };");
         assert_eq!(tokens[5], Token::TypeShell);
         assert_eq!(tokens[6], Token::LBrace);
         assert!(tokens.contains(&Token::ShellBlockStart));
@@ -3298,7 +3757,7 @@ mod tests {
 
     #[test]
     fn unterminated_shell_block_is_a_lex_error() {
-        let err = Lexer::new("shell { echo hi;")
+        let err = Lexer::new("__shell { echo hi;")
             .tokenize()
             .expect_err("unterminated shell block must fail");
         assert!(
@@ -3309,8 +3768,17 @@ mod tests {
     }
 
     #[test]
+    fn an_open_quote_in_a_shell_block_is_reported_as_an_unterminated_quote() {
+        let err = Lexer::new("__shell { echo it\u{27}s }")
+            .tokenize()
+            .expect_err("open quote must fail");
+        assert!(err.to_string().contains("unterminated quote"), "got: {err}");
+        assert!(!err.to_string().contains("shell block"), "got: {err}");
+    }
+
+    #[test]
     fn bare_brace_inside_shell_block_is_a_lex_error() {
-        let err = Lexer::new("shell { echo {; }")
+        let err = Lexer::new("__shell { echo {; }")
             .tokenize()
             .expect_err("bare command-word braces must fail");
         assert!(
@@ -3327,5 +3795,93 @@ mod tests {
             panic!("expected a lex error");
         };
         assert_eq!(span.line, 7, "span: {span:?}");
+    }
+}
+
+#[cfg(test)]
+mod optional_semicolon_tests {
+    use super::*;
+
+    #[test]
+    fn error_on_a_line_with_an_inserted_semicolon_points_at_the_users_text() {
+        let source = "function f() -> ShellResult<int, string> {\n    var n: int = 2\n    var m: int = `\n    return ok(value: 0)\n}\n";
+        let error = Lexer::new(source).tokenize().expect_err("must fail");
+        let SparError::LexError { span, .. } = error else {
+            panic!("expected a lex error");
+        };
+        let tick = source.find('`').unwrap();
+        assert_eq!(span.start, tick, "span: {span:?}");
+        assert_eq!(span.line, 3, "span: {span:?}");
+    }
+
+    #[test]
+    fn inserted_semicolon_goes_before_a_trailing_comment() {
+        let body = "\n    return ok(value: 0) // done\n";
+        let (normalized, _) = normalize_shell_body_tracked(body, true);
+        assert_eq!(normalized, "\n    return ok(value: 0); // done\n");
+        let (strict, _) = normalize_shell_body_tracked(body, false);
+        assert_eq!(strict, "\n    return ok(value: 0) // done\n");
+    }
+
+    #[test]
+    fn tokens_after_an_inserted_semicolon_keep_their_source_spans() {
+        let source = "function f() -> ShellResult<int, string> {\n    var n: int = 2\n    var m: int = 3 // c\n    echo hi\n    return ok(value: m)\n}\n";
+        let tokens = Lexer::new(source).tokenize().expect("lex");
+        let mut checked = 0;
+        for token in &tokens {
+            let slice = &source[token.span.start..token.span.end];
+            match &token.token {
+                Token::Ident(name) if name == "m" || name == "n" || name == "ok" => {
+                    assert_eq!(slice, name.as_str());
+                    checked += 1;
+                }
+                Token::KwReturn => {
+                    assert_eq!(slice, "return");
+                    checked += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(checked >= 5, "checked {checked}");
+    }
+
+    fn normalized(body: &str) -> String {
+        normalize_shell_body_tracked(body, true).0
+    }
+
+    #[test]
+    fn native_glob_line_does_not_swallow_the_next_line() {
+        assert_eq!(
+            normalized("\n    ls *\n    return ok(value: 0)\n"),
+            "\n    ~ ls *;\n    return ok(value: 0);\n"
+        );
+    }
+
+    #[test]
+    fn trailing_pipe_and_and_continue_a_command() {
+        assert_eq!(
+            normalized("\n    echo a |\n        grep a\n"),
+            "\n    ~ echo a | grep a;\n"
+        );
+        assert_eq!(
+            normalized("\n    echo a &&\n        echo b\n"),
+            "\n    ~ echo a && echo b;\n"
+        );
+    }
+
+    #[test]
+    fn trailing_operator_or_comma_continues_a_spar_statement() {
+        let out = normalized("\n    var x: int = 1 +\n    2\n    return ok(value: x)\n");
+        assert_eq!(
+            out,
+            "\n    var x: int = 1 +\n    2;\n    return ok(value: x);\n"
+        );
+        let out = normalized("\n    var y: int = f(1,\n    2)\n");
+        assert_eq!(out, "\n    var y: int = f(1,\n    2);\n");
+    }
+
+    #[test]
+    fn explicit_marker_line_without_semicolon_gets_no_second_marker() {
+        assert_eq!(normalized("\n    ~ echo hi\n"), "\n    ~ echo hi;\n");
     }
 }

@@ -6,6 +6,7 @@ use super::RunnerError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub name: String,
+    pub origin: Option<(PathBuf, String)>,
     pub source_line: Option<u32>,
     pub description: Option<String>,
     pub default: bool,
@@ -13,9 +14,10 @@ pub struct Task {
     pub private: bool,
     pub group: Option<String>,
     pub confirm: Option<String>,
-    pub dependencies: Vec<String>,
+    pub dependencies: Vec<TaskDependency>,
     pub parameters: Vec<TaskParameter>,
     pub environment: BTreeMap<String, String>,
+    pub no_env: bool,
     pub cwd: Option<PathBuf>,
     pub commands: Vec<TaskCommand>,
 }
@@ -62,7 +64,7 @@ pub enum TemplatePart {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoundValue {
     Scalar(String),
     Variadic(Vec<String>),
@@ -77,8 +79,9 @@ pub type ExprEval<'a> = dyn Fn(usize, &BTreeMap<String, BoundValue>) -> Result<S
 /// Runs a native run block: given its table `id`, the task's bound
 /// parameter values, its environment, and its resolved working directory,
 /// executes the block and returns its exit code. Supplied by the caller
-/// (the `spar` binary wires this to `Evaluator` + `spar-process`) since
-/// `runner` has no `Evaluator`/`ast` dependency of its own.
+/// (the `spar` binary wires this to the compiled `Runtime` via
+/// `Engine::call_function_with_context`) since `runner` has no
+/// `Runtime`/`Evaluator`/`ast` dependency of its own.
 pub type NativeEval<'a> = dyn Fn(
         usize,
         &BTreeMap<String, BoundValue>,
@@ -195,6 +198,55 @@ pub struct TaskInvocation {
     pub arguments: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependency {
+    pub task: String,
+    pub arguments: Vec<TaskDependencyArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependencyArg {
+    pub name: String,
+    pub value: PlanningExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanningExpr {
+    Literal(String),
+    Parameter(String),
+    Add(Box<PlanningExpr>, Box<PlanningExpr>),
+    Sub(Box<PlanningExpr>, Box<PlanningExpr>),
+    Mul(Box<PlanningExpr>, Box<PlanningExpr>),
+    Div(Box<PlanningExpr>, Box<PlanningExpr>),
+    Rem(Box<PlanningExpr>, Box<PlanningExpr>),
+    Neg(Box<PlanningExpr>),
+    Concat(Box<PlanningExpr>, Box<PlanningExpr>),
+    Not(Box<PlanningExpr>),
+    And(Box<PlanningExpr>, Box<PlanningExpr>),
+    Or(Box<PlanningExpr>, Box<PlanningExpr>),
+    FloatAdd(Box<PlanningExpr>, Box<PlanningExpr>),
+    FloatSub(Box<PlanningExpr>, Box<PlanningExpr>),
+    FloatMul(Box<PlanningExpr>, Box<PlanningExpr>),
+    FloatDiv(Box<PlanningExpr>, Box<PlanningExpr>),
+    FloatNeg(Box<PlanningExpr>),
+    Compare {
+        kind: ScalarKind,
+        op: PlanningComparison,
+        left: Box<PlanningExpr>,
+        right: Box<PlanningExpr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanningComparison {
+    Eq,
+    NotEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+}
+
 /// Top-level CLI keywords that always win over bare task-name dispatch
 /// (`spar <name>` runs task `<name>` unless `<name>` is one of these).
 /// Keep in sync with the keyword arms matched in `main.rs`'s `parse_args`.
@@ -239,7 +291,11 @@ impl TaskSet {
     }
 
     pub fn default_task(&self) -> Result<&Task, RunnerError> {
-        let defaults: Vec<&Task> = self.tasks.values().filter(|task| task.default).collect();
+        let defaults: Vec<&Task> = self
+            .tasks
+            .values()
+            .filter(|task| task.default && !task.private)
+            .collect();
         let Some(task) = defaults.first() else {
             return Err(RunnerError::MissingDefaultTask);
         };
@@ -303,6 +359,7 @@ mod tests {
     fn task(name: &str) -> Task {
         Task {
             name: name.to_owned(),
+            origin: None,
             source_line: None,
             description: None,
             default: false,
@@ -313,6 +370,7 @@ mod tests {
             dependencies: Vec::new(),
             parameters: Vec::new(),
             environment: BTreeMap::new(),
+            no_env: false,
             cwd: None,
             commands: Vec::new(),
         }

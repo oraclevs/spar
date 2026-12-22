@@ -1,8 +1,8 @@
-export var appName: str = "spar";
+export var appName: string = "spar";
 
 var ports: List<int> = [8080, 8081];
 
 struct Server {
-    name: str = global.appName;
+    name: string = global.appName;
     port: int = ports[0];
 };

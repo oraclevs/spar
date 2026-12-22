@@ -1,3 +1,4 @@
+use crate::runtime::value::Shared;
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Span, SparError};
@@ -424,9 +425,9 @@ fn parse_document(format: StructuredFormat, bytes: &[u8]) -> Result<Vec<Value>, 
 
 fn serialize_document(format: StructuredFormat, values: Vec<Value>) -> Result<Vec<u8>, SparError> {
     let value = match values.len() {
-        0 => Value::List(Vec::new()),
+        0 => Value::List(Shared::from(Vec::new())),
         1 => values.into_iter().next().expect("single buffered value"),
-        _ => Value::List(values),
+        _ => Value::List(Shared::from(values)),
     };
     let json = runtime_value_to_json(&value)?;
     match format {
@@ -745,7 +746,7 @@ fn encode_text(value: &Value) -> Result<Vec<u8>, SparError> {
     match value {
         Value::String(text) => Ok(text.as_bytes().to_vec()),
         other => Err(codec_error(format!(
-            "text serializer expects str, found {}",
+            "text serializer expects string, found {}",
             other.type_name()
         ))),
     }
@@ -760,7 +761,7 @@ fn encode_lines(value: &Value) -> Result<Vec<u8>, SparError> {
     for value in values {
         let Value::String(text) = value else {
             return Err(codec_error(format!(
-                "lines serializer expects str, found {}",
+                "lines serializer expects string, found {}",
                 value.type_name()
             )));
         };
@@ -791,6 +792,23 @@ fn encode_delimited(
             Ok(output)
         }
         Value::Object(fields) => encode_delimited_row(fields, delimiter, headers),
+        Value::Nominal(nominal) if nominal.initializing => Err(codec_error(
+            "partially initialized struct cannot be serialized",
+        )),
+        Value::Nominal(nominal) if !nominal.private_fields.is_empty() => Err(codec_error(
+            "struct with private fields cannot be serialized as delimited data",
+        )),
+        Value::Nominal(nominal)
+            if matches!(nominal.kind, crate::evaluator::NominalKind::Struct) =>
+        {
+            match &nominal.value {
+                Value::Object(fields) => encode_delimited_row(fields, delimiter, headers),
+                other => Err(codec_error(format!(
+                    "named struct row has invalid {} payload",
+                    other.type_name()
+                ))),
+            }
+        }
         other => Err(codec_error(format!(
             "{} serializer expects Record rows, found {}",
             if delimiter == b',' { "CSV" } else { "TSV" },
@@ -800,20 +818,23 @@ fn encode_delimited(
 }
 
 fn encode_delimited_row(
-    fields: &indexmap::IndexMap<String, Value>,
+    fields: &crate::runtime::Record,
     delimiter: u8,
     headers: &mut Option<Vec<String>>,
 ) -> Result<Vec<u8>, SparError> {
     let mut output = Vec::new();
     let ordered = if let Some(existing) = headers.as_ref() {
-        let actual = fields.keys().cloned().collect::<HashSet<_>>();
+        let actual = fields
+            .keys()
+            .map(|key| key.to_string())
+            .collect::<HashSet<_>>();
         let expected = existing.iter().cloned().collect::<HashSet<_>>();
         if actual != expected {
             return Err(codec_error("delimited rows must use the same field set"));
         }
         existing.clone()
     } else {
-        let mut names = fields.keys().cloned().collect::<Vec<_>>();
+        let mut names = fields.keys().map(|key| key.to_string()).collect::<Vec<_>>();
         names.sort();
         if names.is_empty() {
             return Err(codec_error(
@@ -895,6 +916,8 @@ pub(crate) fn json_value_to_runtime(value: serde_json::Value) -> Result<Value, S
         serde_json::Value::Number(value) => {
             if let Some(value) = value.as_i64() {
                 Ok(Value::Int(value))
+            } else if let Some(value) = value.as_u64() {
+                Ok(Value::UInt(value))
             } else if let Some(value) = value.as_f64() {
                 Ok(Value::Float(value))
             } else {
@@ -906,12 +929,12 @@ pub(crate) fn json_value_to_runtime(value: serde_json::Value) -> Result<Value, S
             .into_iter()
             .map(json_value_to_runtime)
             .collect::<Result<Vec<_>, _>>()
-            .map(Value::List),
+            .map(|items| Value::List(Shared::from(items))),
         serde_json::Value::Object(values) => values
             .into_iter()
             .map(|(key, value)| json_value_to_runtime(value).map(|value| (key, value)))
             .collect::<Result<indexmap::IndexMap<_, _>, _>>()
-            .map(Value::Object),
+            .map(|fields| Value::Object(Shared::from(fields))),
     }
 }
 
@@ -919,6 +942,17 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
     match value {
         Value::Void => Ok(serde_json::Value::Null),
         Value::Int(value) => Ok(serde_json::json!(value)),
+        Value::UInt(value) => Ok(serde_json::json!(value)),
+        Value::Fixed(crate::numeric::FixedValue::F32(value)) if !value.is_finite() => {
+            Err(codec_error("non-finite f32 cannot be serialized to JSON"))
+        }
+        Value::Fixed(value) => Ok(match value {
+            crate::numeric::FixedValue::F32(value) => serde_json::json!(value),
+            other => serde_json::json!(other.integer().expect("integer kind") as i64),
+        }),
+        Value::Float(value) if !value.is_finite() => {
+            Err(codec_error("non-finite float cannot be serialized to JSON"))
+        }
         Value::Float(value) => Ok(serde_json::json!(value)),
         Value::Bool(value) => Ok(serde_json::json!(value)),
         Value::String(value) => Ok(serde_json::json!(value)),
@@ -932,14 +966,21 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
             .map(serde_json::Value::Array),
         Value::Object(values) => values
             .iter()
-            .map(|(key, value)| runtime_value_to_json(value).map(|value| (key.clone(), value)))
+            .map(|(key, value)| runtime_value_to_json(value).map(|value| (key.to_string(), value)))
             .collect::<Result<serde_json::Map<_, _>, _>>()
             .map(serde_json::Value::Object),
+        Value::Nominal(value) if value.initializing => Err(codec_error(
+            "partially initialized struct cannot be serialized",
+        )),
+        Value::Nominal(value) if !value.private_fields.is_empty() => Err(codec_error(
+            "struct with private fields cannot be serialized to JSON",
+        )),
+        Value::Nominal(value) => runtime_value_to_json(&value.value),
         Value::Map(entries) => entries
             .iter()
             .map(|(key, value)| {
                 let Value::String(key) = key else {
-                    return Err(codec_error("JSON object map keys must be str"));
+                    return Err(codec_error("JSON object map keys must be string"));
                 };
                 runtime_value_to_json(value).map(|value| (key.clone(), value))
             })
@@ -964,12 +1005,15 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
                 })
                 .collect(),
         )),
-        Value::Error {
-            message,
-            kind,
-            code,
-            cause,
-        } => {
+        Value::Option(None) => Ok(serde_json::Value::Null),
+        Value::Option(Some(value)) => runtime_value_to_json(value),
+        Value::Error(error) => {
+            let crate::runtime::value::ErrorValue {
+                message,
+                kind,
+                code,
+                cause,
+            } = &**error;
             let mut object = serde_json::Map::new();
             object.insert("message".into(), serde_json::Value::String(message.clone()));
             object.insert("kind".into(), serde_json::Value::String(kind.clone()));
@@ -979,7 +1023,7 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
             }
             Ok(serde_json::Value::Object(object))
         }
-        Value::Option(_)
+        Value::Args(_)
         | Value::Result(_)
         | Value::Shell(_)
         | Value::MixedShell(_)
@@ -997,6 +1041,37 @@ pub(crate) fn runtime_value_to_json(value: &Value) -> Result<serde_json::Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::evaluator::{NominalId, NominalKind};
+    use crate::runtime::value::NominalValue;
+
+    #[test]
+    fn delimited_encoders_project_named_struct_rows() {
+        let mut fields = crate::runtime::Record::new();
+        fields.insert("id", Value::Int(7));
+        fields.insert("name", Value::String("Ada".into()));
+        let row = Value::Nominal(Shared::from(NominalValue {
+            identity: NominalId {
+                module: "example.spar".into(),
+                name: "Person".into(),
+            },
+            kind: NominalKind::Struct,
+            type_arguments: Vec::new(),
+            private_fields: Vec::new(),
+            private_owner_file: 0,
+            initializing: false,
+            value: Value::Object(Shared::from(fields)),
+        }));
+
+        for (format, expected) in [("csv", "id,name\n7,Ada\n"), ("tsv", "id\tname\n7\tAda\n")] {
+            assert_eq!(
+                StructuredFormatRegistry::builtin()
+                    .encode_values(format, std::slice::from_ref(&row))
+                    .unwrap(),
+                expected.as_bytes()
+            );
+        }
+    }
 
     #[test]
     fn split_csv_record_waits_for_newline_outside_quotes() {

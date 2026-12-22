@@ -7,7 +7,7 @@ use crate::package::manifest::PackageManifest;
 
 /// A local path dependency, resolved relative to the manifest that
 /// declared it, canonicalized, and validated to actually be a package
-/// (a `spar.package.spar` whose declared entry file exists).
+/// (a `SparManifest.spar` whose declared entry file exists).
 #[derive(Debug)]
 pub struct LocalSource {
     pub canonical_path: PathBuf,
@@ -32,11 +32,11 @@ impl LocalSource {
             });
         }
 
-        let manifest_path = canonical_path.join("spar.package.spar");
+        let manifest_path = canonical_path.join("SparManifest.spar");
         let manifest_text =
             std::fs::read_to_string(&manifest_path).map_err(|e| PackageError::NotFound {
                 message: format!(
-                    "local dependency at '{}' has no spar.package.spar: {e}",
+                    "local dependency at '{}' has no SparManifest.spar: {e}",
                     canonical_path.display()
                 ),
             })?;
@@ -69,13 +69,13 @@ mod tests {
     fn write_local_package(dir: &Path, name: &str) {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(
-            dir.join("spar.package.spar"),
+            dir.join("SparManifest.spar"),
             format!(
                 r#"
-                [Package] {{
-                    name: str = "{name}";
-                    version: str = "1.0.0";
-                    kind: str = "library";
+                var sparConfig: Record = {{
+                    name: "{name}";
+                    version: "1.0.0";
+                    kind: "library";
                 }};
                 "#
             ),
@@ -110,12 +110,12 @@ mod tests {
         let dep = root.path().join("broken");
         fs::create_dir_all(&dep).unwrap();
         fs::write(
-            dep.join("spar.package.spar"),
+            dep.join("SparManifest.spar"),
             r#"
-            [Package] {
-                name: str = "broken";
-                version: str = "1.0.0";
-                kind: str = "library";
+            var sparConfig: Record = {
+                name: "broken";
+                version: "1.0.0";
+                kind: "library";
             };
             "#,
         )

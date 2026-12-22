@@ -5,21 +5,45 @@ use crate::depgraph::DeclId;
 use crate::error::{Span, SparError};
 use crate::resolver::SymbolTable;
 
-const MAX_CALL_DEPTH: usize = 20;
+use crate::recursion::MAX_CALL_DEPTH;
 
 // ── Output types ──────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PromiseHandle(u64);
+#[derive(Clone)]
+pub struct PromiseHandle {
+    id: u64,
+    lifetime: std::sync::Arc<()>,
+}
 
 #[allow(dead_code)] // Constructed by compiled async runtime in Phase 5 Task 4.
 impl PromiseHandle {
     pub(crate) fn new(id: u64) -> Self {
-        Self(id)
+        Self {
+            id,
+            lifetime: std::sync::Arc::new(()),
+        }
     }
 
-    pub(crate) fn id(self) -> u64 {
-        self.0
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.lifetime)
+    }
+}
+
+impl PartialEq for PromiseHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for PromiseHandle {}
+
+impl std::hash::Hash for PromiseHandle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
     }
 }
 
@@ -29,16 +53,27 @@ impl std::fmt::Debug for PromiseHandle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConfigValue {
     Str(String),
     Int(i64),
+    UInt(u64),
+    Fixed(crate::numeric::FixedValue),
     Float(f64),
     Bool(bool),
     List(Vec<ConfigValue>),
-    Section(indexmap::IndexMap<String, ConfigValue>),
+    Object(indexmap::IndexMap<String, ConfigValue>),
+    Nominal(Box<ConfigNominal>),
+    /// A first-class Spar `Map<K, V>` value crossing the evaluator/runtime
+    /// module boundary. Unlike `Object`, keys retain their native Spar type.
+    Map(Vec<(ConfigValue, ConfigValue)>),
+    Option(Option<Box<ConfigValue>>),
+    Result(Result<Box<ConfigValue>, Box<ConfigValue>>),
+    #[serde(skip)]
     Shell(spar_command::ShellPlan),
+    #[serde(skip)]
     ShellProgram(crate::runtime::ShellProgramValue),
+    #[serde(skip)]
     Promise(PromiseHandle),
     Error {
         message: String,
@@ -48,17 +83,171 @@ pub enum ConfigValue {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct NominalId {
+    pub module: std::path::PathBuf,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NominalKind {
+    Struct,
+    Enum(String),
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub struct ConfigNominal {
+    pub identity: NominalId,
+    pub kind: NominalKind,
+    #[serde(default)]
+    pub type_arguments: Vec<SparType>,
+    #[serde(default)]
+    pub private_fields: Vec<String>,
+    #[serde(default)]
+    pub private_owner_file: u32,
+    pub value: ConfigValue,
+}
+
+impl PartialEq for ConfigNominal {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.kind == other.kind
+            && self.type_arguments == other.type_arguments
+            && self.value == other.value
+    }
+}
+
+impl serde::Serialize for ConfigNominal {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeStruct as _};
+        if !self.private_fields.is_empty() {
+            return Err(S::Error::custom(
+                "struct with private fields cannot be serialized",
+            ));
+        }
+        let mut state = serializer.serialize_struct("ConfigNominal", 6)?;
+        state.serialize_field("identity", &self.identity)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("type_arguments", &self.type_arguments)?;
+        state.serialize_field("private_fields", &self.private_fields)?;
+        state.serialize_field("private_owner_file", &self.private_owner_file)?;
+        state.serialize_field("value", &self.value)?;
+        state.end()
+    }
+}
+
+impl std::fmt::Debug for ConfigNominal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut value = formatter.debug_struct("ConfigNominal");
+        value
+            .field("identity", &self.identity)
+            .field("kind", &self.kind);
+        if self.private_fields.is_empty() {
+            value.field("value", &self.value);
+        } else {
+            value.field("value", &"<private fields redacted>");
+        }
+        value.finish()
+    }
+}
+
+pub(crate) fn nominal_id(program: &Program, module: &std::path::Path, name: &str) -> NominalId {
+    for item in &program.items {
+        let origin = match item {
+            TopLevelItem::Enum(decl) if decl.name == name => decl.origin.as_ref(),
+            TopLevelItem::Struct(decl) if decl.name == name => decl.origin.as_ref(),
+            _ => continue,
+        };
+        if let Some((path, original)) = origin {
+            return NominalId {
+                module: path.clone(),
+                name: original.clone(),
+            };
+        }
+        break;
+    }
+    NominalId {
+        module: module.to_path_buf(),
+        name: name.to_string(),
+    }
+}
+
+pub(crate) fn private_fields_for(program: &Program, name: &str) -> Vec<String> {
+    program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TopLevelItem::Struct(decl) if decl.name == name => Some(
+                decl.items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ObjectItem::Field(field) if field.is_private => Some(field.name.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn private_owner_file_for(program: &Program, name: &str) -> u32 {
+    program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TopLevelItem::Struct(decl) if decl.name == name => Some(decl.span.file),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn private_nominal_access_allowed(
+    identity: &NominalId,
+    owner_file: u32,
+    span: &Span,
+) -> bool {
+    if span.file == 0 {
+        return owner_file == 0;
+    }
+    let Some(caller) = crate::source_map::lookup(span.file) else {
+        return false;
+    };
+    let caller = std::path::PathBuf::from(caller.path);
+    caller == identity.module
+        || matches!(
+            (caller.canonicalize(), identity.module.canonicalize()),
+            (Ok(caller), Ok(owner)) if caller == owner
+        )
+}
+
 impl ConfigValue {
     pub fn coerce_to_str(&self) -> String {
         match self {
             ConfigValue::Str(s) => s.clone(),
             ConfigValue::Int(n) => n.to_string(),
+            ConfigValue::UInt(n) => n.to_string(),
+            ConfigValue::Fixed(n) => n.display(),
             ConfigValue::Float(f) => f.to_string(),
             ConfigValue::Bool(b) => b.to_string(),
             ConfigValue::List(_) => unreachable!("lists cannot appear in string interpolation"),
-            ConfigValue::Section(_) => {
-                unreachable!("sections cannot appear in string interpolation")
+            ConfigValue::Object(_) => {
+                unreachable!("structs cannot appear in string interpolation")
             }
+            ConfigValue::Nominal(nominal) => match &nominal.kind {
+                NominalKind::Enum(variant) => variant.clone(),
+                NominalKind::Struct => nominal.identity.name.clone(),
+            },
+            ConfigValue::Map(_) => {
+                unreachable!("maps cannot appear in string interpolation")
+            }
+            ConfigValue::Option(Some(value)) => value.coerce_to_str(),
+            ConfigValue::Option(None) => "None".into(),
+            ConfigValue::Result(Ok(value)) => value.coerce_to_str(),
+            ConfigValue::Result(Err(value)) => value.coerce_to_str(),
             ConfigValue::Shell(_) => {
                 unreachable!("shell plans cannot appear in string interpolation")
             }
@@ -72,12 +261,18 @@ impl ConfigValue {
 
     pub fn type_name(&self) -> &'static str {
         match self {
-            ConfigValue::Str(_) => "str",
+            ConfigValue::Str(_) => "string",
             ConfigValue::Int(_) => "int",
+            ConfigValue::UInt(_) => "u64",
+            ConfigValue::Fixed(n) => n.kind().name(),
             ConfigValue::Float(_) => "float",
             ConfigValue::Bool(_) => "bool",
             ConfigValue::List(_) => "list",
-            ConfigValue::Section(_) => "section",
+            ConfigValue::Object(_) => "Record",
+            ConfigValue::Nominal(_) => "nominal",
+            ConfigValue::Map(_) => "Map",
+            ConfigValue::Option(_) => "Option",
+            ConfigValue::Result(_) => "Result",
             ConfigValue::Shell(_) => "shell",
             ConfigValue::ShellProgram(_) => "shell",
             ConfigValue::Promise(_) => "Promise",
@@ -86,10 +281,193 @@ impl ConfigValue {
     }
 }
 
-#[derive(Debug)]
+fn config_value_has_type(
+    value: &ConfigValue,
+    ty: &SparType,
+    program: &Program,
+    module: &std::path::Path,
+) -> bool {
+    match ty {
+        SparType::Any => true,
+        SparType::Str => matches!(value, ConfigValue::Str(_)),
+        SparType::Int => matches!(value, ConfigValue::Int(_)),
+        SparType::UInt => matches!(value, ConfigValue::UInt(_)),
+        SparType::Fixed(kind) => {
+            matches!(value, ConfigValue::Fixed(actual) if actual.kind() == *kind)
+        }
+        SparType::Float => matches!(value, ConfigValue::Float(_)),
+        SparType::Bool => matches!(value, ConfigValue::Bool(_)),
+        SparType::Named(name) if name == "Record" => matches!(value, ConfigValue::Object(_)),
+        SparType::Named(name) => {
+            matches!(value, ConfigValue::Nominal(nominal) if nominal.identity == nominal_id(program, module, name))
+        }
+        SparType::Union(members) => members
+            .iter()
+            .any(|member| config_value_has_type(value, member, program, module)),
+        SparType::List(element) => match value {
+            ConfigValue::List(items) => items
+                .iter()
+                .all(|item| config_value_has_type(item, element, program, module)),
+            _ => false,
+        },
+        SparType::FixedList { element, length } => match (value, length.as_ref()) {
+            (ConfigValue::List(items), FixedListLength::Resolved(expected)) => {
+                items.len() == *expected
+                    && items
+                        .iter()
+                        .all(|item| config_value_has_type(item, element, program, module))
+            }
+            _ => false,
+        },
+        SparType::Applied { name, arguments } if name == "Option" && arguments.len() == 1 => {
+            match value {
+                ConfigValue::Option(None) => true,
+                ConfigValue::Option(Some(item)) => {
+                    config_value_has_type(item, &arguments[0], program, module)
+                }
+                _ => false,
+            }
+        }
+        SparType::Applied { name, arguments } if name == "Result" && arguments.len() == 2 => {
+            match value {
+                ConfigValue::Result(Ok(item)) => {
+                    config_value_has_type(item, &arguments[0], program, module)
+                }
+                ConfigValue::Result(Err(item)) => {
+                    config_value_has_type(item, &arguments[1], program, module)
+                }
+                _ => false,
+            }
+        }
+        SparType::Applied { name, arguments } => matches!(value, ConfigValue::Nominal(nominal)
+            if nominal.identity == nominal_id(program, module, name) && nominal.type_arguments == *arguments),
+        _ => false,
+    }
+}
+
+fn config_pattern_matches(
+    value: &ConfigValue,
+    pattern: &Pattern,
+    bindings: &mut HashMap<String, ConfigValue>,
+    program: &Program,
+    module: &std::path::Path,
+) -> bool {
+    match pattern {
+        Pattern::Wildcard(_) => true,
+        Pattern::Literal(literal, _) => {
+            let expected = match literal {
+                PatternLiteral::Int(number) => ConfigValue::Int(*number),
+                PatternLiteral::UInt(number) => ConfigValue::UInt(*number),
+                PatternLiteral::FixedInt(kind, number) => {
+                    let Some(number) =
+                        crate::numeric::FixedValue::from_integer(*kind, i128::from(*number))
+                    else {
+                        return false;
+                    };
+                    ConfigValue::Fixed(number)
+                }
+                PatternLiteral::FixedFloat(number) => {
+                    ConfigValue::Fixed(crate::numeric::FixedValue::F32(*number))
+                }
+                PatternLiteral::Float(number) => ConfigValue::Float(*number),
+                PatternLiteral::Bool(boolean) => ConfigValue::Bool(*boolean),
+                PatternLiteral::Str(text) => ConfigValue::Str(text.clone()),
+            };
+            value == &expected
+        }
+        Pattern::Variant {
+            enum_name,
+            variant,
+            bindings: fields,
+            ..
+        } => {
+            let ConfigValue::Nominal(nominal) = value else {
+                return false;
+            };
+            if nominal.identity != nominal_id(program, module, enum_name)
+                || nominal.kind != NominalKind::Enum(variant.clone())
+            {
+                return false;
+            }
+            fields.iter().all(|field| {
+                let ConfigValue::Object(record) = &nominal.value else {
+                    return false;
+                };
+                let Some(value) = record.get(&field.field) else {
+                    return false;
+                };
+                bindings.insert(field.local.clone(), value.clone());
+                true
+            })
+        }
+        Pattern::OptionSome { binding, .. } => match value {
+            ConfigValue::Option(Some(item)) => {
+                if let Some(name) = binding {
+                    bindings.insert(name.clone(), (**item).clone());
+                }
+                true
+            }
+            _ => false,
+        },
+        Pattern::OptionNone(_) => matches!(value, ConfigValue::Option(None)),
+        Pattern::ResultOk { binding, .. } => match value {
+            ConfigValue::Result(Ok(item)) => {
+                if let Some(name) = binding {
+                    bindings.insert(name.clone(), (**item).clone());
+                }
+                true
+            }
+            _ => false,
+        },
+        Pattern::ResultErr { binding, .. } => match value {
+            ConfigValue::Result(Err(item)) => {
+                if let Some(name) = binding {
+                    bindings.insert(name.clone(), (**item).clone());
+                }
+                true
+            }
+            _ => false,
+        },
+        Pattern::Type { ty, binding, .. } => {
+            if !config_value_has_type(value, ty, program, module) {
+                return false;
+            }
+            if let Some(name) = binding {
+                bindings.insert(name.clone(), value.clone());
+            }
+            true
+        }
+        Pattern::Struct {
+            type_name,
+            bindings: fields,
+            ..
+        } => {
+            let ConfigValue::Nominal(nominal) = value else {
+                return false;
+            };
+            if nominal.identity != nominal_id(program, module, type_name)
+                || nominal.kind != NominalKind::Struct
+            {
+                return false;
+            }
+            let ConfigValue::Object(record) = &nominal.value else {
+                return false;
+            };
+            fields.iter().all(|field| {
+                let Some(value) = record.get(&field.field) else {
+                    return false;
+                };
+                bindings.insert(field.local.clone(), value.clone());
+                true
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EvalResult {
     pub globals: HashMap<String, ConfigValue>,
-    pub sections: HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
+    pub structs: HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
     pub warnings: Vec<String>,
     pub(crate) interactive_value: Option<ConfigValue>,
 }
@@ -107,6 +485,9 @@ pub(crate) struct PendingPromise {
 
 #[derive(Debug)]
 enum EvalErr {
+    Return(ConfigValue),
+    Break,
+    Continue,
     Fatal {
         message: String,
         span: Span,
@@ -120,10 +501,6 @@ enum EvalErr {
     ImportRef {
         alias: String,
         symbol: String,
-    },
-    NotScalar {
-        name: String,
-        span: Span,
     },
     TypeMismatch {
         expected: &'static str,
@@ -165,11 +542,11 @@ impl EvalErr {
             EvalErr::Fatal { span, .. }
             | EvalErr::CyclicRef { span, .. }
             | EvalErr::DivisionByZero(span)
-            | EvalErr::NotScalar { span, .. }
             | EvalErr::PathNotFound { span, .. } => span.line == 0,
             EvalErr::TypeMismatch { .. } | EvalErr::MaxCallDepth { .. } | EvalErr::Host { .. } => {
                 true
             }
+            EvalErr::Return(_) | EvalErr::Break | EvalErr::Continue => false,
             // Caught by the `??` fallback, and downgraded to a warning by
             // `push_eval_error`; both must keep seeing the original variant.
             EvalErr::ImportRef { .. } => false,
@@ -188,10 +565,6 @@ impl EvalErr {
                 span: span.clone(),
             },
             EvalErr::DivisionByZero(_) => EvalErr::DivisionByZero(span.clone()),
-            EvalErr::NotScalar { name, .. } => EvalErr::NotScalar {
-                name,
-                span: span.clone(),
-            },
             EvalErr::PathNotFound { path, .. } => EvalErr::PathNotFound {
                 path,
                 span: span.clone(),
@@ -210,6 +583,14 @@ impl EvalErr {
 
     fn into_kl_error(self) -> SparError {
         match self {
+            EvalErr::Return(_) => SparError::EvalError {
+                message: "internal evaluator error: return escaped its function".into(),
+                span: Span::dummy(),
+            },
+            EvalErr::Break | EvalErr::Continue => SparError::EvalError {
+                message: "internal evaluator error: loop control escaped its loop".into(),
+                span: Span::dummy(),
+            },
             EvalErr::Fatal { message, span } => SparError::EvalError { message, span },
             EvalErr::CyclicRef { name, span } => SparError::EvalError {
                 message: format!(
@@ -232,10 +613,6 @@ impl EvalErr {
                      without loading the imported file — handled by the CLI"
                 ),
                 span: Span::dummy(),
-            },
-            EvalErr::NotScalar { name, span } => SparError::EvalError {
-                message: format!("'{}' is a nested section, not a scalar value", name),
-                span,
             },
             EvalErr::PathNotFound { path, span } => SparError::EvalError {
                 message: format!("undefined path: `{path}` does not refer to any known field"),
@@ -263,10 +640,10 @@ type EvalResult_ = Result<ConfigValue, EvalErr>;
 
 // ── Evaluator ─────────────────────────────────────────────────────────────────
 
-/// Tracks the fields of the top-level section currently being built, keyed
+/// Tracks the fields of the top-level struct currently being built, keyed
 /// by full absolute path, as they're computed — so a reference to an
 /// already-computed sibling (via its own name, or via `self::`) can be
-/// resolved without re-entering `eval_section_by_path` for a section that's
+/// resolved without re-entering `eval_struct_by_path` for a struct that's
 /// already mid-evaluation (which would trip its cyclic-reference guard).
 struct SelfFrame {
     top_name: String,
@@ -279,16 +656,22 @@ struct ImportedProgram {
     symbols: SymbolTable,
     imports: HashMap<String, ImportedProgram>,
     base_dir: std::path::PathBuf,
+    identity: std::path::PathBuf,
 }
 
 pub struct Evaluator {
     program: Program,
+    module_identity: std::path::PathBuf,
     symbols: SymbolTable,
     call_depth: usize,
+    shell_result_depth: usize,
     global_cache: HashMap<String, ConfigValue>,
-    section_cache: HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
+    deferred_globals: HashSet<String>,
+    struct_cache: HashMap<Vec<String>, indexmap::IndexMap<String, ConfigValue>>,
     evaluating: HashSet<String>,
-    evaluating_sects: HashSet<Vec<String>>,
+    evaluating_structs: HashSet<Vec<String>>,
+    /// Fields the current designated constructor may add to its partial `self`.
+    constructor_fields: Option<HashSet<String>>,
     self_stack: Vec<SelfFrame>,
     errors: Vec<SparError>,
     warnings: Vec<String>,
@@ -299,6 +682,399 @@ pub struct Evaluator {
     effect_ledger: Option<crate::session::EffectLedger>,
     next_promise_id: u64,
     pending_promises: Vec<PendingPromise>,
+}
+
+fn pipe_stage_needs_runtime(stage: &Expr, symbols: &SymbolTable) -> bool {
+    match stage {
+        Expr::Grouped(_, _) | Expr::Closure { .. } => true,
+        Expr::NamespaceRef(reference) if reference.segments.len() == 1 => {
+            matches!(
+                symbols.globals.get(&reference.segments[0]),
+                Some(crate::resolver::GlobalEntry::Var {
+                    ty: SparType::Function { .. },
+                    ..
+                })
+            )
+        }
+        Expr::NamespaceRef(reference) => {
+            let name = reference.segments.join("::");
+            !symbols.imported_functions.contains_key(&name)
+                && !symbols.overloads.contains_key(&name)
+                && !matches!(reference.segments.as_slice(), [group, function]
+                    if symbols.function_groups.get(group)
+                        .is_some_and(|entry| entry.functions.contains_key(function)))
+        }
+        Expr::FnCall(call) => matches!(
+            symbols.globals.get(&call.name),
+            Some(crate::resolver::GlobalEntry::Var {
+                ty: SparType::Function { .. },
+                ..
+            })
+        ),
+        Expr::Call { name, .. } => matches!(
+            symbols.globals.get(name),
+            Some(crate::resolver::GlobalEntry::Var {
+                ty: SparType::Function { .. },
+                ..
+            })
+        ),
+        _ => true,
+    }
+}
+
+fn called_function_has_runtime_pipe(
+    name: &str,
+    program: &Program,
+    symbols: &SymbolTable,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    if !symbols.functions.contains_key(name) || !visiting.insert(name.to_string()) {
+        return false;
+    }
+    let needs_runtime = program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TopLevelItem::Function(function) if function.name == name => Some(function),
+            _ => None,
+        })
+        .is_some_and(|function| {
+            function.params.iter().any(|param| {
+                param
+                    .default
+                    .as_ref()
+                    .is_some_and(|value| expr_has_runtime_pipe(value, program, symbols, visiting))
+            }) || statements_have_runtime_pipe(&function.body.stmts, program, symbols, visiting)
+        });
+    visiting.remove(name);
+    needs_runtime
+}
+
+fn struct_default_has_runtime_pipe(
+    name: &str,
+    program: &Program,
+    symbols: &SymbolTable,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    let key = format!("struct:{name}");
+    if !visiting.insert(key.clone()) {
+        return false;
+    }
+    let needs_runtime = program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TopLevelItem::Struct(declaration) if declaration.name == name => Some(declaration),
+            _ => None,
+        })
+        .is_some_and(|declaration| {
+            object_has_runtime_pipe(&declaration.items, program, symbols, visiting)
+        });
+    visiting.remove(&key);
+    needs_runtime
+}
+
+fn statements_have_runtime_pipe(
+    statements: &[Statement],
+    program: &Program,
+    symbols: &SymbolTable,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    statements.iter().any(|statement| match statement {
+        Statement::LocalVar(local) => {
+            expr_has_runtime_pipe(&local.value, program, symbols, visiting)
+        }
+        Statement::TupleBinding { value, .. }
+        | Statement::Assignment { value, .. }
+        | Statement::FieldAssignment { value, .. }
+        | Statement::Expression(value, _)
+        | Statement::Return(ReturnValue::Expr(value), _) => {
+            expr_has_runtime_pipe(value, program, symbols, visiting)
+        }
+        Statement::If(branch) => {
+            expr_has_runtime_pipe(&branch.condition, program, symbols, visiting)
+                || statements_have_runtime_pipe(&branch.then_stmts, program, symbols, visiting)
+                || statements_have_runtime_pipe(&branch.else_stmts, program, symbols, visiting)
+        }
+        Statement::For(loop_) => {
+            expr_has_runtime_pipe(&loop_.iterable, program, symbols, visiting)
+                || statements_have_runtime_pipe(&loop_.body, program, symbols, visiting)
+        }
+        Statement::While(loop_) => {
+            loop_.condition.as_ref().is_some_and(|condition| {
+                expr_has_runtime_pipe(condition, program, symbols, visiting)
+            }) || statements_have_runtime_pipe(&loop_.body, program, symbols, visiting)
+        }
+        Statement::Try(block) => {
+            statements_have_runtime_pipe(&block.body, program, symbols, visiting)
+                || statements_have_runtime_pipe(&block.handler, program, symbols, visiting)
+        }
+        Statement::Return(ReturnValue::Void, _) | Statement::Break(_) | Statement::Continue(_) => {
+            false
+        }
+    })
+}
+
+fn object_has_runtime_pipe(
+    items: &[ObjectItem],
+    program: &Program,
+    symbols: &SymbolTable,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    items.iter().any(|item| match item {
+        ObjectItem::Field(field) => match &field.value {
+            Some(FieldValue::Expr(value)) => {
+                expr_has_runtime_pipe(value, program, symbols, visiting)
+            }
+            Some(FieldValue::Object(nested)) => {
+                object_has_runtime_pipe(nested, program, symbols, visiting)
+            }
+            None => false,
+        },
+        ObjectItem::Spread(spread) => {
+            expr_has_runtime_pipe(&spread.expr, program, symbols, visiting)
+        }
+        ObjectItem::MapEntry { key, value, .. } => {
+            expr_has_runtime_pipe(key, program, symbols, visiting)
+                || expr_has_runtime_pipe(value, program, symbols, visiting)
+        }
+    })
+}
+
+fn expr_has_runtime_pipe(
+    expr: &Expr,
+    program: &Program,
+    symbols: &SymbolTable,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::StructuredPipe { input, stage, .. } => {
+            pipe_stage_needs_runtime(stage, symbols)
+                || expr_has_runtime_pipe(input, program, symbols, visiting)
+                || expr_has_runtime_pipe(stage, program, symbols, visiting)
+        }
+        Expr::Grouped(inner, _)
+        | Expr::TupleField { base: inner, .. }
+        | Expr::Unary { operand: inner, .. }
+        | Expr::Await { value: inner, .. }
+        | Expr::Cast { value: inner, .. }
+        | Expr::FieldAccess { base: inner, .. } => {
+            expr_has_runtime_pipe(inner, program, symbols, visiting)
+        }
+        Expr::BinaryOp(operation) => {
+            expr_has_runtime_pipe(&operation.lhs, program, symbols, visiting)
+                || expr_has_runtime_pipe(&operation.rhs, program, symbols, visiting)
+        }
+        Expr::List(items, _) | Expr::Tuple(items, _) => items
+            .iter()
+            .any(|item| expr_has_runtime_pipe(item, program, symbols, visiting)),
+        Expr::FnCall(call) => {
+            called_function_has_runtime_pipe(&call.name, program, symbols, visiting)
+                || struct_default_has_runtime_pipe(&call.name, program, symbols, visiting)
+                || call.args.iter().any(|argument| {
+                    expr_has_runtime_pipe(&argument.value, program, symbols, visiting)
+                })
+        }
+        Expr::Call { name, args, .. } => {
+            called_function_has_runtime_pipe(name, program, symbols, visiting)
+                || struct_default_has_runtime_pipe(name, program, symbols, visiting)
+                || args.iter().any(|argument| {
+                    expr_has_runtime_pipe(&argument.value, program, symbols, visiting)
+                })
+        }
+        Expr::MethodCall { .. } => {
+            // Method dispatch is implemented by the compiled runtime. A
+            // method in a global initializer must be deferred there too.
+            true
+        }
+        Expr::Index { source, index, .. } => {
+            expr_has_runtime_pipe(source, program, symbols, visiting)
+                || expr_has_runtime_pipe(index, program, symbols, visiting)
+        }
+        Expr::Comprehension { source, body, .. } => {
+            expr_has_runtime_pipe(source, program, symbols, visiting)
+                || expr_has_runtime_pipe(body, program, symbols, visiting)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_has_runtime_pipe(scrutinee, program, symbols, visiting)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(|guard| {
+                        expr_has_runtime_pipe(guard, program, symbols, visiting)
+                    }) || expr_has_runtime_pipe(&arm.body, program, symbols, visiting)
+                })
+        }
+        Expr::Object(items, _) => object_has_runtime_pipe(items, program, symbols, visiting),
+        Expr::String(string) => string.parts.iter().any(|part| match part {
+            StringPart::Expr(value) => expr_has_runtime_pipe(value, program, symbols, visiting),
+            StringPart::Literal(_) => false,
+        }),
+        Expr::Scope {
+            statements, tail, ..
+        } => {
+            statements_have_runtime_pipe(statements, program, symbols, visiting)
+                || tail
+                    .as_ref()
+                    .is_some_and(|value| expr_has_runtime_pipe(value, program, symbols, visiting))
+        }
+        Expr::Literal(_)
+        | Expr::NamespaceRef(_)
+        | Expr::Closure { .. }
+        | Expr::Shell(_)
+        | Expr::ExecShell(_)
+        | Expr::CommandSubstitution(_) => false,
+    }
+}
+
+/// Globals requiring compiled values, followed by globals that read them.
+/// Once runtime initialization starts, subsequent globals also run there so
+/// their observable effects stay in declaration order.
+pub(crate) fn runtime_initializer_order(program: &Program, symbols: &SymbolTable) -> Vec<String> {
+    let evaluator = Evaluator::new(symbols.clone(), program.clone());
+    let graph = evaluator.build_dep_graph();
+    let mut deferred: HashSet<DeclId> = program
+        .items
+        .iter()
+        .filter_map(|item| {
+            let TopLevelItem::Var(declaration) = item else {
+                return None;
+            };
+            let callable = matches!(
+                symbols.globals.get(&declaration.name),
+                Some(crate::resolver::GlobalEntry::Var {
+                    ty: SparType::Function { .. },
+                    ..
+                })
+            );
+            (callable
+                || declaration.value.as_ref().is_some_and(|value| {
+                    expr_has_runtime_pipe(value, program, symbols, &mut HashSet::new())
+                }))
+            .then(|| DeclId::Global(declaration.name.clone()))
+        })
+        .collect();
+    loop {
+        let before = deferred.len();
+        let first_runtime = program.items.iter().position(|item| {
+            matches!(item, TopLevelItem::Var(declaration)
+                if deferred.contains(&DeclId::Global(declaration.name.clone())))
+        });
+        if let Some(first_runtime) = first_runtime {
+            for item in program.items.iter().skip(first_runtime) {
+                if let TopLevelItem::Var(declaration) = item {
+                    if declaration.is_const {
+                        continue;
+                    }
+                    deferred.insert(DeclId::Global(declaration.name.clone()));
+                }
+            }
+        }
+        for (name, dependencies) in &graph {
+            if dependencies
+                .iter()
+                .any(|dependency| deferred.contains(dependency))
+            {
+                deferred.insert(name.clone());
+            }
+        }
+        if before == deferred.len() {
+            break;
+        }
+    }
+    let mut pending: Vec<String> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TopLevelItem::Var(declaration)
+                if deferred.contains(&DeclId::Global(declaration.name.clone())) =>
+            {
+                Some(declaration.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(pending.len());
+    let mut completed = HashSet::new();
+    while !pending.is_empty() {
+        let Some(index) = pending.iter().position(|name| {
+            graph
+                .get(&DeclId::Global(name.clone()))
+                .is_none_or(|dependencies| {
+                    dependencies.iter().all(|dependency| {
+                        !matches!(dependency, DeclId::Global(_))
+                            || !deferred.contains(dependency)
+                            || completed.contains(dependency)
+                    })
+                })
+        }) else {
+            // Cycles are reported by the compiler's dependency check.
+            break;
+        };
+        let name = pending.remove(index);
+        completed.insert(DeclId::Global(name.clone()));
+        ordered.push(name);
+    }
+    ordered
+}
+
+pub(crate) fn validate_runtime_initializer_forward_reads(
+    program: &Program,
+    symbols: &SymbolTable,
+    order: &[String],
+) -> Result<(), SparError> {
+    let positions: HashMap<_, _> = program
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            TopLevelItem::Var(declaration) => Some((declaration.name.as_str(), index)),
+            _ => None,
+        })
+        .collect();
+    let graph = Evaluator::dependency_graph(program, symbols);
+    for name in order {
+        let Some(&position) = positions.get(name.as_str()) else {
+            continue;
+        };
+        let Some(dependencies) = graph.get(&DeclId::Global(name.clone())) else {
+            continue;
+        };
+        for dependency in dependencies {
+            let DeclId::Global(target) = dependency else {
+                continue;
+            };
+            if positions
+                .get(target.as_str())
+                .is_some_and(|&index| index > position)
+                && matches!(
+                    symbols.globals.get(target),
+                    Some(crate::resolver::GlobalEntry::Var {
+                        ty: SparType::Function { .. },
+                        ..
+                    })
+                )
+            {
+                let span = program
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        TopLevelItem::Var(declaration) if declaration.name == *name => {
+                            Some(declaration.span.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(Span::dummy);
+                return Err(SparError::EvalError {
+                    message: format!(
+                        "global '{target}' is unavailable while initializing '{name}'; declare the callable first"
+                    ),
+                    span,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_imported_programs(
@@ -319,6 +1095,7 @@ fn build_imported_programs(
             load_imported_program(
                 &import.resolved_path,
                 import.locator.as_ref(),
+                &import.module_root,
                 &mut visiting,
                 &mut cache,
                 hosts,
@@ -332,6 +1109,7 @@ fn build_imported_programs(
 fn load_imported_program(
     path: &std::path::Path,
     locator: Option<&crate::package::ModuleLocator>,
+    module_root: &std::path::Path,
     visiting: &mut Vec<std::path::PathBuf>,
     cache: &mut HashMap<std::path::PathBuf, ImportedProgram>,
     hosts: &crate::host::HostRegistry,
@@ -356,15 +1134,16 @@ fn load_imported_program(
         }]);
     }
 
-    let source = std::fs::read_to_string(path).map_err(|error| {
+    let source = crate::stdlib::read_module_source(path).map_err(|error| {
         vec![SparError::ResolveError {
             message: format!("cannot read import file '{}': {error}", path.display()),
             hint: None,
             span: Span::dummy(),
         }]
     })?;
+    let file_id = crate::source_map::register(&path.display().to_string(), &source);
     let tokens = crate::lexer::Lexer::new(&source)
-        .tokenize()
+        .tokenize_file(file_id)
         .map_err(|error| {
             vec![SparError::ResolveError {
                 message: format!("import file '{}' has a lex error: {error}", path.display()),
@@ -391,13 +1170,16 @@ fn load_imported_program(
     // imported modules that mention them resolve on their own.
     crate::compiler::inject_exec_result_type(&mut program);
     let base_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let mut expand_loader = crate::loader::ImportLoader::new(base_dir);
-    let mut import_loader = crate::loader::ImportLoader::new(base_dir);
+    let mut expand_loader =
+        crate::loader::ImportLoader::new(base_dir).with_module_root(module_root);
+    let mut import_loader =
+        crate::loader::ImportLoader::new(base_dir).with_module_root(module_root);
     if let Some(locator) = locator {
         expand_loader = expand_loader.with_locator(locator.clone());
         import_loader = import_loader.with_locator(locator.clone());
     }
     crate::loader::expand_imports(&mut program, &mut expand_loader)?;
+    crate::compiler::expand_trait_defaults(&mut program);
     let loaded = crate::loader::collect_imports(&program, &mut import_loader)?;
 
     visiting.push(canonical.clone());
@@ -407,6 +1189,7 @@ fn load_imported_program(
             load_imported_program(
                 &import.resolved_path,
                 import.locator.as_ref(),
+                &import.module_root,
                 visiting,
                 cache,
                 hosts,
@@ -428,21 +1211,37 @@ fn load_imported_program(
         symbols,
         imports,
         base_dir: base_dir.to_path_buf(),
+        identity: canonical.clone(),
     };
     cache.insert(canonical, imported.clone());
     Ok(imported)
 }
 
 impl Evaluator {
+    fn named_value(&self, name: &str, kind: NominalKind, value: ConfigValue) -> ConfigValue {
+        ConfigValue::Nominal(Box::new(ConfigNominal {
+            identity: nominal_id(&self.program, &self.module_identity, name),
+            kind,
+            type_arguments: Vec::new(),
+            private_fields: private_fields_for(&self.program, name),
+            private_owner_file: private_owner_file_for(&self.program, name),
+            value,
+        }))
+    }
+
     pub fn new(symbols: SymbolTable, program: Program) -> Self {
         Evaluator {
             program,
+            module_identity: std::path::PathBuf::from("<source>"),
             symbols,
             call_depth: 0,
+            shell_result_depth: 0,
             global_cache: HashMap::new(),
-            section_cache: HashMap::new(),
+            deferred_globals: HashSet::new(),
+            struct_cache: HashMap::new(),
             evaluating: HashSet::new(),
-            evaluating_sects: HashSet::new(),
+            evaluating_structs: HashSet::new(),
+            constructor_fields: None,
             self_stack: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -456,6 +1255,11 @@ impl Evaluator {
             next_promise_id: 1,
             pending_promises: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_module_identity(mut self, identity: std::path::PathBuf) -> Self {
+        self.module_identity = identity;
+        self
     }
 
     /// Registers native functions this evaluator's `ns::fn(...)` calls may
@@ -478,6 +1282,11 @@ impl Evaluator {
 
     fn with_effect_ledger(mut self, effect_ledger: Option<crate::session::EffectLedger>) -> Self {
         self.effect_ledger = effect_ledger;
+        self
+    }
+
+    fn with_deferred_globals(mut self, names: HashSet<String>) -> Self {
+        self.deferred_globals = names;
         self
     }
 
@@ -548,19 +1357,22 @@ impl Evaluator {
     }
 
     /// Runtime context for the main program: starts from the host
-    /// environment and overlays the file's `@LoadEnv` dotenv values. A
-    /// variable already set in the host environment is never overridden.
-    fn runtime_context_for_program(
+    /// environment and overlays the file's `#![LoadEnv]` dotenv values. A
+    /// variable the dotenv file declares wins over the host environment;
+    /// the host environment only fills in keys the file doesn't mention.
+    pub(crate) fn runtime_context_for_program(
         program: &Program,
         base_dir: &std::path::Path,
     ) -> Result<crate::runtime::RuntimeContext, Vec<SparError>> {
         let mut context = crate::runtime::RuntimeContext::for_base_dir(base_dir);
+        if program.no_env {
+            context.replace_environment(std::iter::empty());
+        }
         if let Some(path) = &program.load_env {
-            let values = crate::dotenv::load(&base_dir.join(path)).map_err(|error| vec![error])?;
+            let values =
+                crate::dotenv::load_relative(base_dir, path).map_err(|error| vec![error])?;
             for (key, value) in values {
-                if std::env::var_os(&key).is_none() {
-                    context.env_set(key, value);
-                }
+                context.env_set(key, value);
             }
         }
         Ok(context)
@@ -595,22 +1407,34 @@ impl Evaluator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_for_runtime(
         program: &Program,
         symbols: &SymbolTable,
         loaded: &std::collections::HashMap<String, crate::loader::LoadedImport>,
         base_dir: &std::path::Path,
+        module_identity: &std::path::Path,
         hosts: crate::host::HostRegistry,
         natives: crate::runtime::NativeRegistry,
         effect_ledger: Option<crate::session::EffectLedger>,
+        initial_globals: Option<&HashMap<String, ConfigValue>>,
     ) -> Result<(EvalResult, Vec<PendingPromise>), Vec<SparError>> {
         let imported = build_imported_programs(loaded, base_dir, &hosts, &natives)?;
         let mut evaluator = Evaluator::new(symbols.clone(), program.clone())
+            .with_module_identity(module_identity.to_path_buf())
             .with_hosts(hosts)
             .with_natives(natives)
             .with_runtime_context(Self::runtime_context_for_program(program, base_dir)?)
-            .with_effect_ledger(effect_ledger);
+            .with_effect_ledger(effect_ledger)
+            .with_deferred_globals(
+                runtime_initializer_order(program, symbols)
+                    .into_iter()
+                    .collect(),
+            );
         evaluator.imported_programs = imported;
+        if let Some(initial_globals) = initial_globals {
+            evaluator.global_cache.extend(initial_globals.clone());
+        }
         match evaluator.run() {
             Ok(result) => Ok((result, evaluator.pending_promises)),
             Err(first_error) => {
@@ -638,7 +1462,7 @@ impl Evaluator {
     }
 
     /// Evaluate a single expression against an already-computed evaluation
-    /// result (globals + sections) — used by `task_lowering` to resolve
+    /// result (globals + structs) — used by `task_lowering` to resolve
     /// ordinary Spar values referenced from task metadata and shell
     /// interpolation, and by the `spar` binary at task-run time to
     /// evaluate a `TemplatePart::Expr` (a `${...}` interpolation that
@@ -667,7 +1491,7 @@ impl Evaluator {
     }
 
     /// Like `eval_standalone`, but overlays `environment` (a task's
-    /// `@LoadEnv` values and `env:` entries) on the host environment the
+    /// `#![LoadEnv]` values and `env:` entries) on the host environment the
     /// evaluator's runtime context starts with, so `std/env` functions and
     /// `$NAME` expansion see the same variables the task's commands do.
     pub fn eval_standalone_with_environment(
@@ -695,12 +1519,15 @@ impl Evaluator {
     ) -> Result<(ConfigValue, Option<i32>), SparError> {
         let mut ev = Evaluator::new(symbols.clone(), program.clone());
         ev.global_cache = result.globals.clone();
-        ev.section_cache = result.sections.clone();
+        ev.struct_cache = result.structs.clone();
+        if program.no_env {
+            ev.runtime_context.replace_environment(std::iter::empty());
+        }
         for (key, value) in environment {
             ev.runtime_context.env_set(key.clone(), value.clone());
         }
         let value = ev
-            .eval_expr(expr, local_scope)
+            .eval_expr(expr, &mut local_scope.clone())
             .map_err(EvalErr::into_kl_error)?;
         Ok((value, ev.runtime_context.requested_exit()))
     }
@@ -711,7 +1538,7 @@ impl Evaluator {
             let names: Vec<_> = cycle
                 .iter()
                 .map(|d| match d {
-                    DeclId::Global(n) | DeclId::Section(n) => n.clone(),
+                    DeclId::Global(n) | DeclId::Struct(n) => n.clone(),
                 })
                 .collect();
             SparError::EvalError {
@@ -725,9 +1552,7 @@ impl Evaluator {
                 DeclId::Global(name) => {
                     self.eval_global(name);
                 }
-                DeclId::Section(name) => {
-                    self.eval_section_by_top_name(name);
-                }
+                DeclId::Struct(_) => {}
             }
         }
 
@@ -746,7 +1571,7 @@ impl Evaluator {
             for statement in &statements {
                 match statement {
                     Statement::Expression(expression, _) => {
-                        match self.eval_expr(expression, &module_scope) {
+                        match self.eval_expr(expression, &mut module_scope) {
                             Ok(value) => interactive_value = Some(value),
                             Err(error) => {
                                 self.push_eval_error(error);
@@ -770,7 +1595,7 @@ impl Evaluator {
         if self.errors.is_empty() {
             Ok(EvalResult {
                 globals: self.global_cache.clone(),
-                sections: self.section_cache.clone(),
+                structs: self.struct_cache.clone(),
                 warnings: self.warnings.clone(),
                 interactive_value,
             })
@@ -797,7 +1622,7 @@ impl Evaluator {
                 span: Span::dummy(),
             })?;
         let mut local_scope = HashMap::new();
-        self.eval_func_stmts(&func_decl.body.stmts.clone(), &mut local_scope)
+        self.eval_declared_function_body(&func_decl, &mut local_scope)
             .map(|flow| flow.into_return().unwrap_or(ConfigValue::Int(0)))
             .map_err(EvalErr::into_kl_error)
     }
@@ -869,6 +1694,45 @@ impl Evaluator {
 // ── Dependency graph ──────────────────────────────────────────────────────────
 
 impl Evaluator {
+    pub(crate) fn dependency_graph(
+        program: &Program,
+        symbols: &SymbolTable,
+    ) -> crate::depgraph::DepGraph {
+        Self::new(symbols.clone(), program.clone()).build_dep_graph()
+    }
+
+    pub(crate) fn check_dependency_cycles(
+        program: &Program,
+        symbols: &SymbolTable,
+    ) -> Result<(), SparError> {
+        let graph = Self::dependency_graph(program, symbols);
+        crate::depgraph::topological_sort(&graph)
+            .map(|_| ())
+            .map_err(|cycle| {
+                let mut names: Vec<_> = cycle
+                    .into_iter()
+                    .map(|id| match id {
+                        DeclId::Global(name) | DeclId::Struct(name) => name,
+                    })
+                    .collect();
+                names.sort();
+                let span = program
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        TopLevelItem::Var(declaration) if names.contains(&declaration.name) => {
+                            Some(declaration.span.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(Span::dummy);
+                SparError::EvalError {
+                    message: format!("cyclic dependency detected: {}", names.join(", ")),
+                    span,
+                }
+            })
+    }
+
     fn build_dep_graph(&self) -> crate::depgraph::DepGraph {
         use crate::depgraph::DepGraph;
         let mut graph: DepGraph = HashMap::new();
@@ -883,17 +1747,17 @@ impl Evaluator {
                     }
                     graph.insert(node, deps);
                 }
-                TopLevelItem::Section(s) => {
-                    let top_name = s.path[0].clone();
-                    let node = DeclId::Section(top_name.clone());
+                TopLevelItem::Struct(s) => {
+                    let top_name = s.name.clone();
+                    let node = DeclId::Struct(top_name.clone());
                     let mut deps = HashSet::new();
                     self.collect_items_deps(&s.items, &mut deps);
-                    // A section referencing its own name is not a real
-                    // cross-decl dependency — intra-section ordering is
+                    // A struct referencing its own name is not a real
+                    // cross-decl dependency — intra-struct ordering is
                     // handled during evaluation itself (see Task 2/4),
                     // and topological_sort treats any self-loop as an
                     // unresolvable cycle.
-                    deps.remove(&DeclId::Section(top_name));
+                    deps.remove(&DeclId::Struct(top_name));
                     graph.entry(node).or_default().extend(deps);
                 }
                 TopLevelItem::Dynamic(d) => {
@@ -906,20 +1770,24 @@ impl Evaluator {
         graph
     }
 
-    /// Recurses into `FieldValue::Nested` at any depth — a spread or expr
+    /// Recurses into `FieldValue::Object` at any depth — a spread or expr
     /// reference nested inside a field's own `{ ... }` body (not just a
-    /// section's own top-level items) still needs a dependency edge, same
+    /// struct's own top-level items) still needs a dependency edge, same
     /// as a top-level one.
-    fn collect_items_deps(&self, items: &[SectionItem], deps: &mut HashSet<DeclId>) {
+    fn collect_items_deps(&self, items: &[ObjectItem], deps: &mut HashSet<DeclId>) {
         for item in items {
             match item {
-                SectionItem::Field(f) => match &f.value {
+                ObjectItem::Field(f) => match &f.value {
                     Some(FieldValue::Expr(e)) => self.collect_expr_deps(e, deps),
-                    Some(FieldValue::Nested(sub)) => self.collect_items_deps(sub, deps),
+                    Some(FieldValue::Object(sub)) => self.collect_items_deps(sub, deps),
                     None => {}
                 },
-                SectionItem::Spread(sp) => {
+                ObjectItem::Spread(sp) => {
                     self.collect_expr_deps(&sp.expr, deps);
+                }
+                ObjectItem::MapEntry { key, value, .. } => {
+                    self.collect_expr_deps(key, deps);
+                    self.collect_expr_deps(value, deps);
                 }
             }
         }
@@ -927,34 +1795,46 @@ impl Evaluator {
 
     fn collect_expr_deps(&self, expr: &Expr, deps: &mut HashSet<DeclId>) {
         match expr {
-            Expr::Object(items, _) => self.collect_items_deps(items, deps),
-            Expr::Closure { body, .. } => match body {
-                ClosureBody::Expr(value) => self.collect_expr_deps(value, deps),
-                ClosureBody::Block(body) => {
-                    for stmt in &body.stmts {
-                        match stmt {
-                            Statement::LocalVar(local) => {
-                                self.collect_expr_deps(&local.value, deps)
-                            }
-                            Statement::Assignment { value, .. }
-                            | Statement::FieldAssignment { value, .. }
-                            | Statement::Expression(value, _) => {
-                                self.collect_expr_deps(value, deps)
-                            }
-                            Statement::Return(ReturnValue::Expr(value), _) => {
-                                self.collect_expr_deps(value, deps)
-                            }
-                            _ => {}
+            Expr::Scope {
+                statements, tail, ..
+            } => {
+                for statement in statements {
+                    match statement {
+                        Statement::LocalVar(local) => self.collect_expr_deps(&local.value, deps),
+                        Statement::TupleBinding { value, .. }
+                        | Statement::Assignment { value, .. }
+                        | Statement::FieldAssignment { value, .. }
+                        | Statement::Expression(value, _)
+                        | Statement::Return(ReturnValue::Expr(value), _) => {
+                            self.collect_expr_deps(value, deps)
                         }
+                        _ => {}
                     }
                 }
-            },
+                if let Some(tail) = tail {
+                    self.collect_expr_deps(tail, deps);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_expr_deps(scrutinee, deps);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.collect_expr_deps(guard, deps);
+                    }
+                    self.collect_expr_deps(&arm.body, deps);
+                }
+            }
+            Expr::Object(items, _) => self.collect_items_deps(items, deps),
+            // A closure body runs when invoked, not while the global is initialized.
+            Expr::Closure { .. } => {}
             Expr::NamespaceRef(nr) => {
                 if let Some(top) = nr.segments.first() {
                     if self.symbols.globals.contains_key(top.as_str()) {
                         deps.insert(DeclId::Global(top.clone()));
-                    } else if self.symbols.sections.keys().any(|k| k.first() == Some(top)) {
-                        deps.insert(DeclId::Section(top.clone()));
+                    } else if self.symbols.structs.keys().any(|k| k.first() == Some(top)) {
+                        deps.insert(DeclId::Struct(top.clone()));
                     }
                 }
             }
@@ -971,20 +1851,24 @@ impl Evaluator {
                 self.collect_expr_deps(&b.rhs, deps);
             }
             Expr::Unary { operand, .. } => self.collect_expr_deps(operand, deps),
-            Expr::Await { value, .. } => self.collect_expr_deps(value, deps),
+            Expr::Await { value, .. } | Expr::Cast { value, .. } => {
+                self.collect_expr_deps(value, deps)
+            }
             Expr::Comprehension { source, body, .. } => {
                 self.collect_expr_deps(source, deps);
                 self.collect_expr_deps(body, deps);
             }
-            Expr::List(items, _) => {
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 for item in items {
                     self.collect_expr_deps(item, deps);
                 }
             }
-            Expr::Grouped(inner, _) => self.collect_expr_deps(inner, deps),
+            Expr::Grouped(inner, _) | Expr::TupleField { base: inner, .. } => {
+                self.collect_expr_deps(inner, deps)
+            }
             Expr::FnCall(fc) => {
                 for arg in &fc.args {
-                    self.collect_expr_deps(arg, deps);
+                    self.collect_expr_deps(&arg.value, deps);
                 }
             }
             Expr::String(s) => {
@@ -1001,7 +1885,7 @@ impl Evaluator {
             Expr::MethodCall { receiver, args, .. } => {
                 self.collect_expr_deps(receiver, deps);
                 for argument in args {
-                    self.collect_expr_deps(argument, deps);
+                    self.collect_expr_deps(&argument.value, deps);
                 }
             }
             Expr::StructuredPipe { input, stage, .. } => {
@@ -1047,6 +1931,9 @@ impl Evaluator {
     }
 
     fn eval_global(&mut self, name: &str) -> Option<ConfigValue> {
+        if self.deferred_globals.contains(name) {
+            return None;
+        }
         if let Some(cached) = self.global_cache.get(name) {
             return Some(cached.clone());
         }
@@ -1061,20 +1948,73 @@ impl Evaluator {
             return None;
         }
 
-        let value_expr = self.program.items.iter().find_map(|item| match item {
-            TopLevelItem::Var(d) if d.name == name => d.value.clone(),
-            TopLevelItem::Dynamic(d) if d.name == name => d.value.clone(),
-            _ => None,
-        });
+        let (expr, declared_type, is_const) =
+            self.program.items.iter().find_map(|item| match item {
+                TopLevelItem::Var(d) if d.name == name => d.value.clone().map(|expr| {
+                    let ty = self
+                        .symbols
+                        .globals
+                        .get(name)
+                        .and_then(|entry| match entry {
+                            crate::resolver::GlobalEntry::Var { ty, .. } => Some(ty.clone()),
+                            crate::resolver::GlobalEntry::Dynamic { .. } => None,
+                        });
+                    (expr, ty, d.is_const)
+                }),
+                TopLevelItem::Dynamic(d) if d.name == name => {
+                    d.value.clone().map(|expr| (expr, None, false))
+                }
+                _ => None,
+            })?;
 
-        let expr = value_expr?;
+        // Callable globals are initialized by the compiled runtime. ConfigValue
+        // cannot represent captures, functions, or other runtime-only values.
+        if matches!(declared_type, Some(SparType::Function { .. })) {
+            return None;
+        }
 
         self.evaluating.insert(name.to_string());
-        let result = self.eval_expr(&expr, &HashMap::new());
+        let result = if is_const {
+            self.symbols
+                .constants
+                .get(name)
+                .cloned()
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: format!("compiled constant '{name}' is unavailable"),
+                    span: expr.span().cloned().unwrap_or_else(Span::dummy),
+                })
+        } else {
+            self.eval_expr(&expr, &mut HashMap::new())
+        };
         self.evaluating.remove(name);
 
         match result {
             Ok(val) => {
+                let val = match (declared_type, val) {
+                    (Some(SparType::UInt), ConfigValue::Int(value)) if value >= 0 => {
+                        ConfigValue::UInt(value as u64)
+                    }
+                    (Some(SparType::Fixed(kind)), ConfigValue::Int(value)) if kind.is_integer() => {
+                        match crate::numeric::FixedValue::from_integer(kind, i128::from(value)) {
+                            Some(value) => ConfigValue::Fixed(value),
+                            None => {
+                                self.errors.push(SparError::EvalError {
+                                    message: format!(
+                                        "integer literal is out of range for {}",
+                                        kind.name()
+                                    ),
+                                    span: Span::dummy(),
+                                });
+                                return None;
+                            }
+                        }
+                    }
+                    (
+                        Some(SparType::Fixed(crate::numeric::FixedKind::F32)),
+                        ConfigValue::Float(value),
+                    ) => ConfigValue::Fixed(crate::numeric::FixedValue::from_float(value)),
+                    (_, val) => val,
+                };
                 self.global_cache.insert(name.to_string(), val.clone());
                 Some(val)
             }
@@ -1086,41 +2026,21 @@ impl Evaluator {
     }
 }
 
-// ── Section evaluation ────────────────────────────────────────────────────────
+// ── Struct evaluation ─────────────────────────────────────────────────────────
 
 impl Evaluator {
-    fn eval_section_by_top_name(&mut self, top_name: &str) {
-        // Collect all section paths with this top name first (avoid borrow conflicts)
-        let paths: Vec<Vec<String>> = self
-            .program
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let TopLevelItem::Section(s) = item {
-                    if s.path.first().map(|s| s.as_str()) == Some(top_name) {
-                        return Some(s.path.clone());
-                    }
-                }
-                None
-            })
-            .collect();
-        for path in paths {
-            self.eval_section_by_path(&path);
-        }
-    }
-
-    fn eval_section_by_path(
+    fn eval_struct_by_path(
         &mut self,
         path: &[String],
     ) -> Option<indexmap::IndexMap<String, ConfigValue>> {
         let path_vec = path.to_vec();
-        if let Some(cached) = self.section_cache.get(&path_vec) {
+        if let Some(cached) = self.struct_cache.get(&path_vec) {
             return Some(cached.clone());
         }
-        if self.evaluating_sects.contains(&path_vec) {
+        if self.evaluating_structs.contains(&path_vec) {
             self.errors.push(SparError::EvalError {
                 message: format!(
-                    "cyclic section reference: `[{}]` spreads into itself",
+                    "cyclic struct reference: `{}` spreads into itself",
                     path_vec.join(".")
                 ),
                 span: Span::dummy(),
@@ -1129,8 +2049,8 @@ impl Evaluator {
         }
 
         let decl = self.program.items.iter().find_map(|item| {
-            if let TopLevelItem::Section(d) = item {
-                if d.path == path_vec {
+            if let TopLevelItem::Struct(d) = item {
+                if path_vec.len() == 1 && d.name == path_vec[0] {
                     Some(d.clone())
                 } else {
                     None
@@ -1142,221 +2062,152 @@ impl Evaluator {
 
         let decl = decl?;
 
-        self.evaluating_sects.insert(path_vec.clone());
+        self.evaluating_structs.insert(path_vec.clone());
         self.self_stack.push(SelfFrame {
             top_name: path_vec[0].clone(),
             fields: HashMap::new(),
         });
-        let fields = self.eval_section_decl(&decl);
+        let fields = self.eval_struct_decl(&decl);
         self.self_stack.pop();
-        self.evaluating_sects.remove(&path_vec);
+        self.evaluating_structs.remove(&path_vec);
 
-        self.section_cache.insert(path_vec, fields.clone());
+        self.struct_cache.insert(path_vec, fields.clone());
         Some(fields)
     }
 
-    fn eval_section_decl(&mut self, decl: &SectionDecl) -> indexmap::IndexMap<String, ConfigValue> {
-        let path = decl.path.clone();
-        let mut items = decl.items.clone();
-        if let Some(binding) = &decl.type_binding {
-            if let Some((_, fields)) = self.type_fields_for_binding(&binding.ty) {
-                for field in fields {
-                    if field.default.is_some()
-                        && !items.iter().any(|item| {
-                            matches!(item, SectionItem::Field(existing) if existing.name == field.name)
-                        })
-                    {
-                        items.push(SectionItem::Field(FieldDecl {
-                            name: field.name,
-                            optional: field.optional,
-                            ty: None,
-                            value: field.default.map(FieldValue::Expr),
-                            end_line: field.span.line,
-                            span: field.span,
-                        }));
-                    }
-                }
-            }
-        }
-        self.eval_section_fields(&items, &path, &HashMap::new())
+    fn eval_struct_decl(&mut self, decl: &StructDecl) -> indexmap::IndexMap<String, ConfigValue> {
+        self.eval_struct_fields(
+            &decl.items,
+            std::slice::from_ref(&decl.name),
+            &mut HashMap::new(),
+        )
     }
 
-    fn type_fields_for_binding(
-        &self,
-        ty: &SparType,
-    ) -> Option<(String, Vec<crate::ast::TypeField>)> {
-        let (name, arguments) = match ty {
-            SparType::Named(name) => (name, None),
-            SparType::Applied { name, arguments } => (name, Some(arguments)),
-            _ => return None,
-        };
-        let entry = self.symbols.types.get(name)?;
-        let fields = match arguments {
-            Some(arguments) => {
-                let substitution: std::collections::HashMap<_, _> = entry
-                    .type_parameters
-                    .iter()
-                    .zip(arguments.iter())
-                    .map(|(parameter, argument)| (parameter.name.clone(), argument.clone()))
-                    .collect();
-                entry
-                    .fields
-                    .iter()
-                    .map(|field| crate::typechecker::substitute_type_field(field, &substitution))
-                    .collect()
-            }
-            None => entry.fields.clone(),
-        };
-        Some((crate::typechecker::display_type(ty), fields))
-    }
-
-    fn eval_section_fields(
+    fn eval_struct_fields(
         &mut self,
-        items: &[SectionItem],
+        items: &[ObjectItem],
         parent_path: &[String],
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> indexmap::IndexMap<String, ConfigValue> {
-        let mut result: indexmap::IndexMap<String, ConfigValue> = indexmap::IndexMap::new();
+        let mut result = indexmap::IndexMap::new();
 
         for item in items {
             match item {
-                SectionItem::Spread(spread) => {
-                    let target = self.eval_spread(&spread.expr, local_scope);
-                    if let Some(fields) = target {
-                        for (k, v) in fields {
-                            result.entry(k).or_insert(v);
+                ObjectItem::Spread(spread) => {
+                    if let Some(fields) = self.eval_spread(&spread.expr, local_scope) {
+                        for (name, value) in fields {
+                            result.entry(name).or_insert(value);
                         }
                     }
                 }
-
-                SectionItem::Field(field) => {
-                    match &field.value {
-                        Some(FieldValue::Expr(val_expr)) => {
-                            let val_expr = val_expr.clone();
-                            match self.eval_expr(&val_expr, local_scope) {
-                                Ok(ConfigValue::Section(map)) => {
-                                    // Section-returning function call — register at nested path
-                                    let nested_path =
-                                        [parent_path, std::slice::from_ref(&field.name)].concat();
-                                    if let Some(frame) = self.self_stack.last_mut() {
-                                        frame.fields.insert(
-                                            nested_path.clone(),
-                                            ConfigValue::Section(map.clone()),
-                                        );
-                                    }
-                                    self.section_cache.insert(nested_path, map);
-                                }
-                                Ok(val) => {
-                                    let field_path =
-                                        [parent_path, std::slice::from_ref(&field.name)].concat();
-                                    if let Some(frame) = self.self_stack.last_mut() {
-                                        frame.fields.insert(field_path, val.clone());
-                                    }
-                                    result.insert(field.name.clone(), val);
-                                }
-                                Err(e) => {
-                                    self.push_eval_error(e);
-                                }
-                            }
-                        }
-                        Some(FieldValue::Nested(sub_items)) => {
-                            let nested_path =
+                ObjectItem::Field(field) => {
+                    let Some(value) = &field.value else {
+                        continue;
+                    };
+                    let evaluated = match value {
+                        FieldValue::Expr(expression) => self.eval_expr(expression, local_scope),
+                        // The parser no longer produces this variant. Keep it only
+                        // for compiler-synthesized values until FieldValue itself is
+                        // collapsed to Expr in the AST cleanup.
+                        FieldValue::Object(items) => Ok(ConfigValue::Object(
+                            self.eval_object_items(items, local_scope),
+                        )),
+                    };
+                    match evaluated {
+                        Ok(value) => {
+                            let field_path =
                                 [parent_path, std::slice::from_ref(&field.name)].concat();
-                            let nested_map =
-                                self.eval_section_fields(sub_items, &nested_path, &HashMap::new());
                             if let Some(frame) = self.self_stack.last_mut() {
-                                frame.fields.insert(
-                                    nested_path.clone(),
-                                    ConfigValue::Section(nested_map.clone()),
-                                );
+                                frame.fields.insert(field_path, value.clone());
                             }
-                            self.section_cache.insert(nested_path, nested_map);
-                            // Do NOT insert into result — nested sections aren't scalar values
+                            result.insert(field.name.clone(), value);
                         }
-                        None => {}
+                        Err(error) => self.push_eval_error(error),
                     }
                 }
+                ObjectItem::MapEntry { .. } => {}
             }
         }
 
         result
     }
 
-    /// Moves the sections registered directly under `path` in `section_cache`
-    /// into `map` as `ConfigValue::Section` values (recursively), removing
-    /// them from the cache.
-    fn inline_nested_sections(
+    fn eval_object_items(
         &mut self,
-        path: &[String],
-        map: &mut indexmap::IndexMap<String, ConfigValue>,
-    ) {
-        let children: Vec<Vec<String>> = self
-            .section_cache
-            .keys()
-            .filter(|key| key.len() == path.len() + 1 && key.starts_with(path))
-            .cloned()
-            .collect();
-        for child_path in children {
-            let Some(mut child) = self.section_cache.remove(&child_path) else {
-                continue;
-            };
-            self.inline_nested_sections(&child_path, &mut child);
-            if let Some(name) = child_path.last() {
-                map.insert(name.clone(), ConfigValue::Section(child));
+        items: &[ObjectItem],
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> indexmap::IndexMap<String, ConfigValue> {
+        let mut result = indexmap::IndexMap::new();
+        for item in items {
+            match item {
+                ObjectItem::Spread(spread) => {
+                    if let Some(fields) = self.eval_spread(&spread.expr, local_scope) {
+                        for (name, value) in fields {
+                            result.entry(name).or_insert(value);
+                        }
+                    }
+                }
+                ObjectItem::Field(field) => {
+                    let Some(value) = &field.value else {
+                        continue;
+                    };
+                    let evaluated = match value {
+                        FieldValue::Expr(expression) => self.eval_expr(expression, local_scope),
+                        FieldValue::Object(items) => Ok(ConfigValue::Object(
+                            self.eval_object_items(items, local_scope),
+                        )),
+                    };
+                    match evaluated {
+                        Ok(value) => {
+                            result.insert(field.name.clone(), value);
+                        }
+                        Err(error) => self.push_eval_error(error),
+                    }
+                }
+                ObjectItem::MapEntry { .. } => {}
             }
         }
+        result
     }
 
     fn eval_spread(
         &mut self,
         expr: &Expr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Option<indexmap::IndexMap<String, ConfigValue>> {
-        match expr {
-            Expr::NamespaceRef(nr) => match nr.segments.as_slice() {
-                [name] => self.eval_section_by_path(std::slice::from_ref(name)),
-                [alias, name] => {
-                    self.warnings.push(format!(
-                        "spread `...{alias}::{name}` skipped — \
-                         cross-file spreads are resolved by the CLI"
-                    ));
-                    None
+        match self.eval_expr(expr, local_scope) {
+            Ok(ConfigValue::Object(fields)) => Some(fields),
+            Ok(ConfigValue::Nominal(nominal)) if matches!(nominal.kind, NominalKind::Struct) => {
+                let spread_span = expr.span().cloned().unwrap_or_else(Span::dummy);
+                if !nominal.private_fields.is_empty()
+                    && !private_nominal_access_allowed(
+                        &nominal.identity,
+                        nominal.private_owner_file,
+                        &spread_span,
+                    )
+                {
+                    self.push_eval_error(EvalErr::Fatal {
+                        message: "private struct fields cannot be spread outside their module"
+                            .into(),
+                        span: spread_span,
+                    });
+                    return None;
                 }
-                segs => {
-                    self.warnings.push(format!(
-                        "spread `...{}` skipped — cross-file spreads are resolved by the CLI",
-                        segs.join("::")
-                    ));
-                    None
+                match nominal.value {
+                    ConfigValue::Object(fields) => Some(fields),
+                    _ => unreachable!("struct nominal value must contain fields"),
                 }
-            },
-            Expr::FieldAccess { base, field, .. } if matches!(base.as_ref(), Expr::NamespaceRef(nr) if nr.segments == ["global"]) => {
-                self.eval_section_by_path(std::slice::from_ref(field))
             }
-            other => {
-                let span = match other {
-                    Expr::Call { span, .. } => span.clone(),
-                    Expr::FnCall(fc) => fc.span.clone(),
-                    _ => Span::dummy(),
-                };
-                match self.eval_expr(other, local_scope) {
-                    Ok(ConfigValue::Section(map)) => Some(map),
-                    Ok(v) => {
-                        self.push_eval_error(EvalErr::TypeMismatch {
-                            expected: "section",
-                            got: v.type_name(),
-                        });
-                        None
-                    }
-                    Err(EvalErr::CyclicRef { name, .. }) => {
-                        self.push_eval_error(EvalErr::CyclicRef { name, span });
-                        None
-                    }
-                    Err(e) => {
-                        self.push_eval_error(e);
-                        None
-                    }
-                }
+            Ok(value) => {
+                self.push_eval_error(EvalErr::TypeMismatch {
+                    expected: "Record/struct",
+                    got: value.type_name(),
+                });
+                None
+            }
+            Err(error) => {
+                self.push_eval_error(error);
+                None
             }
         }
     }
@@ -1366,7 +2217,7 @@ impl Evaluator {
         source: &Expr,
         index: &Expr,
         span: &Span,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         let source_val = self.eval_expr(source, local_scope)?;
         let index_val = self.eval_expr(index, local_scope)?;
@@ -1385,11 +2236,11 @@ impl Evaluator {
                     Ok(items[i as usize].clone())
                 }
             }
-            (ConfigValue::Section(mut fields), ConfigValue::Int(i)) => {
+            (ConfigValue::Object(mut fields), ConfigValue::Int(i)) => {
                 let Some(ConfigValue::List(items)) = fields.shift_remove("values") else {
                     return Err(EvalErr::TypeMismatch {
                         expected: "list or Bytes",
-                        got: "section",
+                        got: "Record",
                     });
                 };
                 if i < 0 || i as usize >= items.len() {
@@ -1419,7 +2270,7 @@ impl Evaluator {
     fn eval_expr(
         &mut self,
         expr: &Expr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         // The innermost expression that fails claims errors that carry no
         // span of their own, so they surface on the right line.
@@ -1430,34 +2281,300 @@ impl Evaluator {
             })
     }
 
+    fn pipe_first_parameter(&self, name: &str, span: &Span) -> Result<String, EvalErr> {
+        let segments: Vec<&str> = name.split("::").collect();
+        let base = match segments.as_slice() {
+            [function] => self
+                .symbols
+                .functions
+                .get(*function)
+                .or_else(|| self.symbols.imported_functions.get(name)),
+            [group, function] => self
+                .symbols
+                .function_groups
+                .get(*group)
+                .and_then(|entry| entry.functions.get(*function))
+                .or_else(|| self.symbols.imported_functions.get(name)),
+            [_alias, _group, _function] => self.symbols.imported_functions.get(name),
+            _ => None,
+        };
+        let selected = self.selected_overload(name, span);
+        if self.symbols.overloads.contains_key(name) && selected.is_none() {
+            return Err(EvalErr::Fatal {
+                message: format!("missing checked overload selection for '{name}'"),
+                span: span.clone(),
+            });
+        }
+        let entry = match selected {
+            Some(selected) => base
+                .into_iter()
+                .chain(self.symbols.overloads.get(name).into_iter().flatten())
+                .find(|entry| entry.span == selected),
+            None => base,
+        };
+        let first = entry
+            .and_then(|entry| entry.params.first().map(|(parameter, _)| parameter.clone()))
+            .or_else(|| match segments.as_slice() {
+                [namespace, function] => self
+                    .symbols
+                    .hosts
+                    .get(&((*namespace).to_string(), (*function).to_string()))
+                    .and_then(|signature| signature.params.first())
+                    .map(|(parameter, _)| parameter.clone())
+                    .or_else(|| {
+                        self.symbols
+                            .natives
+                            .get(&((*namespace).to_string(), (*function).to_string()))
+                            .and_then(|signature| signature.params.first())
+                            .map(|(parameter, _)| parameter.clone())
+                    }),
+                _ => None,
+            });
+        first.ok_or_else(|| EvalErr::Fatal {
+            message: format!("pipeline stage '{name}' has no checked input parameter"),
+            span: span.clone(),
+        })
+    }
+
+    fn eval_structured_pipe(
+        &mut self,
+        input: &Expr,
+        stage: &Expr,
+        span: &Span,
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> EvalResult_ {
+        // The source runs before the stage's explicit arguments, exactly once.
+        let input_value = self.eval_expr(input, local_scope)?;
+        let mut stage = stage;
+        while let Expr::Grouped(inner, _) = stage {
+            stage = inner;
+        }
+        let (name, type_arguments, explicit, call_span) = match stage {
+            Expr::FnCall(call) => (call.name.clone(), &[][..], call.args.as_slice(), &call.span),
+            Expr::Call {
+                name,
+                type_arguments,
+                args,
+                name_span,
+                ..
+            } => (
+                name.clone(),
+                type_arguments.as_slice(),
+                args.as_slice(),
+                name_span,
+            ),
+            Expr::NamespaceRef(reference) => (
+                reference.segments.join("::"),
+                &[][..],
+                &[][..],
+                &reference.span,
+            ),
+            _ => {
+                return Err(EvalErr::Fatal {
+                    message: "pipeline stage requires the compiled runtime for callable values"
+                        .into(),
+                    span: span.clone(),
+                });
+            }
+        };
+        let first = self.pipe_first_parameter(&name, call_span)?;
+        // This name cannot be written in Spar source. A temporary scope value
+        // lets the ordinary call evaluator bind its named arguments in source
+        // order without evaluating the input expression a second time.
+        const INPUT_NAME: &str = "\0spar_pipe_input";
+        let previous = local_scope.insert(INPUT_NAME.into(), input_value);
+        let mut args = Vec::with_capacity(explicit.len() + 1);
+        args.push(CallArg {
+            param_name: first,
+            param_name_span: span.clone(),
+            value: Expr::NamespaceRef(NamespaceRef {
+                segments: vec![INPUT_NAME.into()],
+                span: span.clone(),
+            }),
+            span: span.clone(),
+        });
+        args.extend_from_slice(explicit);
+        let result = if type_arguments.is_empty() && !name.contains("::") {
+            self.eval_fn_call(
+                &FnCall {
+                    name,
+                    args,
+                    span: call_span.clone(),
+                },
+                local_scope,
+            )
+        } else {
+            self.eval_call(&name, type_arguments, &args, call_span, local_scope)
+        };
+        if let Some(previous) = previous {
+            local_scope.insert(INPUT_NAME.into(), previous);
+        } else {
+            local_scope.remove(INPUT_NAME);
+        }
+        result
+    }
+
+    fn eval_scope_expr(
+        &mut self,
+        statements: &[FuncStmt],
+        tail: Option<&Expr>,
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> EvalResult_ {
+        let snapshot = local_scope.clone();
+        let flow = self.eval_func_stmts(statements, local_scope);
+        let result = match flow {
+            Ok(StatementFlow::Normal) => match tail {
+                Some(tail) => self.eval_expr(tail, local_scope),
+                None => Ok(ConfigValue::Int(0)),
+            },
+            Ok(StatementFlow::Return(value)) => Err(EvalErr::Return(value)),
+            Ok(StatementFlow::Break) => Err(EvalErr::Break),
+            Ok(StatementFlow::Continue) => Err(EvalErr::Continue),
+            Err(error) => Err(error),
+        };
+        restore_block_scope(local_scope, &snapshot, statements, None);
+        result
+    }
+
     fn eval_expr_inner(
         &mut self,
         expr: &Expr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         match expr {
+            Expr::Scope {
+                statements, tail, ..
+            } => self.eval_scope_expr(statements, tail.as_deref(), local_scope),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let value = self.eval_expr(scrutinee, local_scope)?;
+                for arm in arms {
+                    let mut bindings = HashMap::new();
+                    if !config_pattern_matches(
+                        &value,
+                        &arm.pattern,
+                        &mut bindings,
+                        &self.program,
+                        &self.module_identity,
+                    ) {
+                        continue;
+                    }
+                    let previous = bindings
+                        .iter()
+                        .map(|(name, value)| {
+                            (
+                                name.clone(),
+                                local_scope.insert(name.clone(), value.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let guard_result = match &arm.guard {
+                        Some(guard) => self.eval_expr(guard, local_scope),
+                        None => Ok(ConfigValue::Bool(true)),
+                    };
+                    let result = match guard_result {
+                        Ok(ConfigValue::Bool(true)) => Some(self.eval_expr(&arm.body, local_scope)),
+                        Ok(ConfigValue::Bool(false)) => None,
+                        Ok(other) => Some(Err(EvalErr::TypeMismatch {
+                            expected: "bool",
+                            got: other.type_name(),
+                        })),
+                        Err(error) => Some(Err(error)),
+                    };
+                    for (name, value) in previous {
+                        if let Some(value) = value {
+                            local_scope.insert(name, value);
+                        } else {
+                            local_scope.remove(&name);
+                        }
+                    }
+                    if let Some(result) = result {
+                        return result;
+                    }
+                }
+                Err(EvalErr::Fatal {
+                    message: "non-exhaustive match reached at evaluation".into(),
+                    span: span.clone(),
+                })
+            }
             Expr::Literal(Literal::Int(n)) => Ok(ConfigValue::Int(*n)),
+            Expr::Literal(Literal::UInt(n)) => Ok(ConfigValue::UInt(*n)),
+            Expr::Literal(Literal::FixedInt(kind, n)) => {
+                crate::numeric::FixedValue::from_integer(*kind, i128::from(*n))
+                    .map(ConfigValue::Fixed)
+                    .ok_or_else(|| EvalErr::Fatal {
+                        message: format!("integer literal is out of range for {}", kind.name()),
+                        span: Span::dummy(),
+                    })
+            }
+            Expr::Literal(Literal::FixedFloat(n)) => {
+                Ok(ConfigValue::Fixed(crate::numeric::FixedValue::F32(*n)))
+            }
             Expr::Literal(Literal::Float(f)) => Ok(ConfigValue::Float(*f)),
             Expr::Literal(Literal::Bool(b)) => Ok(ConfigValue::Bool(*b)),
             Expr::String(s) => self.eval_interp_string(s, local_scope),
             Expr::Object(items, _) => {
-                // parent_path is empty — an anonymous object literal has no
-                // path identity of its own. Nested self-references /
-                // section_cache entries inside an object literal are
-                // therefore not uniquely path-addressed if multiple object
-                // literals exist in the same evaluation scope; deliberate,
-                // documented scope limitation — object literals are
-                // structural data (JSON-object-like), not full
-                // cross-referenceable sections.
-                // Nested object literals register their own fields in
-                // `section_cache` under the path they are given. Use a private
-                // scratch prefix, then move those entries into the returned
-                // map so a literal keeps its nested objects inline instead of
-                // leaking them out as root-level sections.
-                let scratch = vec![format!("\u{0}object@{:p}", items.as_ptr())];
-                let mut map = self.eval_section_fields(items, &scratch, local_scope);
-                self.inline_nested_sections(&scratch, &mut map);
-                Ok(ConfigValue::Section(map))
+                if items
+                    .iter()
+                    .any(|item| matches!(item, ObjectItem::MapEntry { .. }))
+                {
+                    let mut entries = Vec::new();
+                    for item in items {
+                        match item {
+                            ObjectItem::MapEntry { key, value, .. } => {
+                                let key = self.eval_expr(key, local_scope)?;
+                                let value = self.eval_expr(value, local_scope)?;
+                                if let Some((_, existing)) = entries
+                                    .iter_mut()
+                                    .find(|(existing_key, _)| *existing_key == key)
+                                {
+                                    *existing = value;
+                                } else {
+                                    entries.push((key, value));
+                                }
+                            }
+                            ObjectItem::Field(field) => {
+                                if let Some(FieldValue::Expr(value)) = &field.value {
+                                    let value = self.eval_expr(value, local_scope)?;
+                                    let key = ConfigValue::Str(field.name.clone());
+                                    if let Some((_, existing)) = entries
+                                        .iter_mut()
+                                        .find(|(existing_key, _)| *existing_key == key)
+                                    {
+                                        *existing = value;
+                                    } else {
+                                        entries.push((key, value));
+                                    }
+                                }
+                            }
+                            ObjectItem::Spread(spread) => {
+                                if let ConfigValue::Map(values) =
+                                    self.eval_expr(&spread.expr, local_scope)?
+                                {
+                                    for (key, value) in values {
+                                        if let Some((_, existing)) = entries
+                                            .iter_mut()
+                                            .find(|(existing_key, _)| *existing_key == key)
+                                        {
+                                            *existing = value;
+                                        } else {
+                                            entries.push((key, value));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(ConfigValue::Map(entries));
+                }
+                // Anonymous object literals are dynamic data only. They never
+                // receive struct identity or entries in the named-struct cache.
+                Ok(ConfigValue::Object(
+                    self.eval_object_items(items, local_scope),
+                ))
             }
             Expr::Closure { .. } => Err(EvalErr::Fatal {
                 message:
@@ -1465,7 +2582,7 @@ impl Evaluator {
                         .into(),
                 span: expr.span().cloned().unwrap_or_else(Span::dummy),
             }),
-            Expr::List(items, _) => {
+            Expr::List(items, _) | Expr::Tuple(items, _) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
                     vals.push(self.eval_expr(item, local_scope)?);
@@ -1473,15 +2590,28 @@ impl Evaluator {
                 Ok(ConfigValue::List(vals))
             }
             Expr::Grouped(inner, _) => self.eval_expr(inner, local_scope),
+            Expr::TupleField {
+                base, index, span, ..
+            } => match self.eval_expr(base, local_scope)? {
+                ConfigValue::List(items) => {
+                    items.get(*index).cloned().ok_or_else(|| EvalErr::Fatal {
+                        message: format!("tuple index {index} out of bounds"),
+                        span: span.clone(),
+                    })
+                }
+                value => Err(EvalErr::TypeMismatch {
+                    expected: "tuple",
+                    got: value.type_name(),
+                }),
+            },
             Expr::NamespaceRef(nr) => self.eval_namespace_ref(nr, local_scope),
             Expr::MethodCall { span, .. } => Err(EvalErr::Fatal {
                 message: "method calls require the compiled runtime".into(),
                 span: span.clone(),
             }),
-            Expr::StructuredPipe { span, .. } => Err(EvalErr::Fatal {
-                message: "structured value pipes require the compiled runtime".into(),
-                span: span.clone(),
-            }),
+            Expr::StructuredPipe { input, stage, span } => {
+                self.eval_structured_pipe(input, stage, span, local_scope)
+            }
             Expr::FieldAccess {
                 base, field, span, ..
             } => self.eval_field_access(base, field, span, local_scope),
@@ -1494,27 +2624,86 @@ impl Evaluator {
                 self.eval_binop(&op, local_scope)
             }
             Expr::Call {
-                name, args, span, ..
+                name,
+                type_arguments,
+                args,
+                span,
+                ..
             } => {
                 let name = name.clone();
+                let type_arguments = type_arguments.clone();
                 let args = args.clone();
                 let span = span.clone();
-                self.eval_call(&name, &args, &span, local_scope)
+                self.eval_call(&name, &type_arguments, &args, &span, local_scope)
             }
-            Expr::Unary { op, operand, .. } => {
+            Expr::Unary {
+                op, operand, span, ..
+            } => {
                 let operand = operand.clone();
                 let op = op.clone();
+                let unary_span = span.clone();
                 match (op, self.eval_expr(&operand, local_scope)?) {
                     (UnOp::Not, ConfigValue::Bool(b)) => Ok(ConfigValue::Bool(!b)),
                     (UnOp::Not, v) => Err(EvalErr::TypeMismatch {
                         expected: "bool",
                         got: v.type_name(),
                     }),
-                    (UnOp::Neg, ConfigValue::Int(n)) => Ok(ConfigValue::Int(-n)),
+                    (UnOp::Neg, ConfigValue::Int(n)) => n
+                        .checked_neg()
+                        .map(ConfigValue::Int)
+                        .ok_or_else(|| EvalErr::Fatal {
+                            message: "integer overflow in negation".into(),
+                            span: unary_span.clone(),
+                        }),
                     (UnOp::Neg, ConfigValue::Float(f)) => Ok(ConfigValue::Float(-f)),
+                    (UnOp::Neg, ConfigValue::UInt(value)) if value == (1u64 << 63) => {
+                        Ok(ConfigValue::Int(i64::MIN))
+                    }
+                    (UnOp::Neg, ConfigValue::Fixed(value)) => value
+                        .checked_neg()
+                        .map(ConfigValue::Fixed)
+                        .ok_or_else(|| EvalErr::Fatal {
+                            message: "fixed-width integer overflow in negation".into(),
+                            span: unary_span.clone(),
+                        }),
                     (UnOp::Neg, v) => Err(EvalErr::TypeMismatch {
                         expected: "int or float",
                         got: v.type_name(),
+                    }),
+                }
+            }
+            Expr::Cast {
+                value,
+                target,
+                fallible,
+                span,
+            } => {
+                let value = self.eval_expr(value, local_scope)?;
+                match crate::runtime::checked_cast(
+                    crate::runtime::Value::from_config(value),
+                    target,
+                    span,
+                    None,
+                    Some((&self.program, &self.module_identity)),
+                ) {
+                    Ok(value) => {
+                        let value =
+                            value
+                                .try_into_config(span)
+                                .map_err(|error| EvalErr::Fatal {
+                                    message: format!("{error:?}"),
+                                    span: span.clone(),
+                                })?;
+                        if *fallible {
+                            Ok(ConfigValue::Option(Some(Box::new(value))))
+                        } else {
+                            Ok(value)
+                        }
+                    }
+                    Err(_) if *fallible => Ok(ConfigValue::Option(None)),
+                    Err(error) => Err(EvalErr::Fatal {
+                        message: format!("{error:?}"),
+                        span: span.clone(),
                     }),
                 }
             }
@@ -1547,7 +2736,7 @@ impl Evaluator {
                         for item in items {
                             let mut inner_scope = local_scope.clone();
                             inner_scope.insert(var_name.clone(), item);
-                            results.push(self.eval_expr(&body, &inner_scope)?);
+                            results.push(self.eval_expr(&body, &mut inner_scope)?);
                         }
                         Ok(ConfigValue::List(results))
                     }
@@ -1575,7 +2764,7 @@ impl Evaluator {
                                 message: format!("could not execute shell plan: {error}"),
                             }
                         })?;
-                    Ok(ConfigValue::Section(indexmap::IndexMap::from([
+                    Ok(ConfigValue::Object(indexmap::IndexMap::from([
                         ("success".to_string(), ConfigValue::Bool(outcome.success)),
                         (
                             "exitCode".to_string(),
@@ -1598,7 +2787,7 @@ impl Evaluator {
     fn eval_deferred_shell(
         &mut self,
         shell: &ShellExpr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<spar_command::ShellPlan, EvalErr> {
         if !shell.statements.is_empty() {
             let mut mixed_scope = local_scope.clone();
@@ -1654,6 +2843,26 @@ impl Evaluator {
                 ));
             }
             match statement {
+                Statement::TupleBinding {
+                    names, value, span, ..
+                } => {
+                    let value = self.eval_expr(value, local_scope)?;
+                    let ConfigValue::List(items) = value else {
+                        return Err(EvalErr::Fatal {
+                            message: "tuple binding requires a tuple".into(),
+                            span: span.clone(),
+                        });
+                    };
+                    if items.len() != names.len() {
+                        return Err(EvalErr::Fatal {
+                            message: "tuple binding length mismatch".into(),
+                            span: span.clone(),
+                        });
+                    }
+                    for ((name, _), item) in names.iter().zip(items) {
+                        local_scope.insert(name.clone(), item);
+                    }
+                }
                 Statement::LocalVar(declaration) => {
                     let value = self.eval_expr(&declaration.value, local_scope)?;
                     local_scope.insert(declaration.name.clone(), value);
@@ -1674,9 +2883,9 @@ impl Evaluator {
                 } => {
                     let value = self.eval_expr(value, local_scope)?;
                     if let Some(target) = local_scope.get_mut(base) {
-                        assign_config_field_path(target, fields, value, span)?;
+                        assign_config_field_path(target, fields, value, span, false)?;
                     } else if let Some(target) = self.global_cache.get_mut(base) {
-                        assign_config_field_path(target, fields, value, span)?;
+                        assign_config_field_path(target, fields, value, span, false)?;
                     } else {
                         return Err(EvalErr::PathNotFound {
                             path: base.clone(),
@@ -1693,16 +2902,6 @@ impl Evaluator {
                     let value = match value {
                         ReturnValue::Void => ConfigValue::Int(0),
                         ReturnValue::Expr(expression) => self.eval_expr(expression, local_scope)?,
-                        ReturnValue::SectionBlock(fields) => {
-                            let mut section = indexmap::IndexMap::new();
-                            for field in fields {
-                                section.insert(
-                                    field.name.clone(),
-                                    self.eval_expr(&field.value, local_scope)?,
-                                );
-                            }
-                            ConfigValue::Section(section)
-                        }
                     };
                     return Ok((
                         spar_command::ShellPlan { steps },
@@ -1734,7 +2933,15 @@ impl Evaluator {
                 Statement::For(for_statement) => {
                     let items = match self.eval_expr(&for_statement.iterable, local_scope)? {
                         ConfigValue::List(items) => items,
-                        _ => unreachable!("typechecker ensures for-loop iterable is a list"),
+                        other => {
+                            return Err(EvalErr::Fatal {
+                                message: format!(
+                                    "a `for` loop iterates a list, found {}",
+                                    other.type_name()
+                                ),
+                                span: for_statement.span.clone(),
+                            })
+                        }
                     };
                     for (index, item) in items.into_iter().enumerate() {
                         let snapshot = local_scope.clone();
@@ -1770,6 +2977,29 @@ impl Evaluator {
                         }
                     }
                 }
+                Statement::While(while_statement) => loop {
+                    if let Some(condition) = &while_statement.condition {
+                        match self.eval_expr(condition, local_scope) {
+                            Ok(ConfigValue::Bool(true)) => {}
+                            Ok(ConfigValue::Bool(false)) | Err(EvalErr::Break) => break,
+                            Err(EvalErr::Continue) => continue,
+                            Err(error) => return Err(error),
+                            Ok(_) => unreachable!("typechecker ensures bool loop condition"),
+                        }
+                    }
+                    let snapshot = local_scope.clone();
+                    let (iteration_plan, flow) =
+                        self.eval_deferred_shell_statements(&while_statement.body, local_scope)?;
+                    restore_block_scope(local_scope, &snapshot, &while_statement.body, None);
+                    steps.extend(iteration_plan.steps);
+                    match flow {
+                        StatementFlow::Normal | StatementFlow::Continue => {}
+                        StatementFlow::Break => break,
+                        flow @ StatementFlow::Return(_) => {
+                            return Ok((spar_command::ShellPlan { steps }, flow));
+                        }
+                    }
+                },
                 Statement::Try(try_statement) => {
                     let snapshot = local_scope.clone();
                     match self.eval_deferred_shell_statements(&try_statement.body, local_scope) {
@@ -1780,7 +3010,12 @@ impl Evaluator {
                                 return Ok((spar_command::ShellPlan { steps }, flow));
                             }
                         }
-                        Err(error @ EvalErr::Fatal { .. }) => return Err(error),
+                        Err(
+                            error @ (EvalErr::Fatal { .. }
+                            | EvalErr::Return(_)
+                            | EvalErr::Break
+                            | EvalErr::Continue),
+                        ) => return Err(error),
                         Err(error) => {
                             restore_block_scope(local_scope, &snapshot, &try_statement.body, None);
                             let handler_snapshot = local_scope.clone();
@@ -1831,9 +3066,11 @@ impl Evaluator {
     fn eval_deferred_shell_command(
         &mut self,
         command: &ShellCommandExpr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<spar_command::CommandPlan, EvalErr> {
         let mut args = Vec::with_capacity(command.args.len());
+        let mut glob_args = Vec::new();
+        let is_echo = matches!(command.program.parts.as_slice(), [ShellWordPart::Literal(name)] if name == "echo");
         for argument in &command.args {
             let spread = match argument.parts.as_slice() {
                 [ShellWordPart::Literal(prefix), ShellWordPart::Expr(expression)]
@@ -1858,7 +3095,10 @@ impl Evaluator {
                     args.push(shell_scalar_to_string(value)?);
                 }
             } else {
-                args.push(self.eval_deferred_shell_word(argument, local_scope)?);
+                if argument.glob {
+                    glob_args.push(args.len());
+                }
+                args.push(self.eval_deferred_shell_word_display(argument, local_scope, is_echo)?);
             }
         }
 
@@ -1872,6 +3112,7 @@ impl Evaluator {
         Ok(spar_command::CommandPlan {
             program: self.eval_deferred_shell_word(&command.program, local_scope)?,
             args,
+            glob_args,
             env,
             cwd: None,
             stdin: self.eval_deferred_shell_redirect(command.stdin.as_ref(), local_scope)?,
@@ -1902,7 +3143,7 @@ impl Evaluator {
     fn eval_deferred_shell_redirect(
         &mut self,
         redirect: Option<&ShellRedirect>,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<Option<spar_command::Redirection>, EvalErr> {
         redirect
             .map(|redirect| {
@@ -1917,24 +3158,51 @@ impl Evaluator {
     fn eval_deferred_shell_word(
         &mut self,
         word: &ShellWord,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> Result<String, EvalErr> {
+        self.eval_deferred_shell_word_display(word, local_scope, false)
+    }
+
+    /// `display`: a `${...}` holding a list, record or other non-primitive is
+    /// written the way `print` shows it instead of being a type error (`echo`).
+    fn eval_deferred_shell_word_display(
+        &mut self,
+        word: &ShellWord,
+        local_scope: &mut HashMap<String, ConfigValue>,
+        display: bool,
     ) -> Result<String, EvalErr> {
         let mut output = String::new();
         for part in &word.parts {
             match part {
                 ShellWordPart::Literal(value) => output.push_str(value),
                 ShellWordPart::Expr(expression) => {
-                    output.push_str(&shell_scalar_to_string(
-                        self.eval_expr(expression, local_scope)?,
-                    )?);
+                    let value = self.eval_expr(expression, local_scope)?;
+                    if display
+                        && !matches!(
+                            value,
+                            ConfigValue::Str(_)
+                                | ConfigValue::Int(_)
+                                | ConfigValue::Float(_)
+                                | ConfigValue::Bool(_)
+                        )
+                    {
+                        output
+                            .push_str(&crate::runtime::Value::from_config(value).render_display());
+                    } else {
+                        output.push_str(&shell_scalar_to_string(value)?);
+                    }
                 }
                 ShellWordPart::Environment(name) => {
-                    if name == "?" || name == "!" {
+                    if name == "?" {
+                        let code = self.runtime_context.last_exit_code().unwrap_or(0);
+                        output.push_str(&code.to_string());
+                    } else if name == "!" {
                         return Err(EvalErr::Host {
                             message: format!("${name} requires an active shell execution context"),
                         });
+                    } else {
+                        output.push_str(self.runtime_context.env_get(name).unwrap_or_default());
                     }
-                    output.push_str(self.runtime_context.env_get(name).unwrap_or_default());
                 }
                 ShellWordPart::CommandSubstitution(shell) => {
                     output.push_str(&self.eval_deferred_command_substitution(shell, local_scope)?);
@@ -1947,7 +3215,7 @@ impl Evaluator {
     fn eval_deferred_command_substitution(
         &mut self,
         shell: &ShellExpr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<String, EvalErr> {
         let mut plan = self.eval_deferred_shell(shell, local_scope)?;
         if plan.steps.is_empty() {
@@ -2061,7 +3329,7 @@ impl Evaluator {
     fn eval_interp_string(
         &mut self,
         s: &InterpolString,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         let mut result = String::new();
         for part in &s.parts {
@@ -2076,73 +3344,54 @@ impl Evaluator {
         Ok(ConfigValue::Str(result))
     }
 
-    fn eval_section_field_direct(
+    fn eval_struct_field_direct(
         &mut self,
-        section_path: &[String],
+        struct_path: &[String],
         field_name: &str,
         span: &Span,
     ) -> EvalResult_ {
-        if let Some(cached) = self.section_cache.get(section_path) {
-            if let Some(val) = cached.get(field_name) {
-                return Ok(val.clone());
-            }
-        }
+        let Some(top_name) = struct_path.first() else {
+            return Err(EvalErr::PathNotFound {
+                path: field_name.to_string(),
+                span: span.clone(),
+            });
+        };
 
-        // If the owning top-level section is the one currently being
-        // built, section_cache won't have it yet by definition — check
-        // the in-progress accumulator instead of recursing into
-        // eval_section_by_path, which would trip its own reentrancy guard
-        // and report a false cycle for what is really just a reference to
-        // an already-computed sibling.
-        if let Some(top) = section_path.first() {
-            if let Some(frame) = self.self_stack.last() {
-                if &frame.top_name == top {
-                    let mut key = section_path.to_vec();
+        // While a top-level struct is being initialized, fields that have
+        // already been computed live in the self frame. This preserves
+        // sibling/self references without giving nested objects independent
+        // declaration identity.
+        if let Some(frame) = self.self_stack.last() {
+            if &frame.top_name == top_name {
+                let mut key = vec![top_name.clone()];
+                if struct_path.len() == 1 {
                     key.push(field_name.to_string());
-                    return frame
-                        .fields
-                        .get(&key)
-                        .cloned()
-                        .ok_or_else(|| EvalErr::PathNotFound {
-                            path: format!("{}::{field_name}", section_path.join("::")),
-                            span: span.clone(),
-                        });
+                    if let Some(value) = frame.fields.get(&key) {
+                        return Ok(value.clone());
+                    }
+                } else {
+                    key.push(struct_path[1].clone());
+                    if let Some(mut value) = frame.fields.get(&key).cloned() {
+                        for segment in &struct_path[2..] {
+                            value = object_field(value, segment, span)?;
+                        }
+                        return object_field(value, field_name, span);
+                    }
                 }
             }
         }
 
-        // Not cached yet — fully evaluate the owning top-level section.
-        // eval_section_by_path recursively walks every FieldValue::Nested
-        // under it and populates section_cache at every resulting path
-        // (see eval_section_fields), so this works for any depth, not
-        // just a direct top-level field. Its own `evaluating_sects` guard
-        // reports a clear cyclic-section error and returns None if we're
-        // already in the middle of evaluating this same top-level path.
-        if let Some(top) = section_path.first() {
-            self.eval_section_by_path(std::slice::from_ref(top));
-        }
-
-        if let Some(cached) = self.section_cache.get(section_path) {
-            if let Some(val) = cached.get(field_name) {
-                return Ok(val.clone());
-            }
-        }
-
-        // Still missing: either the path names a nested section (not a
-        // scalar) at `field_name`, or the path is simply wrong.
-        let mut deeper = section_path.to_vec();
-        deeper.push(field_name.to_string());
-        if self.section_cache.contains_key(&deeper) {
-            Err(EvalErr::NotScalar {
-                name: format!("{}::{field_name}", section_path.join(".")),
+        let fields = self
+            .eval_struct_by_path(std::slice::from_ref(top_name))
+            .ok_or_else(|| EvalErr::PathNotFound {
+                path: top_name.clone(),
                 span: span.clone(),
-            })
-        } else {
-            Err(EvalErr::PathNotFound {
-                path: format!("{}::{field_name}", section_path.join("::")),
-                span: span.clone(),
-            })
+            })?;
+        let mut value = ConfigValue::Object(fields);
+        for segment in &struct_path[1..] {
+            value = object_field(value, segment, span)?;
         }
+        object_field(value, field_name, span)
     }
 
     #[allow(dead_code)]
@@ -2169,7 +3418,7 @@ impl Evaluator {
     fn eval_namespace_ref(
         &mut self,
         nr: &NamespaceRef,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         match nr.segments.as_slice() {
             [name] => {
@@ -2199,10 +3448,15 @@ impl Evaluator {
             // ── 2 segments — enum variant or import-alias item ONLY ────────
             [ns, name] => {
                 if self.symbols.enums.contains_key(ns.as_str()) {
-                    return Ok(ConfigValue::Str(name.clone()));
+                    return Ok(self.named_value(
+                        ns,
+                        NominalKind::Enum(name.clone()),
+                        ConfigValue::Str(name.clone()),
+                    ));
                 }
                 if let Some(imported) = self.imported_programs.get(ns.as_str()).cloned() {
-                    let mut sub = Evaluator::new(imported.symbols.clone(), imported.program);
+                    let mut sub = Evaluator::new(imported.symbols.clone(), imported.program)
+                        .with_module_identity(imported.identity);
                     sub.imported_programs = imported.imports;
                     sub.hosts = self.hosts.clone();
                     sub.natives = self.natives.clone();
@@ -2211,11 +3465,17 @@ impl Evaluator {
                     sub.effect_ledger = self.effect_ledger.clone();
                     let result = if imported
                         .symbols
-                        .lookup_section(std::slice::from_ref(name))
+                        .lookup_struct(std::slice::from_ref(name))
                         .is_some()
                     {
-                        sub.eval_section_by_path(std::slice::from_ref(name))
-                            .map(ConfigValue::Section)
+                        sub.eval_struct_by_path(std::slice::from_ref(name))
+                            .map(|fields| {
+                                sub.named_value(
+                                    name,
+                                    NominalKind::Struct,
+                                    ConfigValue::Object(fields),
+                                )
+                            })
                             .ok_or_else(|| EvalErr::ImportRef {
                                 alias: ns.to_string(),
                                 symbol: name.to_string(),
@@ -2242,7 +3502,7 @@ impl Evaluator {
             // 3+ segments: either `alias::EnumName::Variant` (rest[0] names
             // an enum in the imported file — recurse, same deferred policy
             // as the resolver/typechecker) or `alias::var::field[::field…]`
-            // (rest[0] names a plain var/section — evaluate it whole in the
+            // (rest[0] names a plain var/struct — evaluate it whole in the
             // imported file's own evaluator, then walk the remaining
             // segments as ordinary field access on that value). These are
             // NOT the same shape: recursing with `rest` unconditionally (as
@@ -2253,10 +3513,16 @@ impl Evaluator {
             // access past the first segment.
             [first, rest @ ..] => {
                 if self.symbols.enums.contains_key(first.as_str()) {
-                    return Ok(ConfigValue::Str(rest.last().cloned().unwrap_or_default()));
+                    let variant = rest.last().cloned().unwrap_or_default();
+                    return Ok(self.named_value(
+                        first,
+                        NominalKind::Enum(variant.clone()),
+                        ConfigValue::Str(variant),
+                    ));
                 }
                 if let Some(imported) = self.imported_programs.get(first.as_str()).cloned() {
-                    let mut sub = Evaluator::new(imported.symbols.clone(), imported.program);
+                    let mut sub = Evaluator::new(imported.symbols.clone(), imported.program)
+                        .with_module_identity(imported.identity);
                     sub.imported_programs = imported.imports;
                     sub.hosts = self.hosts.clone();
                     sub.natives = self.natives.clone();
@@ -2269,7 +3535,7 @@ impl Evaluator {
                             segments: rest.to_vec(),
                             span: nr.span.clone(),
                         };
-                        let result = sub.eval_namespace_ref(&inner_nr, &HashMap::new());
+                        let result = sub.eval_namespace_ref(&inner_nr, &mut HashMap::new());
                         self.absorb_diagnostics(&mut sub);
                         return result;
                     }
@@ -2277,11 +3543,17 @@ impl Evaluator {
                     let head = &rest[0];
                     let value = if imported
                         .symbols
-                        .lookup_section(std::slice::from_ref(head))
+                        .lookup_struct(std::slice::from_ref(head))
                         .is_some()
                     {
-                        sub.eval_section_by_path(std::slice::from_ref(head))
-                            .map(ConfigValue::Section)
+                        sub.eval_struct_by_path(std::slice::from_ref(head))
+                            .map(|fields| {
+                                sub.named_value(
+                                    head,
+                                    NominalKind::Struct,
+                                    ConfigValue::Object(fields),
+                                )
+                            })
                     } else {
                         sub.eval_global(head)
                     };
@@ -2291,22 +3563,12 @@ impl Evaluator {
                         symbol: head.clone(),
                     })?;
                     for field in &rest[1..] {
-                        value = match value {
-                            ConfigValue::Section(map) => {
-                                map.get(field)
-                                    .cloned()
-                                    .ok_or_else(|| EvalErr::PathNotFound {
-                                        path: format!("{first}::{}", nr.segments[1..].join("::")),
-                                        span: nr.span.clone(),
-                                    })?
+                        value = object_field(value, field, &nr.span).map_err(|_| {
+                            EvalErr::PathNotFound {
+                                path: format!("{first}::{}", nr.segments[1..].join("::")),
+                                span: nr.span.clone(),
                             }
-                            _ => {
-                                return Err(EvalErr::PathNotFound {
-                                    path: format!("{first}::{}", nr.segments[1..].join("::")),
-                                    span: nr.span.clone(),
-                                });
-                            }
-                        };
+                        })?;
                     }
                     return Ok(value);
                 }
@@ -2323,7 +3585,7 @@ impl Evaluator {
         base: &Expr,
         field: &str,
         span: &Span,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         if let Expr::NamespaceRef(nr) = base {
             if nr.segments.len() == 1 && self.imported_programs.contains_key(&nr.segments[0]) {
@@ -2334,15 +3596,10 @@ impl Evaluator {
                 return self.eval_namespace_ref(&imported, local_scope);
             }
         }
-        // A chain of bare identifiers rooted at `self`/`global` or a known
-        // top-level section (`self.a.b`, `global.Section.field`,
-        // `Section.nested.deeper.field`) is a static path — nested-section
-        // intermediates aren't independently addressable ConfigValues while
-        // still being built (see `eval_section_fields`'s "Do NOT insert
-        // into result" note, and `self`'s frame.fields is only populated
-        // for a nested section *after* that section finishes evaluating),
-        // so the whole path must be resolved in one `eval_section_field_direct`
-        // call rather than hop-by-hop.
+        // A chain rooted at `self`, `global`, or a known top-level struct
+        // can be resolved from the named struct value and then traversed
+        // through ordinary object fields. Nested objects do not have their
+        // own declaration/cache identity.
         if let Some((is_self, rest)) = self.flatten_prefixed_path(base) {
             if is_self {
                 let top_name = self
@@ -2353,27 +3610,28 @@ impl Evaluator {
                         path: "self".to_string(),
                         span: span.clone(),
                     })?;
-                let mut section_path = vec![top_name];
-                section_path.extend(rest);
-                return self.eval_section_field_direct(&section_path, field, span);
+                let mut struct_path = vec![top_name];
+                struct_path.extend(rest);
+                return self.eval_struct_field_direct(&struct_path, field, span);
             }
             if rest.is_empty() {
                 return self
                     .eval_global(field)
                     .ok_or_else(|| self.unresolved_global(field, span));
             }
-            return self.eval_section_field_direct(&rest, field, span);
+            return self.eval_struct_field_direct(&rest, field, span);
         }
-        if let Some(section_path) = self.flatten_static_section_path(base, local_scope) {
-            return self.eval_section_field_direct(&section_path, field, span);
+        if let Some(struct_path) = self.flatten_static_struct_path(base, local_scope) {
+            return self.eval_struct_field_direct(&struct_path, field, span);
         }
         let base_val = self.eval_expr(base, local_scope)?;
         match base_val {
-            ConfigValue::Section(map) => {
-                map.get(field).cloned().ok_or_else(|| EvalErr::CyclicRef {
-                    name: field.to_string(),
-                    span: span.clone(),
-                })
+            ConfigValue::Object(map) => map.get(field).cloned().ok_or_else(|| EvalErr::CyclicRef {
+                name: field.to_string(),
+                span: span.clone(),
+            }),
+            ConfigValue::Nominal(nominal) if nominal.kind == NominalKind::Struct => {
+                object_field(ConfigValue::Nominal(nominal), field, span)
             }
             ConfigValue::Error {
                 message,
@@ -2421,15 +3679,15 @@ impl Evaluator {
     }
 
     /// If `expr` is a chain of bare-identifier `FieldAccess`es rooted at a
-    /// known top-level section name (not shadowed by a local), returns the
-    /// full section path (e.g. `Section.nested.deeper` → `["Section",
+    /// known top-level struct name (not shadowed by a local), returns the
+    /// full struct path (e.g. `Struct.nested.deeper` → `["Struct",
     /// "nested", "deeper"]`). Returns `None` for anything else (a call,
     /// index, self/global base, or a root that's a local/global var) —
     /// those fall through to normal per-hop expression evaluation.
-    fn flatten_static_section_path(
+    fn flatten_static_struct_path(
         &self,
         expr: &Expr,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Option<Vec<String>> {
         match expr {
             Expr::NamespaceRef(nr) if nr.segments.len() == 1 => {
@@ -2437,7 +3695,7 @@ impl Evaluator {
                 if !local_scope.contains_key(name.as_str())
                     && self
                         .symbols
-                        .lookup_section(std::slice::from_ref(name))
+                        .lookup_struct(std::slice::from_ref(name))
                         .is_some()
                 {
                     Some(vec![name.clone()])
@@ -2446,7 +3704,7 @@ impl Evaluator {
                 }
             }
             Expr::FieldAccess { base, field, .. } => {
-                let mut path = self.flatten_static_section_path(base, local_scope)?;
+                let mut path = self.flatten_static_struct_path(base, local_scope)?;
                 path.push(field.clone());
                 Some(path)
             }
@@ -2457,49 +3715,30 @@ impl Evaluator {
     fn eval_fn_call(
         &mut self,
         fc: &FnCall,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         // Positional calls are now also used for first-class callables. Preserve
-        // compatibility for ordinary Spar functions by binding positional
-        // arguments to the declaration's parameter order before falling back to
-        // the legacy built-ins below.
-        if let Some(function) = self.program.items.iter().find_map(|item| match item {
-            TopLevelItem::Function(function) if function.name == fc.name => Some(function.clone()),
-            _ => None,
-        }) {
-            if fc.args.len() > function.params.len() {
-                return Err(EvalErr::Fatal {
-                    message: format!(
-                        "function '{}' expects at most {} argument(s), got {}",
-                        fc.name,
-                        function.params.len(),
-                        fc.args.len()
-                    ),
-                    span: fc.span.clone(),
-                });
-            }
-            let args = function
-                .params
-                .iter()
-                .zip(fc.args.iter())
-                .map(|(parameter, value)| CallArg {
-                    param_name: parameter.name.clone(),
-                    param_name_span: fc.span.clone(),
-                    value: value.clone(),
-                    span: fc.span.clone(),
-                })
-                .collect::<Vec<_>>();
-            return self.eval_call(&fc.name, &args, &fc.span, local_scope);
+        // Calls already carry canonical named arguments; bind by name through the
+        // same evaluator path used by ordinary named calls.
+        if self.program.items.iter().any(
+            |item| matches!(item, TopLevelItem::Function(function) if function.name == fc.name),
+        ) {
+            return self.eval_call(&fc.name, &[], &fc.args, &fc.span, local_scope);
         }
 
         // Selective imports keep the imported function under its local name. The
         // compatibility evaluator does not carry the resolver's module identity,
         // so locate the unique imported module that actually exports that name.
         if self.symbols.imported_functions.contains_key(&fc.name) {
+            let selected = self.selected_overload(&fc.name, &fc.span);
             let imported = self.imported_programs.values().find_map(|program| {
                 let function = program.program.items.iter().find_map(|item| match item {
                     TopLevelItem::Function(function)
-                        if function.name == fc.name && !function.is_private =>
+                        if function.name == fc.name
+                            && !function.is_private
+                            && selected
+                                .as_ref()
+                                .is_none_or(|span| function.name_span == *span) =>
                     {
                         Some(function.clone())
                     }
@@ -2520,10 +3759,10 @@ impl Evaluator {
                     });
                 }
                 let mut bound = HashMap::new();
-                for (parameter, expression) in function.params.iter().zip(fc.args.iter()) {
+                for argument in &fc.args {
                     bound.insert(
-                        parameter.name.clone(),
-                        self.eval_expr(expression, local_scope)?,
+                        argument.param_name.clone(),
+                        self.eval_expr(&argument.value, local_scope)?,
                     );
                 }
                 if function.is_async {
@@ -2535,7 +3774,8 @@ impl Evaluator {
                         &bound,
                     );
                 }
-                let mut sub = Evaluator::new(imported.symbols, imported.program);
+                let mut sub = Evaluator::new(imported.symbols, imported.program)
+                    .with_module_identity(imported.identity);
                 sub.imported_programs = imported.imports;
                 sub.hosts = self.hosts.clone();
                 sub.natives = self.natives.clone();
@@ -2543,7 +3783,7 @@ impl Evaluator {
                 sub.call_depth = self.call_depth + 1;
                 sub.eval_default_args(&function, &mut bound)?;
                 let result = sub
-                    .eval_func_stmts(&function.body.stmts, &mut bound)?
+                    .eval_declared_function_body(&function, &mut bound)?
                     .into_return()
                     .unwrap_or(ConfigValue::Int(0));
                 self.absorb_diagnostics(&mut sub);
@@ -2570,44 +3810,25 @@ impl Evaluator {
                 let val = self.eval_expr(&fc.args[0], local_scope)?;
                 Ok(ConfigValue::Str(val.coerce_to_str()))
             }
-            "int" => {
-                let val = self.eval_expr(&fc.args[0], local_scope)?;
-                match val {
-                    ConfigValue::Int(i) => Ok(ConfigValue::Int(i)),
-                    ConfigValue::Float(f) => Ok(ConfigValue::Int(f as i64)),
-                    ConfigValue::Str(s) => {
-                        s.trim().parse::<i64>().map(ConfigValue::Int).map_err(|_| {
-                            EvalErr::CyclicRef {
-                                name: format!("cannot convert {:?} to int", s),
-                                span: fc.span.clone(),
-                            }
-                        })
-                    }
-                    v => Err(EvalErr::TypeMismatch {
-                        expected: "int, float, or str",
-                        got: v.type_name(),
-                    }),
-                }
-            }
-            "float" => {
-                let val = self.eval_expr(&fc.args[0], local_scope)?;
-                match val {
-                    ConfigValue::Int(i) => Ok(ConfigValue::Float(i as f64)),
-                    ConfigValue::Float(f) => Ok(ConfigValue::Float(f)),
-                    ConfigValue::Str(s) => {
-                        s.trim()
-                            .parse::<f64>()
-                            .map(ConfigValue::Float)
-                            .map_err(|_| EvalErr::CyclicRef {
-                                name: format!("cannot convert {:?} to float", s),
-                                span: fc.span.clone(),
-                            })
-                    }
-                    v => Err(EvalErr::TypeMismatch {
-                        expected: "int, float, or str",
-                        got: v.type_name(),
-                    }),
-                }
+            name if matches!(name, "int" | "float" | "u64")
+                || crate::numeric::FixedKind::from_name(name).is_some() =>
+            {
+                let input = self.eval_expr(&fc.args[0], local_scope)?;
+                let value = crate::runtime::convert_builtin(
+                    name,
+                    crate::Value::from_config(input),
+                    &fc.span,
+                )
+                .map_err(|error| EvalErr::Fatal {
+                    message: error.to_string(),
+                    span: fc.span.clone(),
+                })?;
+                value
+                    .try_into_config(&fc.span)
+                    .map_err(|error| EvalErr::Fatal {
+                        message: error.to_string(),
+                        span: fc.span.clone(),
+                    })
             }
             "bool" => {
                 let val = self.eval_expr(&fc.args[0], local_scope)?;
@@ -2640,7 +3861,7 @@ impl Evaluator {
     fn eval_binop(
         &mut self,
         op: &BinaryOp,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         if op.op == BinOp::Fallback {
             return match self.eval_expr(&op.lhs, local_scope) {
@@ -2670,7 +3891,47 @@ impl Evaluator {
         let rhs = self.eval_expr(&op.rhs, local_scope)?;
 
         match (&op.op, &lhs, &rhs) {
-            (BinOp::Add, ConfigValue::Int(a), ConfigValue::Int(b)) => Ok(ConfigValue::Int(a + b)),
+            (operation, ConfigValue::Fixed(a), ConfigValue::Fixed(b)) => {
+                match a.checked_binary(*operation, *b) {
+                    Some(crate::numeric::FixedOutcome::Number(value)) => {
+                        Ok(ConfigValue::Fixed(value))
+                    }
+                    Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(ConfigValue::Bool(value)),
+                    None if matches!(operation, BinOp::Div | BinOp::Rem)
+                        && (b.integer() == Some(0)
+                            || matches!(b, crate::numeric::FixedValue::F32(0.0))) =>
+                    {
+                        Err(EvalErr::DivisionByZero(op.span.clone()))
+                    }
+                    None => Err(EvalErr::Fatal {
+                        message: "fixed-width arithmetic overflow".into(),
+                        span: op.span.clone(),
+                    }),
+                }
+            }
+            (operation, ConfigValue::UInt(a), ConfigValue::UInt(b)) => {
+                let (value, name) = match operation {
+                    BinOp::Add => (a.checked_add(*b), "addition"),
+                    BinOp::Sub => (a.checked_sub(*b), "subtraction"),
+                    BinOp::Mul => (a.checked_mul(*b), "multiplication"),
+                    BinOp::Div if *b == 0 => return Err(EvalErr::DivisionByZero(op.span.clone())),
+                    BinOp::Div => (a.checked_div(*b), "division"),
+                    BinOp::Rem if *b == 0 => return Err(EvalErr::DivisionByZero(op.span.clone())),
+                    BinOp::Rem => (a.checked_rem(*b), "remainder"),
+                    _ => unreachable!("typechecker ensures a u64 arithmetic operator"),
+                };
+                value.map(ConfigValue::UInt).ok_or_else(|| EvalErr::Fatal {
+                    message: format!("integer overflow in {name}"),
+                    span: op.span.clone(),
+                })
+            }
+            (BinOp::Add, ConfigValue::Int(a), ConfigValue::Int(b)) => a
+                .checked_add(*b)
+                .map(ConfigValue::Int)
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: "integer overflow in addition".into(),
+                    span: op.span.clone(),
+                }),
             (BinOp::Add, ConfigValue::Float(a), ConfigValue::Float(b)) => {
                 Ok(ConfigValue::Float(a + b))
             }
@@ -2680,23 +3941,58 @@ impl Evaluator {
             (BinOp::Add, ConfigValue::Shell(a), ConfigValue::Shell(b)) => {
                 Ok(ConfigValue::Shell(a.clone().then(b.clone())))
             }
-            (BinOp::Sub, ConfigValue::Int(a), ConfigValue::Int(b)) => Ok(ConfigValue::Int(a - b)),
+            (BinOp::Sub, ConfigValue::Int(a), ConfigValue::Int(b)) => a
+                .checked_sub(*b)
+                .map(ConfigValue::Int)
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: "integer overflow in subtraction".into(),
+                    span: op.span.clone(),
+                }),
             (BinOp::Sub, ConfigValue::Float(a), ConfigValue::Float(b)) => {
                 Ok(ConfigValue::Float(a - b))
             }
-            (BinOp::Mul, ConfigValue::Int(a), ConfigValue::Int(b)) => Ok(ConfigValue::Int(a * b)),
+            (BinOp::Mul, ConfigValue::Int(a), ConfigValue::Int(b)) => a
+                .checked_mul(*b)
+                .map(ConfigValue::Int)
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: "integer overflow in multiplication".into(),
+                    span: op.span.clone(),
+                }),
             (BinOp::Mul, ConfigValue::Float(a), ConfigValue::Float(b)) => {
                 Ok(ConfigValue::Float(a * b))
             }
             (BinOp::Div, ConfigValue::Int(_), ConfigValue::Int(0)) => {
                 Err(EvalErr::DivisionByZero(op.span.clone()))
             }
-            (BinOp::Div, ConfigValue::Int(a), ConfigValue::Int(b)) => Ok(ConfigValue::Int(a / b)),
+            (BinOp::Div, ConfigValue::Int(a), ConfigValue::Int(b)) => a
+                .checked_div(*b)
+                .map(ConfigValue::Int)
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: "integer overflow in division".into(),
+                    span: op.span.clone(),
+                }),
             (BinOp::Div, ConfigValue::Float(a), ConfigValue::Float(b)) => {
                 if *b == 0.0 {
                     Err(EvalErr::DivisionByZero(op.span.clone()))
                 } else {
                     Ok(ConfigValue::Float(a / b))
+                }
+            }
+            (BinOp::Rem, ConfigValue::Int(_), ConfigValue::Int(0)) => {
+                Err(EvalErr::DivisionByZero(op.span.clone()))
+            }
+            (BinOp::Rem, ConfigValue::Int(a), ConfigValue::Int(b)) => a
+                .checked_rem(*b)
+                .map(ConfigValue::Int)
+                .ok_or_else(|| EvalErr::Fatal {
+                    message: "integer overflow in remainder".into(),
+                    span: op.span.clone(),
+                }),
+            (BinOp::Rem, ConfigValue::Float(a), ConfigValue::Float(b)) => {
+                if *b == 0.0 {
+                    Err(EvalErr::DivisionByZero(op.span.clone()))
+                } else {
+                    Ok(ConfigValue::Float(a % b))
                 }
             }
             (op_kind, l, r) => unreachable!(
@@ -2712,7 +4008,7 @@ impl Evaluator {
     fn eval_comparison_or_logical(
         &mut self,
         b: &BinaryOp,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         match b.op {
             BinOp::And => {
@@ -2747,10 +4043,18 @@ impl Evaluator {
                 let rhs = self.eval_expr(&b.rhs, local_scope)?;
                 Ok(ConfigValue::Bool(lhs != rhs))
             }
-            BinOp::Lt => self.eval_numeric_cmp(b, local_scope, |a, b| a < b, |a, b| a < b),
-            BinOp::Gt => self.eval_numeric_cmp(b, local_scope, |a, b| a > b, |a, b| a > b),
-            BinOp::LtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a <= b, |a, b| a <= b),
-            BinOp::GtEq => self.eval_numeric_cmp(b, local_scope, |a, b| a >= b, |a, b| a >= b),
+            BinOp::Lt => {
+                self.eval_numeric_cmp(b, local_scope, |a, b| a < b, |a, b| a < b, |a, b| a < b)
+            }
+            BinOp::Gt => {
+                self.eval_numeric_cmp(b, local_scope, |a, b| a > b, |a, b| a > b, |a, b| a > b)
+            }
+            BinOp::LtEq => {
+                self.eval_numeric_cmp(b, local_scope, |a, b| a <= b, |a, b| a <= b, |a, b| a <= b)
+            }
+            BinOp::GtEq => {
+                self.eval_numeric_cmp(b, local_scope, |a, b| a >= b, |a, b| a >= b, |a, b| a >= b)
+            }
             _ => unreachable!(),
         }
     }
@@ -2758,14 +4062,20 @@ impl Evaluator {
     fn eval_numeric_cmp(
         &mut self,
         b: &BinaryOp,
-        local_scope: &HashMap<String, ConfigValue>,
+        local_scope: &mut HashMap<String, ConfigValue>,
         int_cmp: impl Fn(i64, i64) -> bool,
         float_cmp: impl Fn(f64, f64) -> bool,
+        uint_cmp: impl Fn(u64, u64) -> bool,
     ) -> EvalResult_ {
         let lhs = self.eval_expr(&b.lhs, local_scope)?;
         let rhs = self.eval_expr(&b.rhs, local_scope)?;
         match (lhs, rhs) {
             (ConfigValue::Int(l), ConfigValue::Int(r)) => Ok(ConfigValue::Bool(int_cmp(l, r))),
+            (ConfigValue::UInt(l), ConfigValue::UInt(r)) => Ok(ConfigValue::Bool(uint_cmp(l, r))),
+            (ConfigValue::Fixed(l), ConfigValue::Fixed(r)) => match l.checked_binary(b.op, r) {
+                Some(crate::numeric::FixedOutcome::Bool(value)) => Ok(ConfigValue::Bool(value)),
+                _ => unreachable!("typechecker ensures fixed-width comparison"),
+            },
             (ConfigValue::Float(l), ConfigValue::Float(r)) => {
                 Ok(ConfigValue::Bool(float_cmp(l, r)))
             }
@@ -2778,6 +4088,8 @@ fn shell_scalar_to_string(value: ConfigValue) -> Result<String, EvalErr> {
     match value {
         ConfigValue::Str(value) => Ok(value),
         ConfigValue::Int(value) => Ok(value.to_string()),
+        ConfigValue::UInt(value) => Ok(value.to_string()),
+        ConfigValue::Fixed(value) => Ok(value.display()),
         ConfigValue::Float(value) => Ok(value.to_string()),
         ConfigValue::Bool(value) => Ok(value.to_string()),
         other => Err(EvalErr::TypeMismatch {
@@ -2847,6 +4159,13 @@ fn lower_shell_command(command: &ShellCommandExpr) -> spar_command::CommandPlan 
             })
             .collect(),
         background: command.background,
+        glob_args: command
+            .args
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| word.glob)
+            .map(|(index, _)| index)
+            .collect(),
     }
 }
 
@@ -2877,7 +4196,7 @@ pub fn execute_shell_plan(plan: &spar_command::ShellPlan) -> std::io::Result<She
 /// with `spar-process`'s ordinary "not found" error instead of this one.
 /// Deliberately conservative: a name left off this list just falls through
 /// to the normal not-found error rather than risking a wrong claim.
-fn is_shell_only_builtin(name: &str) -> bool {
+pub(crate) fn is_shell_only_builtin(name: &str) -> bool {
     matches!(
         name,
         "alias"
@@ -3062,7 +4381,7 @@ impl Evaluator {
             .filter_map(|parameter| bound_arguments.get(&parameter.name).cloned())
             .collect();
         self.pending_promises.push(PendingPromise {
-            handle,
+            handle: handle.clone(),
             import_alias,
             group,
             function,
@@ -3071,40 +4390,179 @@ impl Evaluator {
         Ok(ConfigValue::Promise(handle))
     }
 
-    /// `Struct(field: value, ...)` outside function bodies: clone the struct's
-    /// canonical section and apply the named overrides.
+    /// Evaluate a named struct construction in module/config expressions.
+    /// Marked constructors receive a partial `self` after field defaults run.
     fn eval_struct_constructor(
         &mut self,
         name: &str,
+        type_arguments: &[SparType],
         args: &[CallArg],
         call_span: &Span,
-        caller_scope: &HashMap<String, ConfigValue>,
+        caller_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
-        let path = vec![name.to_string()];
-        let mut section =
-            self.eval_section_by_path(&path)
-                .ok_or_else(|| EvalErr::PathNotFound {
-                    path: name.to_string(),
+        let declaration = self
+            .program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TopLevelItem::Struct(decl) if decl.name == name => Some(decl.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| EvalErr::PathNotFound {
+                path: name.to_string(),
+                span: call_span.clone(),
+            })?;
+        let constructor = if let Some((_, entry)) = self.symbols.constructor_for(name) {
+            Some(
+                self.program
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        TopLevelItem::Impl(implementation) => implementation
+                            .methods
+                            .iter()
+                            .find(|method| method.function.name_span == entry.function.span)
+                            .map(|method| method.function.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| EvalErr::Fatal {
+                        message: format!("resolved constructor body for '{name}' is unavailable"),
+                        span: call_span.clone(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let supplied = self.eval_explicit_args(args, caller_scope)?;
+        // Guard against a struct whose own default field values (directly,
+        // or via another struct's defaults) construct it again — without
+        // this, two structs whose defaults reference each other via
+        // `Other()` constructor calls recurse until the stack overflows
+        // instead of reporting a cyclic reference. Mirrors the
+        // `evaluating_structs` guard `eval_struct_by_path` already uses for
+        // the bare-name (no-call) nested-field-access path.
+        let cycle_key = vec![name.to_string()];
+        if self.evaluating_structs.contains(&cycle_key) {
+            return Err(EvalErr::CyclicRef {
+                name: name.to_string(),
+                span: call_span.clone(),
+            });
+        }
+        self.evaluating_structs.insert(cycle_key.clone());
+        let result = (|| {
+            let declared_fields = declaration.type_decl().fields;
+            let mut fields = indexmap::IndexMap::new();
+            for field in &declared_fields {
+                let value = if constructor.is_none() {
+                    supplied.get(&field.name).cloned()
+                } else {
+                    None
+                };
+                let value = match value {
+                    Some(value) => value,
+                    None => match &field.default {
+                        Some(default) => self.eval_expr(default, &mut HashMap::new())?,
+                        None if constructor.is_some() => continue,
+                        None => {
+                            return Err(EvalErr::Fatal {
+                                message: format!(
+                                    "struct '{name}' is missing required field '{}'",
+                                    field.name
+                                ),
+                                span: call_span.clone(),
+                            });
+                        }
+                    },
+                };
+                fields.insert(field.name.clone(), value);
+            }
+            let mut result =
+                self.named_value(name, NominalKind::Struct, ConfigValue::Object(fields));
+            if let ConfigValue::Nominal(nominal) = &mut result {
+                nominal.type_arguments = type_arguments.to_vec();
+            }
+            if let Some(constructor) = constructor {
+                let mut bound = supplied;
+                bound.insert("self".into(), result);
+                let allowed = declared_fields
+                    .iter()
+                    .map(|field| field.name.clone())
+                    .collect();
+                let previous = self.constructor_fields.replace(allowed);
+                let execution = (|| {
+                    self.eval_default_args(&constructor, &mut bound)?;
+                    self.eval_declared_function_body(&constructor, &mut bound)
+                })();
+                self.constructor_fields = previous;
+                execution?;
+                result = bound.remove("self").ok_or_else(|| EvalErr::Fatal {
+                    message: "constructor is missing self".into(),
                     span: call_span.clone(),
                 })?;
-        for (field, value) in self.eval_explicit_args(args, caller_scope)? {
-            if !section.contains_key(&field) {
-                return Err(EvalErr::Fatal {
-                    message: format!("struct '{name}' has no field '{field}'"),
-                    span: call_span.clone(),
-                });
+                let ConfigValue::Nominal(nominal) = &result else {
+                    return Err(EvalErr::Fatal {
+                        message: "constructor replaced self".into(),
+                        span: call_span.clone(),
+                    });
+                };
+                let ConfigValue::Object(values) = &nominal.value else {
+                    return Err(EvalErr::Fatal {
+                        message: "constructor self has no fields".into(),
+                        span: call_span.clone(),
+                    });
+                };
+                for field in &declared_fields {
+                    if !values.contains_key(&field.name) {
+                        return Err(EvalErr::Fatal {
+                            message: format!(
+                                "constructor left field '{}' uninitialized",
+                                field.name
+                            ),
+                            span: call_span.clone(),
+                        });
+                    }
+                }
             }
-            section.insert(field, value);
+            Ok(result)
+        })();
+        self.evaluating_structs.remove(&cycle_key);
+        result
+    }
+
+    fn selected_overload(&self, name: &str, call_span: &Span) -> Option<Span> {
+        if !self.symbols.overloads.contains_key(name) {
+            return None;
         }
-        Ok(ConfigValue::Section(section))
+        self.symbols
+            .overload_selections
+            .lock()
+            .expect("selection lock")
+            .iter()
+            .find(|((file, start, _), _)| *file == call_span.file && *start == call_span.start)
+            .map(|(_, declaration)| declaration.clone())
     }
 
     fn eval_call(
         &mut self,
         name: &str,
+        type_arguments: &[SparType],
         args: &[CallArg],
         call_span: &Span,
-        caller_scope: &HashMap<String, ConfigValue>,
+        caller_scope: &mut HashMap<String, ConfigValue>,
+    ) -> EvalResult_ {
+        crate::recursion::with_stack(|| {
+            self.eval_call_inner(name, type_arguments, args, call_span, caller_scope)
+        })
+    }
+
+    #[inline(never)]
+    fn eval_call_inner(
+        &mut self,
+        name: &str,
+        type_arguments: &[SparType],
+        args: &[CallArg],
+        call_span: &Span,
+        caller_scope: &mut HashMap<String, ConfigValue>,
     ) -> EvalResult_ {
         if name == "panic" {
             let message = args
@@ -3131,7 +4589,41 @@ impl Evaluator {
         }
         self.call_depth += 1;
 
+        let selected = self.selected_overload(name, call_span);
+        if self.symbols.overloads.contains_key(name) && selected.is_none() {
+            self.call_depth -= 1;
+            return Err(EvalErr::Fatal {
+                message: format!("missing checked overload selection for '{name}'"),
+                span: call_span.clone(),
+            });
+        }
+
         let segments: Vec<&str> = name.split("::").collect();
+
+        if let Some((enum_name, variant, declared)) = self.symbols.enum_constructor(name) {
+            let supplied = self.eval_explicit_args(args, caller_scope)?;
+            let mut fields = indexmap::IndexMap::new();
+            fields.insert(
+                crate::runtime::VARIANT_TAG.into(),
+                ConfigValue::Str(variant.clone()),
+            );
+            for (field, _) in declared {
+                let value = supplied
+                    .get(&field)
+                    .cloned()
+                    .ok_or_else(|| EvalErr::Fatal {
+                        message: format!("enum variant '{name}' is missing field '{field}'"),
+                        span: call_span.clone(),
+                    })?;
+                fields.insert(field, value);
+            }
+            self.call_depth -= 1;
+            return Ok(self.named_value(
+                &enum_name,
+                NominalKind::Enum(variant),
+                ConfigValue::Object(fields),
+            ));
+        }
 
         if segments.len() == 3 {
             // Cross-file functionGroup call: alias::Group::fn(args)
@@ -3145,7 +4637,11 @@ impl Evaluator {
                             return g
                                 .functions
                                 .iter()
-                                .find(|f| f.name == fn_name && !f.is_private)
+                                .find(|f| {
+                                    f.name == fn_name
+                                        && !f.is_private
+                                        && selected.as_ref().is_none_or(|span| f.name_span == *span)
+                                })
                                 .cloned();
                         }
                     }
@@ -3163,7 +4659,8 @@ impl Evaluator {
                             &local_scope,
                         );
                     }
-                    let mut sub = Evaluator::new(imported.symbols, imported.program);
+                    let mut sub = Evaluator::new(imported.symbols, imported.program)
+                        .with_module_identity(imported.identity);
                     sub.imported_programs = imported.imports;
                     sub.hosts = self.hosts.clone();
                     sub.natives = self.natives.clone();
@@ -3181,7 +4678,7 @@ impl Evaluator {
                     sub.call_depth = self.call_depth;
                     let result = (|| {
                         sub.eval_default_args(&fd, &mut local_scope)?;
-                        sub.eval_func_stmts(&fd.body.stmts.clone(), &mut local_scope)
+                        sub.eval_declared_function_body(&fd, &mut local_scope)
                     })();
                     self.runtime_context = std::mem::replace(
                         &mut sub.runtime_context,
@@ -3208,7 +4705,14 @@ impl Evaluator {
             let group_call = self.program.items.iter().find_map(|item| {
                 if let TopLevelItem::FunctionGroup(g) = item {
                     if g.name == ns {
-                        return g.functions.iter().find(|f| f.name == fn_name).cloned();
+                        return g
+                            .functions
+                            .iter()
+                            .find(|f| {
+                                f.name == fn_name
+                                    && selected.as_ref().is_none_or(|span| f.name_span == *span)
+                            })
+                            .cloned();
                     }
                 }
                 None
@@ -3227,7 +4731,7 @@ impl Evaluator {
                 }
                 self.eval_default_args(&fd, &mut local_scope)?;
                 let result = self
-                    .eval_func_stmts(&fd.body.stmts.clone(), &mut local_scope)?
+                    .eval_declared_function_body(&fd, &mut local_scope)?
                     .into_return()
                     .unwrap_or(ConfigValue::Int(0));
                 self.call_depth -= 1;
@@ -3238,7 +4742,10 @@ impl Evaluator {
             if let Some(imported) = self.imported_programs.get(ns).cloned() {
                 let func_decl = imported.program.items.iter().find_map(|item| {
                     if let TopLevelItem::Function(f) = item {
-                        if f.name == fn_name && !f.is_private {
+                        if f.name == fn_name
+                            && !f.is_private
+                            && selected.as_ref().is_none_or(|span| f.name_span == *span)
+                        {
                             return Some(f.clone());
                         }
                     }
@@ -3256,7 +4763,8 @@ impl Evaluator {
                             &local_scope,
                         );
                     }
-                    let mut sub = Evaluator::new(imported.symbols, imported.program);
+                    let mut sub = Evaluator::new(imported.symbols, imported.program)
+                        .with_module_identity(imported.identity);
                     sub.imported_programs = imported.imports;
                     sub.hosts = self.hosts.clone();
                     sub.natives = self.natives.clone();
@@ -3274,7 +4782,7 @@ impl Evaluator {
                     sub.call_depth = self.call_depth;
                     let result = (|| {
                         sub.eval_default_args(&fd, &mut local_scope)?;
-                        sub.eval_func_stmts(&fd.body.stmts.clone(), &mut local_scope)
+                        sub.eval_declared_function_body(&fd, &mut local_scope)
                     })();
                     self.runtime_context = std::mem::replace(
                         &mut sub.runtime_context,
@@ -3339,7 +4847,7 @@ impl Evaluator {
         // 1 segment: local plain function call.
         let func_decl = self.program.items.iter().find_map(|item| {
             if let TopLevelItem::Function(f) = item {
-                if f.name == name {
+                if f.name == name && selected.as_ref().is_none_or(|span| f.name_span == *span) {
                     return Some(f.clone());
                 }
             }
@@ -3349,7 +4857,13 @@ impl Evaluator {
             // Not a function: a canonical struct called as a constructor.
             // The resolver guarantees one of the two exists.
             self.call_depth -= 1;
-            return self.eval_struct_constructor(name, args, call_span, caller_scope);
+            return self.eval_struct_constructor(
+                name,
+                type_arguments,
+                args,
+                call_span,
+                caller_scope,
+            );
         };
 
         let mut local_scope = self.eval_explicit_args(args, caller_scope)?;
@@ -3366,7 +4880,7 @@ impl Evaluator {
         self.eval_default_args(&func_decl, &mut local_scope)?;
 
         let result = self
-            .eval_func_stmts(&func_decl.body.stmts.clone(), &mut local_scope)?
+            .eval_declared_function_body(&func_decl, &mut local_scope)?
             .into_return()
             // resolver ensures every path returns, except a `void`
             // function's implicit fallthrough, whose value a caller can
@@ -3380,7 +4894,7 @@ impl Evaluator {
     fn eval_explicit_args(
         &mut self,
         args: &[CallArg],
-        caller_scope: &HashMap<String, ConfigValue>,
+        caller_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<HashMap<String, ConfigValue>, EvalErr> {
         let mut local_scope = HashMap::new();
         for arg in args {
@@ -3400,11 +4914,27 @@ impl Evaluator {
                 continue;
             }
             if let Some(default) = &param.default {
-                let value = self.eval_expr(default, &HashMap::new())?;
+                let value = self.eval_expr(default, &mut HashMap::new())?;
                 local_scope.insert(param.name.clone(), value);
             }
         }
         Ok(())
+    }
+
+    fn eval_declared_function_body(
+        &mut self,
+        function: &FunctionDecl,
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> Result<StatementFlow, EvalErr> {
+        let shell_result = matches!(&function.ret, SparType::Applied { name, arguments } if name == "ShellResult" && arguments.len() == 2);
+        let previous_depth =
+            std::mem::replace(&mut self.shell_result_depth, usize::from(shell_result));
+        let result = match self.eval_func_stmts(&function.body.stmts, local_scope) {
+            Err(EvalErr::Return(value)) => Ok(StatementFlow::Return(value)),
+            other => other,
+        };
+        self.shell_result_depth = previous_depth;
+        result
     }
 
     fn eval_func_stmts(
@@ -3412,14 +4942,97 @@ impl Evaluator {
         stmts: &[FuncStmt],
         local_scope: &mut HashMap<String, ConfigValue>,
     ) -> Result<StatementFlow, EvalErr> {
+        match self.eval_func_stmts_inner(stmts, local_scope) {
+            Err(EvalErr::Break) => Ok(StatementFlow::Break),
+            Err(EvalErr::Continue) => Ok(StatementFlow::Continue),
+            other => other,
+        }
+    }
+
+    fn eval_func_stmts_inner(
+        &mut self,
+        stmts: &[FuncStmt],
+        local_scope: &mut HashMap<String, ConfigValue>,
+    ) -> Result<StatementFlow, EvalErr> {
         for stmt in stmts {
             match stmt {
+                FuncStmt::TupleBinding {
+                    names, value, span, ..
+                } => {
+                    let value = self.eval_expr(value, local_scope)?;
+                    let ConfigValue::List(items) = value else {
+                        return Err(EvalErr::Fatal {
+                            message: "tuple binding requires a tuple".into(),
+                            span: span.clone(),
+                        });
+                    };
+                    if items.len() != names.len() {
+                        return Err(EvalErr::Fatal {
+                            message: "tuple binding length mismatch".into(),
+                            span: span.clone(),
+                        });
+                    }
+                    for ((name, _), item) in names.iter().zip(items) {
+                        local_scope.insert(name.clone(), item);
+                    }
+                }
                 FuncStmt::LocalVar(lv) => {
                     let val = self.eval_expr(&lv.value.clone(), local_scope)?;
                     local_scope.insert(lv.name.clone(), val);
                 }
-                FuncStmt::Expression(expr, _) => {
-                    self.eval_expr(expr, local_scope)?;
+                FuncStmt::Expression(expr, span) => {
+                    // Where the statement's first command was written, so a
+                    // spawn failure points at it instead of the whole block.
+                    let first_command_span = match expr {
+                        Expr::Shell(shell) => shell.steps.first().map(|(_, step)| match step {
+                            ShellStep::Command(command) => command.program.span.clone(),
+                            ShellStep::Pipeline(commands) => commands
+                                .first()
+                                .map(|command| command.program.span.clone())
+                                .unwrap_or_else(|| span.clone()),
+                            ShellStep::MixedPipeline(_) => span.clone(),
+                        }),
+                        _ => None,
+                    };
+                    let value = self.eval_expr(expr, local_scope)?;
+                    if self.shell_result_depth > 0 || matches!(expr, Expr::Shell(s) if s.run_now) {
+                        if let ConfigValue::Shell(mut plan) = value {
+                            let cwd = spar_command::WorkingDirectory::Path(
+                                self.runtime_context.cwd().to_string_lossy().into_owned(),
+                            );
+                            for (_, step) in &mut plan.steps {
+                                match step {
+                                    spar_command::Step::Command(command) => {
+                                        if command.cwd.is_none() {
+                                            command.cwd = Some(cwd.clone());
+                                        }
+                                    }
+                                    spar_command::Step::Pipeline(pipeline) => {
+                                        for command in &mut pipeline.commands {
+                                            if command.cwd.is_none() {
+                                                command.cwd = Some(cwd.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let options = spar_process::ExecutionOptions {
+                                environment: Some(self.runtime_context.environment_pairs()),
+                                ..spar_process::ExecutionOptions::default()
+                            };
+                            let outcome = execute_shell_plan_with_options(&plan, &options)
+                                .map_err(|error| EvalErr::Fatal {
+                                    message: crate::error::shell_spawn_message(
+                                        plan_first_program(&plan),
+                                        &error,
+                                    ),
+                                    span: first_command_span
+                                        .clone()
+                                        .unwrap_or_else(|| span.clone()),
+                                })?;
+                            self.runtime_context.set_last_exit_code(outcome.exit_code);
+                        }
+                    }
                 }
                 FuncStmt::Assignment { name, value, .. } => {
                     let value = self.eval_expr(value, local_scope)?;
@@ -3436,10 +5049,16 @@ impl Evaluator {
                     span,
                 } => {
                     let value = self.eval_expr(value, local_scope)?;
+                    let initializing_field = base == "self"
+                        && fields.len() == 1
+                        && self
+                            .constructor_fields
+                            .as_ref()
+                            .is_some_and(|allowed| allowed.contains(&fields[0]));
                     if let Some(target) = local_scope.get_mut(base) {
-                        assign_config_field_path(target, fields, value, span)?;
+                        assign_config_field_path(target, fields, value, span, initializing_field)?;
                     } else if let Some(target) = self.global_cache.get_mut(base) {
-                        assign_config_field_path(target, fields, value, span)?;
+                        assign_config_field_path(target, fields, value, span, false)?;
                     } else {
                         return Err(EvalErr::PathNotFound {
                             path: base.clone(),
@@ -3454,15 +5073,6 @@ impl Evaluator {
                         // bare `return;` just needs any placeholder here.
                         ReturnValue::Void => ConfigValue::Int(0),
                         ReturnValue::Expr(e) => self.eval_expr(&e.clone(), local_scope)?,
-                        ReturnValue::SectionBlock(fields) => {
-                            let fields = fields.clone();
-                            let mut map = indexmap::IndexMap::new();
-                            for rf in &fields {
-                                let v = self.eval_expr(&rf.value, local_scope)?;
-                                map.insert(rf.name.clone(), v);
-                            }
-                            ConfigValue::Section(map)
-                        }
                     };
                     return Ok(StatementFlow::Return(val));
                 }
@@ -3477,7 +5087,12 @@ impl Evaluator {
                                 return Ok(flow);
                             }
                         }
-                        Err(error @ EvalErr::Fatal { .. }) => return Err(error),
+                        Err(
+                            error @ (EvalErr::Fatal { .. }
+                            | EvalErr::Return(_)
+                            | EvalErr::Break
+                            | EvalErr::Continue),
+                        ) => return Err(error),
                         Err(error) => {
                             restore_block_scope(local_scope, &body_snapshot, &statement.body, None);
                             let handler_snapshot = local_scope.clone();
@@ -3518,7 +5133,15 @@ impl Evaluator {
                 FuncStmt::For(statement) => {
                     let items = match self.eval_expr(&statement.iterable, local_scope)? {
                         ConfigValue::List(items) => items,
-                        _ => unreachable!("typechecker ensures for-loop iterable is a list"),
+                        other => {
+                            return Err(EvalErr::Fatal {
+                                message: format!(
+                                    "a `for` loop iterates a list, found {}",
+                                    other.type_name()
+                                ),
+                                span: statement.span.clone(),
+                            })
+                        }
                     };
                     for (index, item) in items.into_iter().enumerate() {
                         let snapshot = local_scope.clone();
@@ -3551,6 +5174,26 @@ impl Evaluator {
                         }
                     }
                 }
+                FuncStmt::While(statement) => loop {
+                    if let Some(condition) = &statement.condition {
+                        match self.eval_expr(condition, local_scope) {
+                            Ok(ConfigValue::Bool(true)) => {}
+                            Ok(ConfigValue::Bool(false)) | Err(EvalErr::Break) => break,
+                            Err(EvalErr::Continue) => continue,
+                            Err(error) => return Err(error),
+                            Ok(_) => unreachable!("typechecker ensures bool loop condition"),
+                        }
+                    }
+                    let snapshot = local_scope.clone();
+                    let body = statement.body.clone();
+                    let flow = self.eval_func_stmts(&body, local_scope)?;
+                    restore_block_scope(local_scope, &snapshot, &body, None);
+                    match flow {
+                        StatementFlow::Normal | StatementFlow::Continue => {}
+                        StatementFlow::Break => break,
+                        flow @ StatementFlow::Return(_) => return Ok(flow),
+                    }
+                },
                 FuncStmt::If(if_stmt) => {
                     let cond = self.eval_expr(&if_stmt.condition.clone(), local_scope)?;
                     let branch = match cond {
@@ -3577,6 +5220,7 @@ fn assign_config_field_path(
     fields: &[String],
     value: ConfigValue,
     span: &Span,
+    allow_new_field: bool,
 ) -> Result<(), EvalErr> {
     let Some((field, rest)) = fields.split_first() else {
         return Err(EvalErr::Fatal {
@@ -3585,29 +5229,87 @@ fn assign_config_field_path(
         });
     };
     let got = target.type_name();
-    let ConfigValue::Section(section) = target else {
+    if let ConfigValue::Nominal(nominal) = target {
+        if nominal.kind == NominalKind::Struct {
+            if nominal
+                .private_fields
+                .iter()
+                .any(|private| private == field)
+                && !private_nominal_access_allowed(
+                    &nominal.identity,
+                    nominal.private_owner_file,
+                    span,
+                )
+            {
+                return Err(EvalErr::Fatal {
+                    message: format!("field '{field}' is private"),
+                    span: span.clone(),
+                });
+            }
+            return assign_config_field_path(
+                &mut nominal.value,
+                fields,
+                value,
+                span,
+                allow_new_field,
+            );
+        }
+    }
+    let ConfigValue::Object(object) = target else {
         return Err(EvalErr::TypeMismatch {
-            expected: "section",
+            expected: "Record/struct",
             got,
         });
     };
     if rest.is_empty() {
-        if !section.contains_key(field) {
+        if !allow_new_field && !object.contains_key(field) {
             return Err(EvalErr::PathNotFound {
                 path: field.clone(),
                 span: span.clone(),
             });
         }
-        section.insert(field.clone(), value);
+        object.insert(field.clone(), value);
         return Ok(());
     }
-    let nested = section
-        .get_mut(field)
-        .ok_or_else(|| EvalErr::PathNotFound {
-            path: field.clone(),
-            span: span.clone(),
-        })?;
-    assign_config_field_path(nested, rest, value, span)
+    let nested = object.get_mut(field).ok_or_else(|| EvalErr::PathNotFound {
+        path: field.clone(),
+        span: span.clone(),
+    })?;
+    assign_config_field_path(nested, rest, value, span, false)
+}
+
+fn object_field(value: ConfigValue, field: &str, span: &Span) -> EvalResult_ {
+    match value {
+        ConfigValue::Nominal(nominal) => {
+            if nominal
+                .private_fields
+                .iter()
+                .any(|private| private == field)
+                && !private_nominal_access_allowed(
+                    &nominal.identity,
+                    nominal.private_owner_file,
+                    span,
+                )
+            {
+                return Err(EvalErr::Fatal {
+                    message: format!("field '{field}' is private"),
+                    span: span.clone(),
+                });
+            }
+            object_field(nominal.value, field, span)
+        }
+        ConfigValue::Object(map) => map
+            .get(field)
+            .cloned()
+            .ok_or_else(|| EvalErr::PathNotFound {
+                path: field.to_string(),
+                span: span.clone(),
+            }),
+        other => Err(EvalErr::TypeMismatch {
+            expected: "Record/struct",
+            got: other.type_name(),
+        }),
+    }
 }
 
 fn restore_block_scope(
@@ -3618,9 +5320,12 @@ fn restore_block_scope(
 ) {
     let mut declared: Vec<&str> = statements
         .iter()
-        .filter_map(|statement| match statement {
-            FuncStmt::LocalVar(declaration) => Some(declaration.name.as_str()),
-            _ => None,
+        .flat_map(|statement| match statement {
+            FuncStmt::LocalVar(declaration) => vec![declaration.name.as_str()],
+            FuncStmt::TupleBinding { names, .. } => {
+                names.iter().map(|(name, _)| name.as_str()).collect()
+            }
+            _ => Vec::new(),
         })
         .collect();
     if let Some(binding) = loop_binding {
@@ -3642,6 +5347,19 @@ fn restore_block_scope(
         } else {
             scope.remove(name);
         }
+    }
+}
+
+/// First program of a shell plan, for error messages.
+fn plan_first_program(plan: &spar_command::ShellPlan) -> &str {
+    match plan.steps.first() {
+        Some((_, spar_command::Step::Command(command))) => command.program.as_str(),
+        Some((_, spar_command::Step::Pipeline(pipeline))) => pipeline
+            .commands
+            .first()
+            .map(|command| command.program.as_str())
+            .unwrap_or(""),
+        None => "",
     }
 }
 
@@ -3678,21 +5396,39 @@ mod tests {
         result.globals[name].clone()
     }
 
-    fn section_field(result: &EvalResult, path: &[&str], field: &str) -> ConfigValue {
-        let key: Vec<String> = path.iter().map(|s| s.to_string()).collect();
-        result.sections[&key][field].clone()
+    fn output_struct<'a>(
+        result: &'a EvalResult,
+        name: &str,
+    ) -> &'a indexmap::IndexMap<String, ConfigValue> {
+        let ConfigValue::Object(root) = &result.globals["sparOutput"] else {
+            panic!("expected output root")
+        };
+        let ConfigValue::Nominal(nominal) = &root[name] else {
+            panic!("expected nominal struct value")
+        };
+        assert_eq!(nominal.identity.name, name);
+        assert_eq!(nominal.kind, NominalKind::Struct);
+        let ConfigValue::Object(fields) = &nominal.value else {
+            panic!("expected struct fields")
+        };
+        fields
+    }
+
+    fn struct_field(result: &EvalResult, path: &[&str], field: &str) -> ConfigValue {
+        output_struct(result, path[0])[field].clone()
     }
 
     #[test]
     fn section_complete_when_var_references_its_field() {
         let src = r#"
-[Man]{ aster: int = 6; };
-[MetaData]{
-    tool:    str = "stackforge";
-    version: int = Man.aster;
+struct Man { aster: int = 6; };
+struct MetaData {
+    tool:    string = "stackforge";
+    version: int = Man().aster;
     flag:    bool = false;
 };
-var x: str = MetaData.tool;
+var x: string = MetaData().tool;
+var sparOutput: Record = { Man: Man(); MetaData: MetaData(); };
 "#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
@@ -3701,10 +5437,7 @@ var x: str = MetaData.tool;
             .unwrap();
         let result = Evaluator::evaluate(&program, &symbols).unwrap();
 
-        let metadata = result
-            .sections
-            .get(&vec!["MetaData".to_string()])
-            .expect("MetaData section must exist in EvalResult");
+        let metadata = output_struct(&result, "MetaData");
 
         assert!(
             metadata.contains_key("tool"),
@@ -3721,10 +5454,10 @@ var x: str = MetaData.tool;
     }
 
     #[test]
-    fn variable_can_reference_section_field_correctly() {
+    fn variable_can_reference_struct_field_correctly() {
         let src = r#"
-[Config]{ host: str = "localhost"; };
-var endpoint: str = Config.host;
+struct Config { host: string = "localhost"; };
+var endpoint: string = Config().host;
 "#;
         let tokens = crate::lexer::Lexer::new(src).tokenize().unwrap();
         let program = crate::parser::Parser::new(tokens).parse().unwrap();
@@ -3737,11 +5470,6 @@ var endpoint: str = Config.host;
             result.globals.get("endpoint"),
             Some(&ConfigValue::Str("localhost".to_string()))
         );
-        assert!(result
-            .sections
-            .get(&vec!["Config".to_string()])
-            .unwrap()
-            .contains_key("host"));
     }
 
     #[test]
@@ -3771,7 +5499,7 @@ var endpoint: str = Config.host;
 
     #[test]
     fn test_string_literal() {
-        let r = eval_ok(r#"var x: str = "keel";"#);
+        let r = eval_ok(r#"var x: string = "keel";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("keel".into()));
     }
 
@@ -3816,7 +5544,7 @@ var endpoint: str = Config.host;
 
     #[test]
     fn test_string_concatenation() {
-        let r = eval_ok(r#"var x: str = "hel" + "lo";"#);
+        let r = eval_ok(r#"var x: string = "hel" + "lo";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("hello".into()));
     }
 
@@ -3824,8 +5552,8 @@ var endpoint: str = Config.host;
     fn test_string_interpolation_str_ref() {
         let r = eval_ok(
             r#"
-            var name: str = "world";
-            var msg: str = "hello ${global.name}";
+            var name: string = "world";
+            var msg: string = "hello ${global.name}";
         "#,
         );
         assert_eq!(global(&r, "msg"), ConfigValue::Str("hello world".into()));
@@ -3836,7 +5564,7 @@ var endpoint: str = Config.host;
         let r = eval_ok(
             r#"
             var port: int = 3000;
-            var bind: str = "0.0.0.0:${global.port}";
+            var bind: string = "0.0.0.0:${global.port}";
         "#,
         );
         assert_eq!(global(&r, "bind"), ConfigValue::Str("0.0.0.0:3000".into()));
@@ -3844,20 +5572,20 @@ var endpoint: str = Config.host;
 
     #[test]
     fn test_str_coercion_of_int() {
-        let r = eval_ok("var x: str = str(42);");
+        let r = eval_ok("var x: string = string(value: 42);");
         assert_eq!(global(&r, "x"), ConfigValue::Str("42".into()));
     }
 
     #[test]
     fn test_str_coercion_of_bool() {
-        let r = eval_ok("var x: str = str(true);");
+        let r = eval_ok("var x: string = string(value: true);");
         assert_eq!(global(&r, "x"), ConfigValue::Str("true".into()));
     }
 
     #[test]
     fn test_env_var_set() {
         std::env::set_var("SPAR_TEST_VAR", "hello");
-        let r = eval_ok(r#"var x: str = env("SPAR_TEST_VAR");"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_VAR");"#);
         std::env::remove_var("SPAR_TEST_VAR");
         assert_eq!(global(&r, "x"), ConfigValue::Str("hello".into()));
     }
@@ -3865,7 +5593,7 @@ var endpoint: str = Config.host;
     #[test]
     fn test_env_var_missing_error() {
         std::env::remove_var("SPAR_TEST_MISSING_XYZ");
-        let errs = eval_err(r#"var x: str = env("SPAR_TEST_MISSING_XYZ");"#);
+        let errs = eval_err(r#"var x: string = env(name: "SPAR_TEST_MISSING_XYZ");"#);
         assert!(
             errs.iter()
                 .any(|e| e.contains("not set") || e.contains("EnvVar")),
@@ -3876,7 +5604,7 @@ var endpoint: str = Config.host;
     #[test]
     fn test_env_fallback_var_set() {
         std::env::set_var("SPAR_TEST_VAR2", "set");
-        let r = eval_ok(r#"var x: str = env("SPAR_TEST_VAR2") ?? "default";"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_VAR2") ?? "default";"#);
         std::env::remove_var("SPAR_TEST_VAR2");
         assert_eq!(global(&r, "x"), ConfigValue::Str("set".into()));
     }
@@ -3884,7 +5612,7 @@ var endpoint: str = Config.host;
     #[test]
     fn test_env_fallback_var_missing() {
         std::env::remove_var("SPAR_TEST_MISSING_XYZ");
-        let r = eval_ok(r#"var x: str = env("SPAR_TEST_MISSING_XYZ") ?? "default";"#);
+        let r = eval_ok(r#"var x: string = env(name: "SPAR_TEST_MISSING_XYZ") ?? "default";"#);
         assert_eq!(global(&r, "x"), ConfigValue::Str("default".into()));
     }
 
@@ -3901,17 +5629,27 @@ var endpoint: str = Config.host;
     }
 
     #[test]
-    fn test_namespace_ref_section_field() {
-        let r = eval_ok("[Db]{ pool: int = 5; }; var p: int = Db.pool;");
+    fn test_namespace_ref_struct_field() {
+        let r = eval_ok("struct Db { pool: int = 5; }; var p: int = Db().pool;");
         assert_eq!(global(&r, "p"), ConfigValue::Int(5));
     }
 
     #[test]
-    fn test_namespace_ref_nested_section_field_3seg() {
+    fn test_namespace_ref_nested_record_field_3seg() {
+        // Bare `Server.rateLimit.enabled` (no instance call) is gone along
+        // with struct-as-namespace access generally — `Server().rateLimit.enabled`
+        // is the replacement, but only types cleanly through named-struct
+        // fields end to end: a `Record`-typed intermediate field makes the
+        // final `.enabled` access dynamically-typed, needing a `.asBool()`
+        // bridge that this test's bare `eval_ok` (interpreted, not
+        // compiled) evaluator can't run — method calls require the
+        // compiled runtime. Use a named `RateLimit` struct instead so the
+        // whole chain stays statically typed.
         let r = eval_ok(
             r#"
-            [Server]{ rateLimit: section = { enabled: bool = true; }; };
-            var isDone: bool = Server.rateLimit.enabled;
+            struct RateLimit { enabled: bool = true; };
+            struct Server { rateLimit: RateLimit = RateLimit(); };
+            var isDone: bool = Server().rateLimit.enabled;
         "#,
         );
         assert_eq!(global(&r, "isDone"), ConfigValue::Bool(true));
@@ -3921,7 +5659,7 @@ var endpoint: str = Config.host;
     fn test_forward_reference() {
         let r = eval_ok(
             r#"
-            var bind: str = "host:${global.port}";
+            var bind: string = "host:${global.port}";
             var port: int = 9000;
         "#,
         );
@@ -3930,63 +5668,50 @@ var endpoint: str = Config.host;
 
     #[test]
     fn test_cycle_detection_error() {
-        let errs = eval_err("var a: str = global.b; var b: str = global.a;");
+        let errs = eval_err("var a: string = global.b; var b: string = global.a;");
         assert!(errs.iter().any(|e| e.contains("cyclic")), "got: {errs:?}");
     }
 
     #[test]
-    fn test_simple_section_evaluation() {
-        let r = eval_ok(r#"[Server]{ port: int = 8080; host: str = "localhost"; };"#);
+    fn test_simple_struct_evaluation() {
+        let r = eval_ok(
+            r#"struct Server { port: int = 8080; host: string = "localhost"; }; var sparOutput: Record = { Server: Server(); };"#,
+        );
         assert_eq!(
-            section_field(&r, &["Server"], "port"),
+            struct_field(&r, &["Server"], "port"),
             ConfigValue::Int(8080)
         );
         assert_eq!(
-            section_field(&r, &["Server"], "host"),
+            struct_field(&r, &["Server"], "host"),
             ConfigValue::Str("localhost".into())
         );
     }
 
     #[test]
-    fn test_section_field_references_global() {
-        let r = eval_ok("var timeout: int = 30; [Db]{ timeout: int = global.timeout; };");
-        assert_eq!(section_field(&r, &["Db"], "timeout"), ConfigValue::Int(30));
+    fn test_struct_field_references_global() {
+        let r =
+            eval_ok("var timeout: int = 30; struct Db { timeout: int = global.timeout; }; var sparOutput: Record = { Db: Db(); };");
+        assert_eq!(struct_field(&r, &["Db"], "timeout"), ConfigValue::Int(30));
     }
 
     #[test]
     fn test_spread_merges_fields() {
-        let r = eval_ok(
-            r#"
-            [Defaults]{ workers: int = 4; timeout: int = 30; };
-            [Server]{ ...Defaults; port: int = 8080; };
-        "#,
-        );
-        assert_eq!(
-            section_field(&r, &["Server"], "workers"),
-            ConfigValue::Int(4)
-        );
-        assert_eq!(
-            section_field(&r, &["Server"], "port"),
-            ConfigValue::Int(8080)
-        );
+        let result = eval_ok("struct Defaults { workers: int = 4; timeout: int = 30; }; var server: Record = { ...Defaults(); port: 8080; };");
+        let ConfigValue::Object(server) = &result.globals["server"] else {
+            panic!("expected record");
+        };
+        assert_eq!(server["workers"], ConfigValue::Int(4));
+        assert_eq!(server["port"], ConfigValue::Int(8080));
     }
 
     #[test]
     fn test_spread_explicit_overrides_spread() {
-        let r = eval_ok(
-            r#"
-            [Defaults]{ workers: int = 4; port: int = 3000; };
-            [Server]{ ...Defaults; port: int = 8080; };
-        "#,
-        );
-        assert_eq!(
-            section_field(&r, &["Server"], "port"),
-            ConfigValue::Int(8080)
-        );
-        assert_eq!(
-            section_field(&r, &["Server"], "workers"),
-            ConfigValue::Int(4)
-        );
+        let result = eval_ok("struct Defaults { workers: int = 4; port: int = 3000; }; var server: Record = { ...Defaults(); port: 8080; };");
+        let ConfigValue::Object(server) = &result.globals["server"] else {
+            panic!("expected record");
+        };
+        assert_eq!(server["workers"], ConfigValue::Int(4));
+        assert_eq!(server["port"], ConfigValue::Int(8080));
     }
 
     #[test]
@@ -4003,25 +5728,38 @@ var endpoint: str = Config.host;
     }
 
     #[test]
-    fn nested_section_evaluated_in_sections_map() {
-        let r = eval_ok(r#"[Outer]{ inner: section = { key: str = "v"; }; };"#);
-        let nested_key = vec!["Outer".to_string(), "inner".to_string()];
-        assert!(
-            r.sections.contains_key(&nested_key),
-            "nested section must appear in EvalResult.sections"
+    fn record_field_stays_nested_value_without_hidden_struct_identity() {
+        let r = eval_ok(
+            r#"struct Outer { inner: Record = { key: "v"; }; }; var sparOutput: Record = { Outer: Outer(); };"#,
         );
-        assert_eq!(r.sections[&nested_key]["key"], ConfigValue::Str("v".into()));
+        let outer = output_struct(&r, "Outer");
+        let ConfigValue::Object(inner) = &outer["inner"] else {
+            panic!("inner must be a dynamic object value");
+        };
+        assert_eq!(inner["key"], ConfigValue::Str("v".into()));
+        assert!(!r
+            .structs
+            .contains_key(&vec!["Outer".to_string(), "inner".to_string()]));
     }
 
     #[test]
-    fn nested_section_twice_deep_evaluated() {
-        let r = eval_ok("[A]{ b: section = { c: section = { val: int = 1; }; }; };");
-        let inner_key = vec!["A".to_string(), "b".to_string(), "c".to_string()];
-        assert!(
-            r.sections.contains_key(&inner_key),
-            "two-deep nested section must appear in EvalResult.sections"
+    fn deeply_nested_records_stay_inline_values() {
+        let r = eval_ok(
+            "struct A { b: Record = { c: { val: 1; }; }; }; var sparOutput: Record = { A: A(); };",
         );
-        assert_eq!(r.sections[&inner_key]["val"], ConfigValue::Int(1));
+        let top = output_struct(&r, "A");
+        let ConfigValue::Object(b) = &top["b"] else {
+            panic!("b must be object")
+        };
+        let ConfigValue::Object(c) = &b["c"] else {
+            panic!("c must be object")
+        };
+        assert_eq!(c["val"], ConfigValue::Int(1));
+        assert_eq!(
+            r.structs.len(),
+            0,
+            "nested records must not create named struct cache entries"
+        );
     }
 
     // ── Group 5: early-return evaluator ──────────────────────────────────────
@@ -4071,25 +5809,30 @@ var endpoint: str = Config.host;
     }
 
     #[test]
-    fn section_returning_function_result_in_section_cache() {
+    fn named_struct_return_stays_a_normal_field_value() {
         let r = eval_ok(
             r#"
-            function makeDb() -> section {
-                return { host: str = "localhost"; port: int = 5432; };
+            struct Db { host: string = "localhost"; port: int = 5432; };
+            fn makeDb() -> Db {
+                return Db();
             };
-            [App]{ db: section = makeDb(); };
+            struct App { db: Db = makeDb(); };
+            var sparOutput: Record = { App: App(); };
         "#,
         );
-        let db_path = vec!["App".to_string(), "db".to_string()];
-        assert!(
-            r.sections.contains_key(&db_path),
-            "section fn result must appear in sections map"
-        );
-        assert_eq!(
-            r.sections[&db_path]["host"],
-            ConfigValue::Str("localhost".into())
-        );
-        assert_eq!(r.sections[&db_path]["port"], ConfigValue::Int(5432));
+        let app = output_struct(&r, "App");
+        let ConfigValue::Nominal(db) = &app["db"] else {
+            panic!("db must be a Db value")
+        };
+        assert_eq!(db.identity.name, "Db");
+        let ConfigValue::Object(db) = &db.value else {
+            panic!("db must contain fields")
+        };
+        assert_eq!(db["host"], ConfigValue::Str("localhost".into()));
+        assert_eq!(db["port"], ConfigValue::Int(5432));
+        assert!(!r
+            .structs
+            .contains_key(&vec!["App".to_string(), "db".to_string()]));
     }
 
     #[test]
@@ -4110,12 +5853,12 @@ var endpoint: str = Config.host;
     fn compatibility_evaluator_catches_and_exposes_error_fields() {
         let r = eval_ok(
             r#"
-            function recover() -> str {
+            function recover() -> string {
                 try { var impossible: int = 1 / 0; }
                 catch err { return err.kind; }
                 return "missed";
             };
-            var kind: str = recover();
+            var kind: string = recover();
         "#,
         );
         assert_eq!(global(&r, "kind"), ConfigValue::Str("runtime".into()));

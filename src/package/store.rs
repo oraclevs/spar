@@ -17,7 +17,7 @@ use crate::package::error::PackageError;
 
 const INTEGRITY_MARKER: &str = ".spar-integrity";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StorePaths {
     data_root: PathBuf,
     cache_root: PathBuf,
@@ -64,7 +64,7 @@ impl StorePaths {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackageStore {
     paths: StorePaths,
 }
@@ -182,7 +182,16 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), PackageError> {
         }
         let src = entry.path();
         let dst = to.join(&name);
-        if src.is_dir() {
+        let kind = entry.file_type().map_err(|e| io_err(&src, e))?;
+        if kind.is_symlink() || !kind.is_file() && !kind.is_dir() {
+            return Err(PackageError::InvalidRequest {
+                message: format!(
+                    "package source contains an unsupported link or special file: {}",
+                    src.display()
+                ),
+            });
+        }
+        if kind.is_dir() {
             copy_dir_recursive(&src, &dst)?;
         } else {
             std::fs::copy(&src, &dst).map_err(|e| io_err(&src, e))?;
@@ -221,7 +230,16 @@ fn collect_files(
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
+        let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
+        if kind.is_symlink() || !kind.is_file() && !kind.is_dir() {
+            return Err(PackageError::IntegrityMismatch {
+                message: format!(
+                    "package snapshot contains an unsupported link or special file: {}",
+                    path.display()
+                ),
+            });
+        }
+        if kind.is_dir() {
             collect_files(root, &path, out)?;
         } else {
             let relative = path
@@ -315,5 +333,33 @@ mod tests {
         );
         let snapshot = store.materialize("pkg", source.path()).unwrap();
         store.verify(&snapshot).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_rejects_symlinks_to_files_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let (_root, store) = temp_store();
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_package(source.path(), &[("src/lib.spar", "export var x: int = 1;")]);
+        write_package(
+            outside.path(),
+            &[("secret.spar", "export var secret: int = 9;")],
+        );
+
+        symlink(
+            outside.path().join("secret.spar"),
+            source.path().join("linked.spar"),
+        )
+        .unwrap();
+        assert!(store.materialize("linked-file", source.path()).is_err());
+
+        std::fs::remove_file(source.path().join("linked.spar")).unwrap();
+        symlink(outside.path(), source.path().join("linked-dir")).unwrap();
+        assert!(store.materialize("linked-dir", source.path()).is_err());
+        assert!(!store.is_materialized("linked-file"));
+        assert!(!store.is_materialized("linked-dir"));
     }
 }

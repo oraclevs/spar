@@ -1,3 +1,4 @@
+use crate::runtime::value::Shared;
 use std::path::{Path, PathBuf};
 
 use crate::ast::SparType;
@@ -202,6 +203,35 @@ pub(crate) fn register(registry: &mut NativeRegistry) {
         ))
         .expect("nativeProcess::exit registration must be unique");
 
+    registry
+        .register(NativeFunction::sync(
+            "nativeProcess",
+            "readLine",
+            vec![("prompt", SparType::Str)],
+            option(SparType::Str),
+            true,
+            |context, args| {
+                let prompt = string_arg(args, 0, "prompt")?;
+                context
+                    .write_stdout(prompt.as_bytes())
+                    .map_err(|e| error(format!("could not write prompt: {e}")))?;
+                let bytes = context
+                    .read_stdin_line()
+                    .map_err(|e| error(format!("could not read stdin: {e}")))?;
+                let read = bytes.len();
+                let mut line = String::from_utf8(bytes)
+                    .map_err(|_| error("stdin contains bytes that are not valid UTF-8"))?;
+                if read == 0 {
+                    return Ok(Value::Option(None));
+                }
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                Ok(Value::Option(Some(Box::new(Value::String(line)))))
+            },
+        ))
+        .expect("nativeProcess::readLine registration must be unique");
+
     register_command_methods(registry);
     register_process_stream_methods(registry);
 }
@@ -290,6 +320,135 @@ fn register_process_stream_methods(registry: &mut NativeRegistry) {
     registry
         .register_method(NativeMethod::sync(
             "ProcessStream",
+            "poll",
+            stream.clone(),
+            vec![],
+            SparType::Named("ProcessPoll".into()),
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let handle = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                let poll = handle
+                    .stream
+                    .poll_chunk()
+                    .map_err(|cause| error(format!("could not poll process stream: {cause}")))?;
+                let (state, chunk) = match poll {
+                    spar_process::ChunkPoll::Pending => ("pending", None),
+                    spar_process::ChunkPoll::Eof => ("eof", None),
+                    spar_process::ChunkPoll::Chunk(chunk) => {
+                        handle.consumed_output = true;
+                        ("chunk", Some(Box::new(process_chunk_value(chunk))))
+                    }
+                };
+                Ok(object([
+                    ("state", Value::String(state.into())),
+                    ("chunk", Value::Option(chunk)),
+                ]))
+            },
+        ))
+        .expect("ProcessStream.poll registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
+            "tryWait",
+            stream.clone(),
+            vec![],
+            option(SparType::Named("PipelineStatus".into())),
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let handle = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                let status = handle
+                    .stream
+                    .try_wait()
+                    .map_err(|cause| error(format!("could not poll process status: {cause}")))?;
+                Ok(Value::Option(
+                    status.map(|status| Box::new(pipeline_status_value(&status))),
+                ))
+            },
+        ))
+        .expect("ProcessStream.tryWait registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
+            "isRunning",
+            stream.clone(),
+            vec![],
+            SparType::Bool,
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let handle = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                let status = handle
+                    .stream
+                    .try_wait()
+                    .map_err(|cause| error(format!("could not poll process status: {cause}")))?;
+                Ok(Value::Bool(status.is_none()))
+            },
+        ))
+        .expect("ProcessStream.isRunning registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
+            "write",
+            stream.clone(),
+            vec![("text", SparType::Str)],
+            SparType::Void,
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let text = string_arg(args, 1, "text")?;
+                let handle = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                handle
+                    .stream
+                    .write_stdin(text.as_bytes())
+                    .map_err(|cause| error(format!("could not write process stdin: {cause}")))?;
+                Ok(Value::Void)
+            },
+        ))
+        .expect("ProcessStream.write registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
+            "closeStdin",
+            stream.clone(),
+            vec![],
+            SparType::Void,
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let handle = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                handle
+                    .stream
+                    .close_stdin()
+                    .map_err(|cause| error(format!("could not close process stdin: {cause}")))?;
+                Ok(Value::Void)
+            },
+        ))
+        .expect("ProcessStream.closeStdin registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
             "cancel",
             stream.clone(),
             vec![],
@@ -312,6 +471,28 @@ fn register_process_stream_methods(registry: &mut NativeRegistry) {
     registry
         .register_method(NativeMethod::sync(
             "ProcessStream",
+            "kill",
+            stream.clone(),
+            vec![],
+            SparType::Void,
+            false,
+            |context, args| {
+                let id = resource_arg(args, 0, "stream", "ProcessStream")?;
+                let stream = context
+                    .resources_mut()
+                    .get_mut::<ProcessStreamHandle>(id)
+                    .ok_or_else(|| error("process stream handle is no longer valid"))?;
+                stream.stream.cancel().map_err(|error_value| {
+                    error(format!("could not cancel process stream: {error_value}"))
+                })?;
+                Ok(Value::Void)
+            },
+        ))
+        .expect("ProcessStream.kill registration must be unique");
+
+    registry
+        .register_method(NativeMethod::sync(
+            "ProcessStream",
             "wait",
             stream.clone(),
             vec![],
@@ -319,20 +500,17 @@ fn register_process_stream_methods(registry: &mut NativeRegistry) {
             false,
             |context, args| {
                 let id = resource_arg(args, 0, "stream", "ProcessStream")?;
-                let mut handle = context
+                let handle = context
                     .resources_mut()
-                    .remove::<ProcessStreamHandle>(id)
+                    .get_mut::<ProcessStreamHandle>(id)
                     .ok_or_else(|| error("process stream handle is no longer valid"))?;
-                while handle
+                handle
                     .stream
-                    .next_chunk()
-                    .map_err(|error_value| {
-                        error(format!("could not drain process stream: {error_value}"))
-                    })?
-                    .is_some()
-                {}
-                let status = handle.stream.wait().map_err(|error_value| {
-                    error(format!("could not wait for process stream: {error_value}"))
+                    .close_stdin()
+                    .map_err(|cause| error(format!("could not close process stdin: {cause}")))?;
+                handle.consumed_output = true;
+                let status = handle.stream.wait().map_err(|cause| {
+                    error(format!("could not wait for process stream: {cause}"))
                 })?;
                 Ok(pipeline_status_value(&status))
             },
@@ -351,17 +529,31 @@ fn register_process_stream_methods(registry: &mut NativeRegistry) {
                 let id = resource_arg(args, 0, "stream", "ProcessStream")?;
                 let handle = context
                     .resources_mut()
-                    .remove::<ProcessStreamHandle>(id)
+                    .get_mut::<ProcessStreamHandle>(id)
                     .ok_or_else(|| error("process stream handle is no longer valid"))?;
                 if handle.consumed_output {
                     return Err(error(
                         "cannot collect a complete ProcessResult after consuming stream chunks; use wait() after next()",
                     ));
                 }
-                let result = handle.stream.collect().map_err(|error_value| {
-                    error(format!("could not collect process stream: {error_value}"))
+                handle.stream.close_stdin().map_err(|cause| {
+                    error(format!("could not close process stdin: {cause}"))
                 })?;
-                Ok(stream_result_value(result))
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                while let Some(chunk) = handle.stream.next_chunk().map_err(|cause| {
+                    error(format!("could not collect process stream: {cause}"))
+                })? {
+                    match chunk {
+                        spar_process::ProcessOutputChunk::Stdout(bytes) => stdout.extend(bytes),
+                        spar_process::ProcessOutputChunk::Stderr(bytes) => stderr.extend(bytes),
+                    }
+                }
+                let status = handle.stream.wait().map_err(|cause| {
+                    error(format!("could not wait for process stream: {cause}"))
+                })?;
+                handle.consumed_output = true;
+                Ok(process_result_fields(status, stdout, stderr))
             },
         ))
         .expect("ProcessStream.collect registration must be unique");
@@ -440,6 +632,7 @@ fn command_plan_from_parts(
         stderr: None,
         redirections: vec![],
         background: false,
+        glob_args: Vec::new(),
     })
 }
 
@@ -461,13 +654,20 @@ fn start_stream_value(
         environment: Some(context.environment_pairs()),
         ..spar_process::StreamingOptions::default()
     };
-    let stream = spar_process::stream_command(command, &options)
+    let stream = spar_process::stream_command_with_stdin(command, &options)
         .map_err(|error_value| error(format!("could not start process stream: {error_value}")))?;
+    Ok(insert_stream(context, stream))
+}
+
+pub(super) fn insert_stream(
+    context: &mut crate::runtime::RuntimeContext,
+    stream: spar_process::ProcessStream,
+) -> Value {
     let id = context.resources_mut().insert(ProcessStreamHandle {
         stream,
         consumed_output: false,
     });
-    Ok(Value::Resource(id))
+    Value::Resource(id)
 }
 
 fn execution_options(
@@ -527,10 +727,6 @@ fn process_result_value(output: spar_process::CommandOutput) -> Value {
     )
 }
 
-fn stream_result_value(output: spar_process::ProcessResult) -> Value {
-    process_result_fields(output.status, output.stdout, output.stderr)
-}
-
 fn process_result_fields(
     status: spar_process::PipelineStatus,
     stdout: Vec<u8>,
@@ -564,17 +760,20 @@ fn pipeline_status_value(status: &spar_process::PipelineStatus) -> Value {
     ])
 }
 
-fn process_status_value(status: spar_process::ProcessStatus) -> Value {
+pub(super) fn process_status_value(status: spar_process::ProcessStatus) -> Value {
     let mut fields = indexmap::IndexMap::from([
         ("code".to_string(), Value::Int(i64::from(status.code))),
         ("success".to_string(), Value::Bool(status.success)),
         ("pid".to_string(), Value::Int(i64::from(status.pid))),
-        ("pipeline".to_string(), Value::List(Vec::new())),
+        (
+            "pipeline".to_string(),
+            Value::List(Shared::from(Vec::new())),
+        ),
     ]);
     if let Some(signal) = status.signal {
         fields.insert("signal".into(), Value::Int(i64::from(signal)));
     }
-    Value::Object(fields)
+    Value::Object(Shared::from(fields))
 }
 
 fn which(context: &crate::runtime::RuntimeContext, program: &str) -> Option<PathBuf> {

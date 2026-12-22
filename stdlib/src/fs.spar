@@ -1,69 +1,69 @@
-export type [FileMetadata] {
+export struct FileMetadata {
     size: int;
     isFile: bool;
     isDir: bool;
     modifiedMillis: int;
 };
 
-function readText(path: str) -> str {
+export fn readText(path: string) -> string {
     return nativeFs::readText(path: path);
 };
 
-function writeText(path: str, content: str) -> void {
+export fn writeText(path: string, content: string) -> void {
     nativeFs::writeText(path: path, content: content);
     return;
 };
 
-function appendText(path: str, content: str) -> void {
+export fn appendText(path: string, content: string) -> void {
     nativeFs::appendText(path: path, content: content);
     return;
 };
 
-function readBytes(path: str) -> Bytes {
+export fn readBytes(path: string) -> Bytes {
     return nativeFs::readBytes(path: path);
 };
 
-function writeBytes(path: str, content: Bytes) -> void {
+export fn writeBytes(path: string, content: Bytes) -> void {
     nativeFs::writeBytes(path: path, content: content);
     return;
 };
 
-function exists(path: str) -> bool {
+export fn exists(path: string) -> bool {
     return nativeFs::exists(path: path);
 };
 
-function isFile(path: str) -> bool {
+export fn isFile(path: string) -> bool {
     return nativeFs::isFile(path: path);
 };
 
-function isDir(path: str) -> bool {
+export fn isDir(path: string) -> bool {
     return nativeFs::isDir(path: path);
 };
 
-function metadata(path: str) -> FileMetadata {
+export fn metadata(path: string) -> FileMetadata {
     return nativeFs::metadata(path: path);
 };
 
-function createDir(path: str, recursive: bool) -> void {
+export fn createDir(path: string, recursive: bool) -> void {
     nativeFs::createDir(path: path, recursive: recursive);
     return;
 };
 
-function removeFile(path: str) -> void {
+export fn removeFile(path: string) -> void {
     nativeFs::removeFile(path: path);
     return;
 };
 
-function removeDir(path: str, recursive: bool) -> void {
+export fn removeDir(path: string, recursive: bool) -> void {
     nativeFs::removeDir(path: path, recursive: recursive);
     return;
 };
 
-function copy(from: str, to: str) -> int {
+export fn copy(from: string, to: string) -> int {
     return nativeFs::copy(from: from, to: to);
 };
 
-function move(from: str, to: str) -> void {
+export fn move(from: string, to: string) -> void {
     nativeFs::move(from: from, to: to);
     return;
 };

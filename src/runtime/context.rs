@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Span, SparError};
 
-use super::resource::{ResourceId, ResourceTable};
+use super::resource::{ResourceId, ResourceTable, SharedResourceTable};
 use super::stream::StreamResource;
 use super::value::Value;
 
@@ -56,6 +56,10 @@ pub enum RuntimeInput {
 }
 
 impl RuntimeInput {
+    fn is_terminal(&self) -> bool {
+        matches!(self, RuntimeInput::Stdin) && io::stdin().is_terminal()
+    }
+
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
         Self::Buffer(Arc::new(Mutex::new(bytes.into().into())))
     }
@@ -114,12 +118,25 @@ pub struct RuntimeContext {
     stdout: RuntimeOutput,
     stderr: RuntimeOutput,
     resources: ResourceTable,
+    native_resources: SharedResourceTable,
     previous_value: Option<Value>,
     structured_terminal: bool,
     capture_mixed: bool,
     mixed_capture: Option<MixedCapture>,
     cancelled: bool,
     requested_exit: Option<i32>,
+    inherit_exec_output: bool,
+    last_exit_code: Option<i32>,
+}
+
+impl std::fmt::Debug for RuntimeContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeContext")
+            .field("cwd", &self.cwd)
+            .field("args", &self.args)
+            .finish()
+    }
 }
 
 impl RuntimeContext {
@@ -132,13 +149,33 @@ impl RuntimeContext {
             stdout: RuntimeOutput::Stdout,
             stderr: RuntimeOutput::Stderr,
             resources: ResourceTable::new(),
+            native_resources: SharedResourceTable::new(),
             previous_value: None,
             structured_terminal: false,
             capture_mixed: false,
             mixed_capture: None,
             cancelled: false,
             requested_exit: None,
+            inherit_exec_output: false,
+            last_exit_code: None,
         }
+    }
+
+    /// Whether an `exec { }` statement's child stdout/stderr should be
+    /// inherited (visible live) instead of captured into its returned
+    /// `{ stdout, stderr }` fields. Off by default — `exec { }`'s designed
+    /// behavior in the compiled runtime is to capture output as data. A
+    /// task's native `run{}` block turns this on (see
+    /// `set_inherit_exec_output`) to match the pre-Runtime-migration
+    /// behavior task authors relied on: `exec` statements in a task write
+    /// straight to the terminal, in declaration order against the rest of
+    /// the block's commands.
+    pub fn inherit_exec_output(&self) -> bool {
+        self.inherit_exec_output
+    }
+
+    pub fn set_inherit_exec_output(&mut self, value: bool) {
+        self.inherit_exec_output = value;
     }
 
     pub fn for_base_dir(base_dir: &Path) -> Self {
@@ -150,6 +187,30 @@ impl RuntimeContext {
                 .join(base_dir)
         };
         Self::new(cwd)
+    }
+
+    /// Builds an independent execution context for a spawned async task: cwd,
+    /// args, environment, and stdio are inherited. Ordinary task resources
+    /// remain local; native handles share a synchronized table and call leases.
+    pub(crate) fn spawn_child(&self) -> RuntimeContext {
+        RuntimeContext {
+            cwd: self.cwd.clone(),
+            args: self.args.clone(),
+            environment: self.environment.clone(),
+            stdin: self.stdin.clone(),
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+            resources: ResourceTable::new(),
+            native_resources: self.native_resources.clone(),
+            previous_value: None,
+            structured_terminal: self.structured_terminal,
+            capture_mixed: false,
+            mixed_capture: None,
+            cancelled: false,
+            requested_exit: None,
+            inherit_exec_output: self.inherit_exec_output,
+            last_exit_code: None,
+        }
     }
 
     pub fn cwd(&self) -> &Path {
@@ -175,6 +236,18 @@ impl RuntimeContext {
 
     pub fn set_args(&mut self, args: Vec<String>) {
         self.args = args;
+    }
+
+    /// The exit code `$?` should report, when this context represents a
+    /// continuation of a caller-tracked shell session (e.g. an interactive
+    /// prompt's previous command) rather than a fresh compiled `Runtime`
+    /// that tracks its own `shell_outcome` as it executes.
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.last_exit_code
+    }
+
+    pub fn set_last_exit_code(&mut self, code: i32) {
+        self.last_exit_code = Some(code);
     }
 
     pub fn env_get(&self, key: &str) -> Option<&str> {
@@ -239,12 +312,20 @@ impl RuntimeContext {
         self.stderr.write_all(bytes)
     }
 
+    pub fn stdin_is_terminal(&self) -> bool {
+        self.stdin.is_terminal()
+    }
+
     pub fn stdout_is_terminal(&self) -> bool {
         self.stdout.is_terminal()
     }
 
     pub fn stderr_is_terminal(&self) -> bool {
         self.stderr.is_terminal()
+    }
+
+    pub fn native_resources(&self) -> &SharedResourceTable {
+        &self.native_resources
     }
 
     pub fn resources(&self) -> &ResourceTable {
@@ -406,5 +487,23 @@ mod tests {
         context.set_stdout(RuntimeOutput::Buffer(buffer.clone()));
         context.write_stdout(b"hello").unwrap();
         assert_eq!(&*buffer.lock().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn spawn_child_is_independent_but_shares_stdio() {
+        let mut parent = RuntimeContext::new(PathBuf::from("/tmp"));
+        parent.env_set("PARENT_ONLY", "1");
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        parent.set_stdout(RuntimeOutput::Buffer(buffer.clone()));
+
+        let mut child = parent.spawn_child();
+        child.env_set("CHILD_ONLY", "1");
+
+        assert!(!parent.env_contains("CHILD_ONLY"));
+        assert!(child.env_contains("PARENT_ONLY"));
+
+        child.write_stdout(b"from child").unwrap();
+        parent.write_stdout(b"from parent").unwrap();
+        assert_eq!(&*buffer.lock().unwrap(), b"from childfrom parent");
     }
 }

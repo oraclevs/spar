@@ -1,41 +1,41 @@
-function print(message: str = "") -> void {
-    nativeIo::print(message: message);
+export fn print(value: Any = "") -> void {
+    nativeIo::print(value: value);
     return;
 };
 
-function println(message: str = "") -> void {
-    nativeIo::println(message: message);
+export fn println(value: Any = "") -> void {
+    nativeIo::println(value: value);
     return;
 };
 
-function eprint(message: str = "") -> void {
-    nativeIo::eprint(message: message);
+export fn eprint(value: Any = "") -> void {
+    nativeIo::eprint(value: value);
     return;
 };
 
-function eprintln(message: str = "") -> void {
-    nativeIo::eprintln(message: message);
+export fn eprintln(value: Any = "") -> void {
+    nativeIo::eprintln(value: value);
     return;
 };
 
-function readAll() -> str {
+export fn readAll() -> string {
     return nativeIo::readAll();
 };
 
-function readLine() -> str {
+export fn readLine() -> string {
     return nativeIo::readLine();
 };
 
-function readBytes() -> Bytes {
+export fn readBytes() -> Bytes {
     return nativeIo::readBytes();
 };
 
-function writeBytes(content: Bytes) -> void {
+export fn writeBytes(content: Bytes) -> void {
     nativeIo::writeBytes(content: content);
     return;
 };
 
-function writeErrorBytes(content: Bytes) -> void {
+export fn writeErrorBytes(content: Bytes) -> void {
     nativeIo::writeErrorBytes(content: content);
     return;
 };

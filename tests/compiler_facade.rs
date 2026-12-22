@@ -16,15 +16,21 @@ fn record_is_a_builtin_dynamic_object_type() {
 
 #[test]
 fn record_type_does_not_disable_declared_struct_shape_checks() {
+    // A bare `{ ... }` object literal can no longer implicitly construct a
+    // named struct type at all (must call `User(...)`), a stricter, earlier
+    // check than the old "missing field" one this test originally probed —
+    // still a rejection, just for a more fundamental reason.
     let source = r#"
-        type User { name: str; age: int; };
+        struct User { name: string; age: int; };
         var user: User = { name: "Obi"; };
         function main() -> int { return 0; };
     "#;
 
     let errors = Engine::default().check_source(source).unwrap_err();
     assert!(
-        errors.iter().any(|error| error.to_string().contains("age")),
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("User")),
         "{errors:?}"
     );
 }
@@ -37,7 +43,7 @@ fn compiles_multi_file_project_end_to_end() {
         "export var port: int = 8080;\n",
     )
     .unwrap();
-    let source = "import \"shared.spar\" as shared;\nexport var port: int = shared.port;\n";
+    let source = "use mod shared as shared;\nexport var port: int = shared.port;\n";
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
         ..CompileOptions::default()
@@ -52,23 +58,89 @@ fn compiles_multi_file_project_end_to_end() {
 }
 
 #[test]
+fn imported_constructor_values_keep_their_origin_with_absolute_and_relative_entry_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("model.spar"),
+        "export struct Foo { id: int; };\nexport struct Bar { id: int; };\nexport fn make() -> Foo { return Foo(id: 1); };\n",
+    )
+    .unwrap();
+    let entry = temp.path().join("main.spar");
+    fs::write(
+        &entry,
+        concat!(
+            "use mod model as model;\n",
+            "fn main() -> int {\n",
+            "    var fromModule: Dynamic = model::make();\n",
+            "    var direct: Dynamic = model::Foo(id: 1);\n",
+            "    var other: Dynamic = model::Bar(id: 1);\n",
+            "    if !fromModule.is<model::Foo>() { return 1; }\n",
+            "    if !direct.is<model::Foo>() { return 2; }\n",
+            "    if fromModule != direct { return 3; }\n",
+            "    if fromModule == other { return 4; }\n",
+            "    return 0;\n",
+            "};\n",
+        ),
+    )
+    .unwrap();
+
+    for path in [entry.as_os_str(), std::ffi::OsStr::new("main.spar")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_spar"))
+            .current_dir(temp.path())
+            .arg("exec")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: status={:?}, stderr={}",
+            path.to_string_lossy(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn config_nominal_equality_ignores_source_file_metadata() {
+    use spar::evaluator::{ConfigNominal, ConfigValue, NominalId, NominalKind};
+
+    let first = ConfigNominal {
+        identity: NominalId {
+            module: "/model.spar".into(),
+            name: "Foo".into(),
+        },
+        kind: NominalKind::Struct,
+        type_arguments: vec![],
+        private_fields: vec![],
+        private_owner_file: 1,
+        value: ConfigValue::Object([("id".into(), ConfigValue::Int(1))].into_iter().collect()),
+    };
+    let mut second = first.clone();
+    second.private_owner_file = 0;
+    assert_eq!(first, second);
+    second.identity.name = "Bar".into();
+    assert_ne!(first, second);
+}
+
+#[test]
 fn evaluates_transitive_cross_file_function_call() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("values.spar"),
-        "function value() -> int { return 42; };\n",
+        "export function value() -> int { return 42; };\n",
     )
     .unwrap();
     fs::write(
         temp.path().join("derived.spar"),
         concat!(
-            "import \"values.spar\" as values;\n",
+            "use mod values as values;\n",
             "export var answer: int = values::value();\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import \"derived.spar\" as derived;\n",
+        "use mod derived as derived;\n",
         "export var result: int = derived::answer;\n",
     );
     let compilation = Compiler::new(CompileOptions {
@@ -97,7 +169,7 @@ fn preserves_diagnostics_from_imported_evaluation() {
         ..CompileOptions::default()
     })
     .compile(concat!(
-        "import \"broken.spar\" as broken;\n",
+        "use mod broken as broken;\n",
         "export var result: int = broken::answer;\n",
     ));
 
@@ -117,12 +189,12 @@ fn rejects_transitive_aliased_import_cycle() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("a.spar"),
-        concat!("import \"b.spar\" as b;\n", "export var a: int = b::b;\n",),
+        concat!("use mod b as b;\n", "export var a: int = b::b;\n",),
     )
     .unwrap();
     fs::write(
         temp.path().join("b.spar"),
-        concat!("import \"a.spar\" as a;\n", "export var b: int = a::a;\n",),
+        concat!("use mod a as a;\n", "export var b: int = a::a;\n",),
     )
     .unwrap();
     let compilation = Compiler::new(CompileOptions {
@@ -130,7 +202,7 @@ fn rejects_transitive_aliased_import_cycle() {
         ..CompileOptions::default()
     })
     .compile(concat!(
-        "import \"a.spar\" as a;\n",
+        "use mod a as a;\n",
         "export var result: int = a::a;\n",
     ));
 
@@ -157,14 +229,14 @@ fn resolves_field_access_on_a_cross_file_plain_var() {
     fs::write(
         temp.path().join("network.spar"),
         concat!(
-            "export type [Network]{ name: str; driver: str; };\n",
-            "export var appNetwork: Network = { name: \"app-net\"; driver: \"bridge\"; };\n",
+            "export struct Network { name: string; driver: string; };\n",
+            "export var appNetwork: Network = Network(name: \"app-net\", driver: \"bridge\");\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import \"network.spar\" as net;\n",
-        "export var netName: str = net::appNetwork::name;\n",
+        "use mod network as net;\n",
+        "export var netName: string = net::appNetwork::name;\n",
     );
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
@@ -176,6 +248,32 @@ fn resolves_field_access_on_a_cross_file_plain_var() {
     assert_eq!(
         compilation.result.unwrap().globals["netName"],
         spar::ConfigValue::Str("app-net".to_string())
+    );
+}
+
+#[test]
+fn enum_unit_variant_interpolates_without_losing_nominal_identity() {
+    let source = r#"enum E { A }; export var text: string = "value ${E::A}";"#;
+    let result = spar::Engine::default()
+        .emit_source(source)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        result.result.unwrap().globals["text"],
+        spar::ConfigValue::Str("value A".into())
+    );
+}
+
+#[test]
+fn named_struct_interpolation_does_not_panic() {
+    let source = r#"struct S { value: int; }; export var text: string = "value ${S(value: 7)}";"#;
+    let result = spar::Engine::default()
+        .emit_source(source)
+        .into_result()
+        .unwrap();
+    assert_eq!(
+        result.result.unwrap().globals["text"],
+        spar::ConfigValue::Str("value S".into())
     );
 }
 
@@ -197,21 +295,21 @@ fn selective_import_brings_helpers_from_the_modules_own_imports() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("colors.spar"),
-        "function red() -> str { return \"#f00\"; };\n",
+        "export function red() -> string { return \"#f00\"; };\n",
     )
     .unwrap();
     fs::write(
         temp.path().join("toolkit.spar"),
         concat!(
-            "import { red } from \"colors.spar\";\n",
-            "function shade() -> str { return red(); };\n",
-            "function color() -> str { return shade(); };\n",
+            "use mod colors::{ red };\n",
+            "function shade() -> string { return red(); };\n",
+            "export function color() -> string { return shade(); };\n",
         ),
     )
     .unwrap();
     let source = concat!(
-        "import { color } from \"toolkit.spar\";\n",
-        "export var picked: str = color();\n",
+        "use mod toolkit::{ color };\n",
+        "export var picked: string = color();\n",
     );
     let compilation = Compiler::new(CompileOptions {
         base_dir: temp.path().to_path_buf(),
@@ -229,7 +327,7 @@ fn selective_import_brings_helpers_from_the_modules_own_imports() {
 #[test]
 fn shell_interpolation_spans_point_at_the_real_source() {
     let source =
-        "function demo(input: str) -> shell { return shell { echo -n \"${input}\"; }; };\n";
+        "function demo(input: string) -> __shell { return __shell { echo -n \"${input}\"; }; };\n";
     let tokens = spar::Lexer::new(source).tokenize().unwrap();
     let program = spar::Parser::new(tokens).parse().unwrap();
     let spar::ast::TopLevelItem::Function(function) = &program.items[0] else {
@@ -271,9 +369,9 @@ fn first_class_callable_types_accept_named_functions_and_infer_closure_parameter
     let source = r#"
         function inc(value: int) -> int { return value + 1; };
         function main() -> int {
-            var named: fn(int) -> int = inc;
-            var closure: fn(int) -> int = fn(value) => value + 1;
-            return 0;
+            var named: fn(value: int) -> int = inc;
+            var closure: fn(value: int) -> int = |value: int| value + 1;
+            return named(value: 1) + closure(value: 1) - 4;
         };
     "#;
     spar::Engine::default()
@@ -286,16 +384,16 @@ fn callable_assignment_rejects_incompatible_named_function_signature() {
     let source = r#"
         function inc(value: int) -> int { return value + 1; };
         function main() -> int {
-            var bad: fn(str) -> int = inc;
+            var bad: fn(value: string) -> int = inc;
             return 0;
         };
     "#;
     let errors = spar::Engine::default().check_source(source).unwrap_err();
     assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("fn(str) -> int")
-                || error.to_string().contains("callable")),
+        errors.iter().any(
+            |error| error.to_string().contains("fn(value: string) -> int")
+                || error.to_string().contains("callable")
+        ),
         "{errors:?}"
     );
 }
@@ -304,7 +402,7 @@ fn callable_assignment_rejects_incompatible_named_function_signature() {
 fn closure_without_expected_or_explicit_parameter_type_is_rejected() {
     let source = r#"
         function main() -> int {
-            var unknown = fn(value) => value;
+            var unknown = |value| value;
             return 0;
         };
     "#;
@@ -322,7 +420,7 @@ fn struct_constructor_rejects_unknown_and_duplicate_overrides() {
     let unknown = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User(email: "x@example.com");
                 return user.age;
@@ -340,7 +438,7 @@ fn struct_constructor_rejects_unknown_and_duplicate_overrides() {
     let duplicate = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User(name: "A", name: "B");
                 return user.age;
@@ -362,7 +460,7 @@ fn immutable_struct_binding_rejects_field_assignment() {
     let errors = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; age: int = 18; };
+            struct User { name: string = "Unknown"; age: int = 18; };
             function main() -> int {
                 var user = User();
                 user.age = 25;
@@ -384,9 +482,9 @@ fn impl_blocks_reject_non_struct_targets_and_duplicate_methods() {
     let non_struct = Engine::default()
         .check_source(
             r#"
-            type UserId { value: str; };
+            enum UserId { First, Second };
             impl UserId {
-                function value(self) -> str { return self.value; };
+                function value(self) -> string { return self.value; };
             };
             "#,
         )
@@ -396,9 +494,9 @@ fn impl_blocks_reject_non_struct_targets_and_duplicate_methods() {
     let duplicate = Engine::default()
         .check_source(
             r#"
-            struct User { name: str = "Unknown"; };
-            impl User { function name(self) -> str { return self.name; }; };
-            impl User { function name(self) -> str { return self.name; }; };
+            struct User { name: string = "Unknown"; };
+            impl User { function name(self) -> string { return self.name; }; };
+            impl User { function name(self) -> string { return self.name; }; };
             "#,
         )
         .expect_err("duplicate method definitions must fail");
@@ -437,18 +535,27 @@ fn immutable_receiver_rejects_mut_self_method_call() {
 
 #[test]
 fn private_impl_method_is_not_available_to_external_callers() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("user.spar"),
+        r#"
+            export struct User { name: string = "Obi"; };
+            impl User {
+                export function publicName(self) -> string { return self.normalized(); };
+                private function normalized(self) -> string { return self.name; };
+            };
+            "#,
+    )
+    .unwrap();
     let errors = Engine::default()
+        .with_base_dir(root.path())
         .check_source(
             r#"
-            export struct User { name: str = "Obi"; };
-            impl User {
-                function publicName(self) -> str { return self.normalized(); };
-                private function normalized(self) -> str { return self.name; };
-            };
+            use mod user::User;
             function main() -> int {
                 var user = User();
-                var value: str = user.normalized();
-                return 0;
+                var value: string = user.normalized();
+                return value.length();
             };
             "#,
         )
@@ -463,13 +570,59 @@ fn private_impl_method_is_not_available_to_external_callers() {
 }
 
 #[test]
+fn structured_pipe_does_not_skip_an_explicit_first_parameter() {
+    let errors = Engine::default()
+        .check_source(
+            r#"
+            fn decorate(prefix: string, value: int) -> int { return value; };
+            fn main() -> int {
+                var value: int = 5 | decorate(prefix: "value=");
+                return value;
+            };
+            "#,
+        )
+        .expect_err("the piped value must bind the first declared parameter");
+    assert!(
+        errors.iter().any(|error| {
+            let message = error.to_string();
+            message.contains("prefix")
+                && (message.contains("duplicate")
+                    || message.contains("already")
+                    || message.contains("twice"))
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn structured_pipe_does_not_skip_an_incompatible_first_parameter() {
+    let errors = Engine::default()
+        .check_source(
+            r#"
+            fn decorate(prefix: string, value: int) -> int { return value; };
+            fn main() -> int {
+                return 5 | decorate(value: 7);
+            };
+            "#,
+        )
+        .expect_err("a later compatible parameter must not receive the piped value");
+    assert!(
+        errors.iter().any(|error| {
+            let message = error.to_string();
+            message.contains("decorate") && message.contains("int") && message.contains("string")
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn structured_pipe_typechecks_function_calls_and_reports_input_mismatch() {
     Engine::default()
         .check_source(
             r#"
             function add(value: int, amount: int) -> int { return value + amount; };
             function main() -> int {
-                var value: int = 5 |> add(3);
+                var value: int = 5 | add(amount: 3);
                 return value;
             };
             "#,
@@ -481,7 +634,7 @@ fn structured_pipe_typechecks_function_calls_and_reports_input_mismatch() {
             r#"
             function add(value: int, amount: int) -> int { return value + amount; };
             function main() -> int {
-                var value: int = "bad" |> add(3);
+                var value: int = "bad" | add(amount: 3);
                 return value;
             };
             "#,
@@ -490,9 +643,7 @@ fn structured_pipe_typechecks_function_calls_and_reports_input_mismatch() {
     assert!(
         errors.iter().any(|error| {
             let message = error.to_string();
-            message.contains("structured pipe")
-                && message.contains("int")
-                && message.contains("str")
+            message.contains("structured pipe") && message.contains("string")
         }),
         "{errors:?}"
     );
@@ -503,11 +654,11 @@ fn table_is_a_builtin_generic_type_with_schema_aware_methods() {
     let source = r#"
         function inspect(rows: Table<Record>) -> int {
             var copied: List<Record> = rows.rows();
-            var first: Table<Record> = rows.take(1);
-            var rest: Table<Record> = rows.skip(1);
-            var columns: List<str> = rows.columns();
+            var first: Table<Record> = rows.take(count: 1);
+            var rest: Table<Record> = rows.skip(count: 1);
+            var columns: List<string> = rows.columns();
             var schema: Schema = rows.schema();
-            if rows.isEmpty() { return 0; }
+            if rows.isEmpty() || schema != schema { return 0; }
             return first.length() + rest.length() + copied.length() + columns.length();
         };
         function main() -> int { return 0; };
@@ -558,7 +709,7 @@ fn mixed_structured_pipelines_are_rejected_in_byte_only_shell_surfaces() {
         .check_source(
             r#"
             function main() -> int {
-                var value: str = $(printf x | from lines |> to lines | cat);
+                var value: string = $(printf x | from lines | to lines | cat);
                 return 0;
             };
             "#,
@@ -576,17 +727,48 @@ fn mixed_structured_pipelines_are_rejected_in_byte_only_shell_surfaces() {
         .check_source(
             r#"
             function main() -> int {
-                exec shell { printf x | from lines |> to lines | cat; };
+                exec __shell { printf x | from lines | to lines | cat; };
                 return 0;
             };
             "#,
         )
-        .expect_err("exec shell must not erase structured stages");
+        .expect_err("exec __shell must not erase structured stages");
     assert!(
         exec_shell
             .iter()
-            .any(|error| error.to_string().contains("exec shell")
+            .any(|error| error.to_string().contains("exec")
                 && error.to_string().contains("structured mixed pipelines")),
         "{exec_shell:?}"
     );
+}
+
+#[test]
+fn shell_diagnostics_talk_about_shell_result_and_the_tilde_marker() {
+    let substitution = Engine::default()
+        .check_source(
+            r#"
+            function main() -> ShellResult<int, string> {
+                var v: string = $(echo "[1]" | from json | to json);
+                return 0;
+            };
+            "#,
+        )
+        .expect_err("mixed command substitution is not supported");
+    let text = format!("{substitution:?}");
+    assert!(!text.contains("__shell"), "{text}");
+    assert!(text.contains("ShellResult"), "{text}");
+
+    let exec_shell = Engine::default()
+        .check_source(
+            r#"
+            function main() -> int {
+                exec __shell { printf x | from lines | to lines | cat; };
+                return 0;
+            };
+            "#,
+        )
+        .expect_err("exec must not erase structured stages");
+    let text = format!("{exec_shell:?}");
+    assert!(!text.contains("normal `__shell"), "{text}");
+    assert!(text.contains("ShellResult"), "{text}");
 }

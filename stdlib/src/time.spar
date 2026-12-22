@@ -1,29 +1,29 @@
-function nowMillis() -> int {
+export fn nowMillis() -> int {
     return nativeTime::nowMillis();
 };
 
-function sleepMillis(millis: int) -> void {
+export fn sleepMillis(millis: int) -> void {
     nativeTime::sleepMillis(millis: millis);
     return;
 };
 
-function seconds(value: int) -> int {
+export fn seconds(value: int) -> int {
     return value * 1000;
 };
 
-function minutes(value: int) -> int {
+export fn minutes(value: int) -> int {
     return value * 60000;
 };
 
-function elapsedMillis(startMillis: int) -> int {
+export fn elapsedMillis(startMillis: int) -> int {
     return nativeTime::nowMillis() - startMillis;
 };
 
-function formatIso8601(millis: int) -> str {
+export fn formatIso8601(millis: int) -> string {
     return nativeTime::formatIso8601(millis: millis);
 };
 
-function parseIso8601(value: str) -> int {
+export fn parseIso8601(value: string) -> int {
     return nativeTime::parseIso8601(value: value);
 };
 

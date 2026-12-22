@@ -39,11 +39,11 @@ Install Rust and Cargo. Spar uses sibling repositories through Cargo path depend
 ```sh
 mkdir spar-beta
 cd spar-beta
-git clone --branch beta https://github.com/oraclevs/spar.git
+git clone --branch beta-2026-12 https://github.com/oraclevs/spar.git
 git clone https://github.com/oraclevs/spar-command.git
-git clone --branch beta https://github.com/oraclevs/spar-process.git
+git clone --branch beta-2026-12 https://github.com/oraclevs/spar-process.git
 git clone https://github.com/oraclevs/scoc.git
-git clone --branch beta https://github.com/oraclevs/spar-libraries.git
+git clone --branch beta-2026-12 https://github.com/oraclevs/spar-libraries.git
 cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
 cd spar
 cargo build --release --locked
@@ -52,7 +52,7 @@ cargo test --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
-The source installer in [Sparsh](https://github.com/oraclevs/sparsh) automates matching checkout and installs compiler, language server, shell, and standard library together. Its `beta` branches must be published before its remote install command works for this candidate.
+The source installer in [Sparsh](https://github.com/oraclevs/sparsh) automates matching checkout and installs compiler, language server, shell, and standard library together. The matching `beta-2026-12` branches must be published before its remote install command works for this candidate.
 
 ## Language and tools
 

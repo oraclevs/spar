@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: oraclevs/spar-process
-          ref: beta
+          ref: beta-2026-12
           path: spar-process
       - uses: actions/checkout@v4
         with:
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: oraclevs/spar-libraries
-          ref: beta
+          ref: beta-2026-12
           path: spar-libraries
       - run: cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
       - uses: dtolnay/rust-toolchain@stable

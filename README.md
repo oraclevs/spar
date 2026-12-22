@@ -2,7 +2,7 @@
 
 Spar is a statically typed programming language for scripts, configuration, and task automation. It began as a configuration language; current `.spar` programs also have functions, mutable state, control flow, asynchronous execution, modules, packages, and a `main` entry point.
 
-Current source is the **0.6.4-beta.1 candidate**. Language interfaces can change before a stable release. The compiler checks types and imports before execution. The same source can produce explicit configuration output for an embedding application.
+The current release is **0.6.4-beta.1**. Language interfaces can change before a stable release. The compiler checks types and imports before execution. The same source can produce explicit configuration output for an embedding application.
 
 ## Try a program
 
@@ -30,7 +30,7 @@ spar exec hello.spar
 # Hello, Spar!
 ```
 
-This example passes `spar check` and `spar exec` against local beta source. `spar check` runs compiler without executing `main`.
+This example passes `spar check` and `spar exec` with the beta compiler. `spar check` runs the compiler without executing `main`.
 
 ## Build from source
 
@@ -64,6 +64,10 @@ Compiler pipeline lexes and parses source, loads imports, resolves names, checks
 
 Related repositories: [standard library and packages](https://github.com/oraclevs/spar-libraries), [Sparsh shell](https://github.com/oraclevs/sparsh), [language server](https://github.com/oraclevs/spar-ls), [VS Code extension](https://github.com/oraclevs/vscode-spar), [Tree-sitter grammar](https://github.com/oraclevs/tree-sitter-spar), and [SCOC command output parsers](https://github.com/oraclevs/scoc). `spar-command` holds command plans; `spar-process` executes them. The Rust library also exposes `from_str` and `from_eval` for Serde consumers.
 
+## Current documentation
+
+Start with the [beta Wiki](https://github.com/oraclevs/spar/wiki) for installation, a quickstart, ecosystem links, and known limits. This README, the [migration guide](CORE_LANGUAGE_MIGRATION.md), and the implementation notes in this repository cover more detail. The official website still describes an older release and is not the reference for Spar 0.6.4-beta.1. [Documentation follow-up](BETA_DOCS_NEXT_PHASE.md) records work for a separate phase.
+
 ## Beta limits
 
 - Source builds need matching sibling repositories; a standalone `git clone spar && cargo build` is insufficient.
@@ -73,4 +77,4 @@ Related repositories: [standard library and packages](https://github.com/oraclev
 
 ## Contribute and releases
 
-Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` from this repository. Keep sibling repositories at compatible revisions. Public `main` may still contain an older release until coordinated beta publication. Report issues at [oraclevs/spar](https://github.com/oraclevs/spar/issues). License: [MIT](LICENSE).
+Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` from this repository. Keep sibling repositories at compatible revisions. GitHub [releases](https://github.com/oraclevs/spar/releases) retain earlier versions. Report issues at [oraclevs/spar](https://github.com/oraclevs/spar/issues). License: [MIT](LICENSE).

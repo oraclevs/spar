@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.6.4-beta.1 (unreleased candidate)
+## 0.6.4-beta.1 (2026-12-22)
 
-This section describes the local beta source. No GitHub release or package publication has happened.
+GitHub prerelease. No package was published to an external registry.
 
 ### Language
 
